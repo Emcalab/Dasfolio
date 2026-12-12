@@ -1,0 +1,526 @@
+"""Apple Silicon CoreML-accelerated Face Detection, Quality Gating, Clustering, and High-Precision Face Re-ID."""
+
+from __future__ import annotations
+
+import os
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from .db import Database, utcnow_iso
+
+
+@dataclass
+class DetectedFaceData:
+    bbox_x: float  # normalized 0..1 relative to image width
+    bbox_y: float  # normalized 0..1 relative to image height
+    bbox_w: float
+    bbox_h: float
+    pixel_box: tuple[int, int, int, int]
+    det_score: float
+    blur_score: float
+    pose_yaw: float
+    quality_pass: bool
+    embedding: np.ndarray  # L2-normalized float32 (512,)
+
+
+def embedding_to_blob(vec: np.ndarray) -> bytes:
+    arr = np.asarray(vec, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if norm > 1e-8:
+        arr = arr / norm
+    return arr.tobytes()
+
+
+def blob_to_embedding(blob: bytes) -> np.ndarray:
+    return np.frombuffer(blob, dtype=np.float32).copy()
+
+
+def get_face_runtime_info() -> dict[str, Any]:
+    try:
+        import onnxruntime as ort
+
+        providers = ort.get_available_providers()
+        has_coreml = "CoreMLExecutionProvider" in providers
+        return {
+            "available": True,
+            "providers": providers,
+            "accelerator": "Apple Neural Engine / CoreML" if has_coreml else "CPU",
+            "coreml_enabled": has_coreml,
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "providers": [],
+            "accelerator": "Unavailable",
+            "coreml_enabled": False,
+            "error": str(exc),
+        }
+
+
+class FaceEngine:
+    """Lazy-loaded InsightFace (buffalo_l) engine running on ONNX Runtime CoreML EP."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._app: Any = None
+        self._loaded_model_id: str | None = None
+        self._loaded_providers: list[str] = []
+
+    def _ensure_loaded(self, model_id: str = "buffalo_l") -> Any:
+        with self._lock:
+            if self._app is not None and self._loaded_model_id == model_id:
+                return self._app
+            import onnxruntime as ort
+            from insightface.app import FaceAnalysis
+            from .ai_models import normalize_insightface_model_dir
+
+            normalize_insightface_model_dir(model_id)
+            available = ort.get_available_providers()
+            providers = (
+                ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+                if "CoreMLExecutionProvider" in available
+                else ["CPUExecutionProvider"]
+            )
+            self._loaded_providers = providers
+            try:
+                app = FaceAnalysis(name=model_id, providers=providers)
+            except AssertionError:
+                # InsightFace's antelopev2.zip extracts into `<model_id>/<model_id>/*.onnx` on first download;
+                # flatten automatically and retry cleanly!
+                if normalize_insightface_model_dir(model_id):
+                    app = FaceAnalysis(name=model_id, providers=providers)
+                else:
+                    raise
+            app.prepare(ctx_id=0, det_size=(640, 640))
+            self._app = app
+            self._loaded_model_id = model_id
+            return self._app
+
+    def detect_faces(
+        self, image_path: Path, model_id: str = "buffalo_l"
+    ) -> tuple[list[DetectedFaceData], Image.Image]:
+        """Detect faces, evaluate quality (size/blur/yaw), and extract 512-dim ArcFace embeddings."""
+        import cv2
+
+        with Image.open(image_path) as opened:
+            pil_im = ImageOps.exif_transpose(opened).convert("RGB")
+        # Resize very large images to max 1600px for fast, accurate detection
+        if max(pil_im.size) > 1600:
+            pil_im.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+
+        img_w, img_h = pil_im.size
+        rgb_np = np.asarray(pil_im, dtype=np.uint8)
+        bgr_np = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
+
+        app = self._ensure_loaded(model_id=model_id)
+        raw_faces = app.get(bgr_np)
+        results: list[DetectedFaceData] = []
+
+        for f in raw_faces:
+            emb = getattr(f, "normed_embedding", None)
+            if emb is None:
+                raw_emb = getattr(f, "embedding", None)
+                if raw_emb is None:
+                    continue
+                emb = np.asarray(raw_emb, dtype=np.float32)
+                n = float(np.linalg.norm(emb))
+                if n > 1e-8:
+                    emb = emb / n
+            else:
+                emb = np.asarray(emb, dtype=np.float32)
+
+            x1, y1, x2, y2 = [int(round(v)) for v in f.bbox[:4]]
+            x1 = max(0, min(img_w - 1, x1))
+            y1 = max(0, min(img_h - 1, y1))
+            x2 = max(x1 + 1, min(img_w, x2))
+            y2 = max(y1 + 1, min(img_h, y2))
+            bw = x2 - x1
+            bh = y2 - y1
+
+            det_score = float(getattr(f, "det_score", 0.0))
+
+            # Blur metric via Laplacian variance on face region
+            crop_gray = cv2.cvtColor(bgr_np[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            blur_score = float(cv2.Laplacian(crop_gray, cv2.CV_64F).var()) if crop_gray.size > 0 else 0.0
+
+            # Yaw approximation from 5-point landmarks (left eye, right eye, nose)
+            pose_yaw = 0.0
+            kps = getattr(f, "kps", None)
+            if kps is not None and len(kps) >= 3:
+                le_x, re_x, nose_x = float(kps[0][0]), float(kps[1][0]), float(kps[2][0])
+                eye_span = max(1.0, abs(re_x - le_x))
+                eye_mid = 0.5 * (le_x + re_x)
+                pose_yaw = float((nose_x - eye_mid) / (0.5 * eye_span))
+
+            quality_pass = (
+                det_score >= 0.65
+                and min(bw, bh) >= 32
+                and blur_score >= 16.0
+                and abs(pose_yaw) <= 0.68
+            )
+
+            results.append(
+                DetectedFaceData(
+                    bbox_x=round(x1 / max(1, img_w), 5),
+                    bbox_y=round(y1 / max(1, img_h), 5),
+                    bbox_w=round(bw / max(1, img_w), 5),
+                    bbox_h=round(bh / max(1, img_h), 5),
+                    pixel_box=(x1, y1, x2, y2),
+                    det_score=round(det_score, 4),
+                    blur_score=round(blur_score, 2),
+                    pose_yaw=round(pose_yaw, 4),
+                    quality_pass=quality_pass,
+                    embedding=emb,
+                )
+            )
+
+        return results, pil_im
+
+
+def save_face_crop(
+    pil_im: Image.Image, pixel_box: tuple[int, int, int, int], dest_path: Path, size: int = 160
+) -> None:
+    """Save a padded square WebP portrait crop for crisp People & Proposal UI."""
+    x1, y1, x2, y2 = pixel_box
+    img_w, img_h = pil_im.size
+    bw = x2 - x1
+    bh = y2 - y1
+    side = int(max(bw, bh) * 1.45)
+    cx = (x1 + x2) // 2
+    cy = (y1 + y2) // 2
+    nx1 = max(0, cx - side // 2)
+    ny1 = max(0, cy - side // 2)
+    nx2 = min(img_w, nx1 + side)
+    ny2 = min(img_h, ny1 + side)
+    crop = pil_im.crop((nx1, ny1, nx2, ny2))
+    crop = ImageOps.fit(crop, (size, size), method=Image.Resampling.LANCZOS)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest_path.with_name(f"{dest_path.stem}.tmp.webp")
+    crop.save(tmp, format="WEBP", quality=85)
+    os.replace(tmp, dest_path)
+
+
+def _quality_rank(row: dict[str, Any]) -> float:
+    det = float(row.get("det_score") or 0.0)
+    blur = min(1.0, float(row.get("blur_score") or 0.0) / 120.0)
+    frontality = max(0.0, 1.0 - min(1.0, abs(float(row.get("pose_yaw") or 0.0))))
+    size_bonus = min(1.0, (float(row.get("bbox_w") or 0.0) * float(row.get("bbox_h") or 0.0)) * 20.0)
+    return det * 0.35 + blur * 0.25 + frontality * 0.25 + size_bonus * 0.15
+
+
+def build_representative_face_proposals(
+    db: Database,
+    sim_threshold: float = 0.56,
+    max_proposals: int = 40,
+) -> list[dict[str, Any]]:
+    """
+    Cluster unassigned high-quality faces using vectorized cosine similarity graph
+    and propose the best representative face for each cluster, sorted by cluster size.
+    """
+    with db.read() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT f.id, f.media_id, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
+                       f.det_score, f.blur_score, f.pose_yaw, f.quality_pass, f.embedding_blob,
+                       m.filename, m.captured_at
+                FROM face_detections f
+                JOIN media_items m ON m.id = f.media_id
+                WHERE f.match_state = 'unassigned'
+                  AND f.person_id IS NULL
+                  AND f.embedding_blob IS NOT NULL
+                  AND m.is_missing = 0 AND m.hidden = 0
+                ORDER BY f.quality_pass DESC, f.det_score DESC
+                LIMIT 4000
+                """
+            ).fetchall()
+        ]
+
+    if not rows:
+        return []
+
+    # Build L2-normalized embedding matrix
+    embs = np.stack([blob_to_embedding(r["embedding_blob"]) for r in rows], axis=0)
+    norms = np.linalg.norm(embs, axis=1, keepdims=True)
+    embs = embs / np.maximum(norms, 1e-8)
+
+    n = len(rows)
+    # Greedy high-purity leader-follower clustering (prevents chain-drift across distinct people!)
+    # Seed order: highest quality faces first
+    order = sorted(range(n), key=lambda i: (rows[i]["quality_pass"], _quality_rank(rows[i])), reverse=True)
+
+    clusters: list[dict[str, Any]] = []
+    assigned = np.zeros(n, dtype=bool)
+
+    for seed_idx in order:
+        if assigned[seed_idx]:
+            continue
+        # Only allow quality_pass faces to form multi-face seed clusters (fallback if all low-quality)
+        seed_vec = embs[seed_idx]
+        sims = embs @ seed_vec
+        members = [i for i in range(n) if not assigned[i] and float(sims[i]) >= sim_threshold]
+        if not members:
+            members = [seed_idx]
+
+        # Refine centroid once and verify each member against the centroid for extra purity
+        centroid = np.mean(embs[members], axis=0)
+        cnorm = float(np.linalg.norm(centroid))
+        if cnorm > 1e-8:
+            centroid = centroid / cnorm
+        refined = [i for i in members if float(embs[i] @ centroid) >= (sim_threshold - 0.03)]
+        if seed_idx not in refined:
+            refined.append(seed_idx)
+
+        for m_idx in refined:
+            assigned[m_idx] = True
+
+        # Pick best representative face inside the cluster
+        refined_sorted = sorted(refined, key=lambda i: _quality_rank(rows[i]), reverse=True)
+        rep = rows[refined_sorted[0]]
+        samples = [
+            {
+                "face_id": rows[i]["id"],
+                "media_id": rows[i]["media_id"],
+                "crop_url": f"/api/ai/faces/{rows[i]['id']}/crop",
+                "det_score": rows[i]["det_score"],
+            }
+            for i in refined_sorted[:6]
+        ]
+
+        clusters.append(
+            {
+                "cluster_id": f"c_{rep['id']}",
+                "representative_face_id": rep["id"],
+                "representative_media_id": rep["media_id"],
+                "crop_url": f"/api/ai/faces/{rep['id']}/crop",
+                "count": len(refined_sorted),
+                "face_ids": [rows[i]["id"] for i in refined_sorted],
+                "quality_score": round(_quality_rank(rep), 3),
+                "samples": samples,
+            }
+        )
+
+    clusters.sort(key=lambda c: (c["count"], c["quality_score"]), reverse=True)
+    return clusters[:max_proposals]
+
+
+def run_high_precision_reid(
+    db: Database,
+    auto_threshold: float = 0.65,
+    review_threshold: float = 0.45,
+    margin_threshold: float = 0.08,
+) -> dict[str, int]:
+    """
+    High-precision Multi-Prototype Face Re-ID:
+    1) Uses all registered representative prototypes per person (0.72 * max_proto + 0.28 * centroid)
+    2) Checks Top-1 vs Top-2 similarity margin to prevent confusing look-alikes
+    3) Enforces same-photo mutual exclusion (one person cannot match two faces in the same photo)
+    4) Splits matches into 3 bands: auto_confirmed / needs_review / unassigned
+    """
+    with db.read() as conn:
+        people_rows = [dict(r) for r in conn.execute("SELECT id, name FROM people WHERE hidden = 0").fetchall()]
+        if not people_rows:
+            return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
+
+        proto_rows = conn.execute(
+            """
+            SELECT fp.person_id, f.embedding_blob
+            FROM face_prototypes fp
+            JOIN face_detections f ON f.id = fp.face_id
+            WHERE f.embedding_blob IS NOT NULL
+            """
+        ).fetchall()
+
+        # Fallback: also include user_confirmed faces for people who have no explicit prototypes
+        confirmed_rows = conn.execute(
+            """
+            SELECT person_id, embedding_blob
+            FROM face_detections
+            WHERE person_id IS NOT NULL AND match_state = 'user_confirmed' AND embedding_blob IS NOT NULL
+            """
+        ).fetchall()
+
+        target_faces = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, media_id, quality_pass, person_id, match_state, embedding_blob
+                FROM face_detections
+                WHERE match_state IN ('unassigned', 'auto_confirmed', 'needs_review')
+                  AND embedding_blob IS NOT NULL
+                """
+            ).fetchall()
+        ]
+
+        # Also track people already user_confirmed in each media_id for mutual exclusion
+        locked_media_people: dict[int, set[int]] = {}
+        for r in conn.execute(
+            """
+            SELECT media_id, person_id FROM face_detections
+            WHERE person_id IS NOT NULL AND match_state = 'user_confirmed'
+            """
+        ).fetchall():
+            locked_media_people.setdefault(int(r["media_id"]), set()).add(int(r["person_id"]))
+
+    if not target_faces:
+        return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
+
+    person_names = {int(p["id"]): str(p["name"]) for p in people_rows}
+    person_vecs: dict[int, list[np.ndarray]] = {}
+    for r in proto_rows:
+        pid = int(r["person_id"])
+        if pid in person_names:
+            person_vecs.setdefault(pid, []).append(blob_to_embedding(r["embedding_blob"]))
+    for r in confirmed_rows:
+        pid = int(r["person_id"])
+        if pid in person_names and pid not in person_vecs:
+            person_vecs.setdefault(pid, []).append(blob_to_embedding(r["embedding_blob"]))
+
+    active_pids = [pid for pid, vecs in person_vecs.items() if vecs]
+    if not active_pids:
+        return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
+
+    # Precompute prototype matrices and centroids per person
+    proto_mats: dict[int, np.ndarray] = {}
+    centroids: dict[int, np.ndarray] = {}
+    for pid in active_pids:
+        mat = np.stack(person_vecs[pid], axis=0)
+        mat = mat / np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-8)
+        proto_mats[pid] = mat
+        c = np.mean(mat, axis=0)
+        cn = float(np.linalg.norm(c))
+        centroids[pid] = c / cn if cn > 1e-8 else c
+
+    # Score every target face against all active people
+    # Structure: face_id -> {media_id, quality_pass, best_pid, best_score, margin}
+    scored: list[dict[str, Any]] = []
+    for f in target_faces:
+        e = blob_to_embedding(f["embedding_blob"])
+        en = float(np.linalg.norm(e))
+        if en > 1e-8:
+            e = e / en
+
+        person_scores: list[tuple[float, int]] = []
+        for pid in active_pids:
+            max_proto = float(np.max(proto_mats[pid] @ e))
+            cent_sim = float(centroids[pid] @ e)
+            combined = 0.72 * max_proto + 0.28 * cent_sim
+            person_scores.append((combined, pid))
+
+        person_scores.sort(key=lambda x: x[0], reverse=True)
+        top1_score, top1_pid = person_scores[0]
+        top2_score = person_scores[1][0] if len(person_scores) > 1 else 0.0
+        margin = top1_score - top2_score if len(person_scores) > 1 else 1.0
+
+        scored.append(
+            {
+                "face_id": int(f["id"]),
+                "media_id": int(f["media_id"]),
+                "quality_pass": bool(f["quality_pass"]),
+                "top1_pid": top1_pid,
+                "top1_score": round(top1_score, 4),
+                "margin": round(margin, 4),
+                "final_state": "unassigned",
+                "final_pid": None,
+            }
+        )
+
+    # Apply 3-tier threshold + same-photo mutual exclusion
+    # Sort highest score first so strongest match in a photo claims the person first
+    scored.sort(key=lambda x: x["top1_score"], reverse=True)
+    claimed_in_media: dict[int, set[int]] = {
+        mid: set(pids) for mid, pids in locked_media_people.items()
+    }
+
+    auto_cnt = 0
+    review_cnt = 0
+    unassigned_cnt = 0
+
+    for item in scored:
+        mid = item["media_id"]
+        pid = item["top1_pid"]
+        sc = item["top1_score"]
+        mg = item["margin"]
+        already_in_photo = pid in claimed_in_media.get(mid, set())
+
+        if (
+            not already_in_photo
+            and item["quality_pass"]
+            and sc >= auto_threshold
+            and (len(active_pids) == 1 or mg >= margin_threshold)
+        ):
+            item["final_state"] = "auto_confirmed"
+            item["final_pid"] = pid
+            claimed_in_media.setdefault(mid, set()).add(pid)
+            auto_cnt += 1
+        elif not already_in_photo and sc >= review_threshold:
+            item["final_state"] = "needs_review"
+            item["final_pid"] = pid
+            review_cnt += 1
+        else:
+            item["final_state"] = "unassigned"
+            item["final_pid"] = None
+            unassigned_cnt += 1
+
+    # Commit updates and sync person tags on affected media_items
+    affected_media_ids = {item["media_id"] for item in scored}
+    with db.write() as conn:
+        conn.executemany(
+            """
+            UPDATE face_detections
+            SET person_id = ?, match_state = ?, match_score = ?, margin_score = ?
+            WHERE id = ?
+            """,
+            [
+                (
+                    it["final_pid"],
+                    it["final_state"],
+                    it["top1_score"],
+                    it["margin"],
+                    it["face_id"],
+                )
+                for it in scored
+            ],
+        )
+
+        # Refresh auto-assigned person tags for all affected photos
+        for mid in affected_media_ids:
+            conn.execute(
+                "DELETE FROM media_tags WHERE media_id = ? AND source = 'person'",
+                (mid,),
+            )
+            confirmed_people = conn.execute(
+                """
+                SELECT DISTINCT p.name, MAX(COALESCE(f.match_score, 1.0)) AS conf
+                FROM face_detections f
+                JOIN people p ON p.id = f.person_id
+                WHERE f.media_id = ? AND f.match_state IN ('auto_confirmed', 'user_confirmed')
+                GROUP BY p.id
+                """,
+                (mid,),
+            ).fetchall()
+            for cp in confirmed_people:
+                db.attach_tag(conn, mid, cp["name"], "person", "person", float(cp["conf"]))
+            db.refresh_fts_for_media(conn, mid)
+
+    return {
+        "auto_confirmed": auto_cnt,
+        "needs_review": review_cnt,
+        "unassigned": unassigned_cnt,
+    }
+
+
+_FACE_ENGINE: FaceEngine | None = None
+
+
+def get_face_engine() -> FaceEngine:
+    global _FACE_ENGINE
+    if _FACE_ENGINE is None:
+        _FACE_ENGINE = FaceEngine()
+    return _FACE_ENGINE

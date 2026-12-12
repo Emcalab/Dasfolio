@@ -1,0 +1,54 @@
+{
+  "host": "127.0.0.1",
+  "port": 8765,
+  "app_window_mode": "browser",
+  "auto_open_browser": true,
+  "local_db_path": "~/Library/Application Support/Dasfolio/dasfolio.db",
+  "local_thumb_dir": "~/Library/Caches/Dasfolio/thumbs",
+  "local_thumb_max_gb": 10.0,
+  "local_models_dir": "~/Library/Application Support/Dasfolio/models",
+  "das_cache_subdir": ".dasfolio_cache",
+  "das_backup_subdir": ".dasfolio_backup",
+  "das_roots": [
+    {
+      "id": "example-das-1",
+      "name": "PhotoDAS 16TB",
+      "root_path": "/Volumes/PhotoDAS/Photos",
+      "volume_uuid": "",
+      "enabled": true,
+      "auto_sync_on_mount": true,
+      "auto_backup_on_eject": true
+    }
+  ],
+  "indexer": {
+    "scan_workers": 4,
+    "thumb_workers": 4,
+    "thumb_long_edge": 512,
+    "preview_long_edge": 1600,
+    "video_thumbs": true,
+    "gps_interpolation_minutes": 15,
+    "ignore_patterns": [
+      "._*",
+      ".DS_Store",
+      ".Trashes",
+      ".Spotlight-V100",
+      ".fseventsd",
+      ".TemporaryItems",
+      "@eaDir",
+      "#recycle",
+      ".dasfolio_cache",
+      ".dasfolio_backup"
+    ]
+  },
+  "ai": {
+    "face_model_id": "buffalo_l",
+    "scene_model_id": "siglip2-base",
+    "feature_tag_enabled": true,
+    "feature_tag_min_confidence": 0.78,
+    "geo_infer_enabled": false,
+    "geo_infer_min_confidence": 0.85,
+    "face_auto_threshold": 0.65,
+    "face_suggest_threshold": 0.54,
+    "face_second_margin": 0.08
+  }
+}

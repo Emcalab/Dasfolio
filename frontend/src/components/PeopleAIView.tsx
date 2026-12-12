@@ -1,0 +1,728 @@
+import { useEffect, useState } from 'react'
+import {
+  Check,
+  Download,
+  Edit3,
+  EyeOff,
+  GitMerge,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  Star,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react'
+import { api, formatEta } from '../api'
+import type {
+  AIReadiness,
+  AIWorkerStatus,
+  FaceProposal,
+  FaceReviewItem,
+  MediaFilter,
+  PersonItem,
+  StorageItem,
+} from '../types'
+
+interface Props {
+  aiStatus: AIWorkerStatus
+  aiReadiness: AIReadiness
+  storages: StorageItem[]
+  onRefreshAI: () => void
+  onOpenInstallProgress: () => void
+  onJumpToPerson: (filter: MediaFilter, personName?: string) => void
+  onOpenPhoto: (mediaId: number) => void
+  onNotify: (msg: string) => void
+}
+
+type SubTab = 'people' | 'proposals' | 'review' | 'engine'
+
+export function PeopleAIView({
+  aiStatus,
+  aiReadiness,
+  storages,
+  onRefreshAI,
+  onOpenInstallProgress,
+  onJumpToPerson,
+  onOpenPhoto,
+  onNotify,
+}: Props) {
+  const [subTab, setSubTab] = useState<SubTab>('proposals')
+  const [people, setPeople] = useState<PersonItem[]>([])
+  const [proposals, setProposals] = useState<FaceProposal[]>([])
+  const [reviewItems, setReviewItems] = useState<FaceReviewItem[]>([])
+  const [loading, setLoading] = useState(false)
+
+  const [nameInputs, setNameInputs] = useState<Record<number, string>>({})
+  const [linkPersonIds, setLinkPersonIds] = useState<Record<number, string>>({})
+  const [editingPersonId, setEditingPersonId] = useState<number | null>(null)
+  const [editingPersonName, setEditingPersonName] = useState('')
+  const [mergeSource, setMergeSource] = useState('')
+  const [mergeTarget, setMergeTarget] = useState('')
+
+  const [runMode, setRunMode] = useState<'both' | 'face' | 'scene'>('both')
+  const [scopeStorageId, setScopeStorageId] = useState<string>('')
+  const [scopeYear, setScopeYear] = useState<string>('')
+
+  async function loadAll() {
+    setLoading(true)
+    try {
+      const [pRes, propRes, revRes] = await Promise.all([
+        api.listPeople(),
+        api.getFaceProposals(0.56),
+        api.getFaceReviewQueue(),
+      ])
+      setPeople(pRes.people)
+      setProposals(propRes.proposals)
+      setReviewItems(revRes.items)
+      if (pRes.people.length > 0 && propRes.proposals.length === 0 && subTab === 'proposals') {
+        setSubTab('people')
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // M3: Avoid re-running heavy 4,000-face clustering on every face count tick during active AI runs
+  useEffect(() => {
+    if (aiStatus.state === 'running' || aiStatus.state === 'loading_models') {
+      return
+    }
+    loadAll()
+  }, [aiStatus.state, aiStatus.named_people_count])
+
+  const isRunning =
+    aiStatus.state === 'running' ||
+    aiStatus.state === 'loading_models' ||
+    aiStatus.state === 'pausing'
+
+  const canRunSelectedMode =
+    !aiReadiness.any_busy &&
+    (runMode === 'both'
+      ? aiReadiness.all_ready
+      : runMode === 'face'
+        ? aiReadiness.face.ready
+        : aiReadiness.scene.ready)
+
+  async function handleLabelProposal(prop: FaceProposal) {
+    const faceId = prop.representative_face_id
+    const selectedPid = linkPersonIds[faceId]
+    const typedName = (nameInputs[faceId] || '').trim()
+    if (!selectedPid && !typedName) {
+      onNotify('새 인물 이름을 입력하거나 기존 인물을 선택해 주세요.')
+      return
+    }
+    try {
+      const res = await api.labelFace({
+        face_id: faceId,
+        name: selectedPid ? undefined : typedName,
+        person_id: selectedPid ? Number(selectedPid) : undefined,
+        add_as_prototype: true,
+        run_reid_now: true,
+      })
+      onNotify(
+        `대표 얼굴 등록 및 Re-ID 완료 (자동 확정 ${res.reid?.auto_confirmed ?? 0} · 확인 필요 ${res.reid?.needs_review ?? 0})`,
+      )
+      setNameInputs((m) => {
+        const next = { ...m }
+        delete next[faceId]
+        return next
+      })
+      setLinkPersonIds((m) => {
+        const next = { ...m }
+        delete next[faceId]
+        return next
+      })
+      await loadAll()
+      onRefreshAI()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '라벨 지정 실패')
+    }
+  }
+
+  async function handleReviewAction(
+    faceId: number,
+    action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+  ) {
+    try {
+      await api.reviewFace(faceId, action)
+      onNotify(
+        action === 'confirm_as_prototype'
+          ? '대표 얼굴로 추가하고 Re-ID를 보강했습니다.'
+          : action === 'confirm'
+            ? '인물 태그를 확정했습니다.'
+            : action === 'reject'
+              ? '매칭을 해제했습니다.'
+              : '해당 얼굴을 무시 처리했습니다.',
+      )
+      await loadAll()
+      onRefreshAI()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '검토 처리 실패')
+    }
+  }
+
+  async function handleMerge() {
+    if (!mergeSource || !mergeTarget || mergeSource === mergeTarget) {
+      onNotify('서로 다른 두 인물을 선택해 주세요.')
+      return
+    }
+    try {
+      await api.mergePeople(Number(mergeSource), Number(mergeTarget))
+      setMergeSource('')
+      setMergeTarget('')
+      onNotify('두 인물을 병합하고 Re-ID를 재실행했습니다.')
+      await loadAll()
+      onRefreshAI()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '병합 실패')
+    }
+  }
+
+  const facePct =
+    aiStatus.total_eligible > 0
+      ? Math.round((aiStatus.face_done_count / aiStatus.total_eligible) * 1000) / 10
+      : 0
+  const scenePct =
+    aiStatus.total_eligible > 0
+      ? Math.round((aiStatus.scene_done_count / aiStatus.total_eligible) * 1000) / 10
+      : 0
+
+  return (
+    <div className="max-w-6xl mx-auto w-full px-7 py-6 pb-20 space-y-6">
+      {/* Quiet Header */}
+      <header className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-white/[0.07]">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[#F5F5F7]">
+            인물 · AI
+          </h1>
+          <p className="text-xs text-[#98989D] mt-1">
+            {aiStatus.hardware?.face.accelerator || 'CoreML ANE'} · 얼굴 {facePct.toFixed(0)}% · 장면{' '}
+            {scenePct.toFixed(0)}% · 등록 인물 {aiStatus.named_people_count}명
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {isRunning ? (
+            <button
+              onClick={() => api.pauseAI().then(onRefreshAI)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.09] hover:bg-white/[0.14] text-[#F5F5F7] text-xs font-medium"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              일시정지
+            </button>
+          ) : (
+            <>
+              {aiStatus.state === 'paused' && (
+                <button
+                  onClick={() => api.resumeAI().then(onRefreshAI)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  이어서 분석
+                </button>
+              )}
+              <button
+                disabled={!canRunSelectedMode}
+                title={
+                  canRunSelectedMode
+                    ? 'AI 분석 시작'
+                    : 'AI 모델 설치 및 업데이트 완료 후 사용할 수 있습니다.'
+                }
+                onClick={() =>
+                  api
+                    .startAI({
+                      mode: runMode,
+                      storage_id: scopeStorageId ? Number(scopeStorageId) : null,
+                      year: scopeYear ? Number(scopeYear) : null,
+                    })
+                    .then(() => {
+                      onNotify('독립 AI 분석을 시작했습니다.')
+                      onRefreshAI()
+                    })
+                    .catch((e) => onNotify(e instanceof Error ? e.message : 'AI 시작 실패'))
+                }
+                className="px-3.5 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-35 disabled:cursor-not-allowed text-white text-xs font-medium transition"
+              >
+                AI 분석 시작
+              </button>
+            </>
+          )}
+          <button
+            disabled={!aiReadiness.face.ready || aiReadiness.any_busy}
+            onClick={async () => {
+              const res = await api.runReID()
+              onNotify(
+                `Re-ID 재매칭 완료 (확정 ${res.reid.auto_confirmed} · 확인 필요 ${res.reid.needs_review})`,
+              )
+              await loadAll()
+              onRefreshAI()
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-35 disabled:cursor-not-allowed text-[#E5E5EA] text-xs transition"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Re-ID 재매칭
+          </button>
+
+          {!aiReadiness.all_ready && (
+            <div className="relative group">
+              <button
+                disabled={aiReadiness.any_busy}
+                onClick={async () => {
+                  onOpenInstallProgress()
+                  if (!aiReadiness.any_busy) {
+                    await api.installAIModels('both')
+                    onNotify('AI 모델 1회성 설치를 시작했습니다.')
+                    onRefreshAI()
+                  }
+                }}
+                title="1회성으로 동작됩니다. 최초 1회 다운로드 후 오프라인으로 동작합니다."
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A84FF]/15 hover:bg-[#0A84FF]/25 disabled:opacity-45 text-[#409CFF] text-xs font-medium transition"
+              >
+                {aiReadiness.any_busy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                {aiReadiness.any_busy ? '설치/업데이트 중' : 'AI 모델 설치'}
+              </button>
+              <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition absolute right-0 top-full mt-2 w-60 rounded-lg border border-white/[0.12] bg-[#232328] px-3 py-2 text-[11px] text-[#E5E5EA] shadow-xl z-30">
+                1회성으로 동작됩니다. 최초 1회 설치 완료 후 버튼이 사라지고 오프라인으로 동작합니다.
+              </div>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Live Progress Strip */}
+      {isRunning && (
+        <div className="rounded-xl border border-white/[0.08] bg-[#1B1B1F] p-3.5 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 text-[#F5F5F7] font-medium">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0A84FF]" />
+              {aiStatus.stage_label}
+            </span>
+            <span className="text-[#98989D] tabular-nums">
+              {aiStatus.percent.toFixed(1)}% ({aiStatus.processed}/{aiStatus.total})
+              {aiStatus.eta_seconds != null ? ` · ${formatEta(aiStatus.eta_seconds)}` : ''}
+            </span>
+          </div>
+          <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+            <div
+              className="h-full bg-[#0A84FF] transition-all duration-300"
+              style={{ width: `${Math.max(3, aiStatus.percent)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* macOS Segmented Sub-Tabs */}
+      <div className="inline-flex items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
+        {(
+          [
+            ['proposals', `대표 얼굴 제안 (${proposals.length})`],
+            ['people', `등록된 인물 (${people.length})`],
+            ['review', `확인 필요 (${reviewItems.length})`],
+            ['engine', '분석 범위 · 제어'],
+          ] as const
+        ).map(([k, lbl]) => (
+          <button
+            key={k}
+            onClick={() => setSubTab(k)}
+            className={`px-3 py-1.5 rounded-[6px] transition ${
+              subTab === k
+                ? 'bg-white/[0.14] text-white font-medium shadow-sm'
+                : 'text-[#98989D] hover:text-[#F5F5F7]'
+            }`}
+          >
+            {lbl}
+          </button>
+        ))}
+      </div>
+
+      {/* Proposals */}
+      {subTab === 'proposals' && (
+        <section>
+          {proposals.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-xs text-[#636366]">
+              제안할 미분류 대표 얼굴이 없습니다. 상단의 「AI 분석 시작」으로 얼굴 임베딩을 먼저 추출해 주세요.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {proposals.map((prop) => {
+                const fid = prop.representative_face_id
+                return (
+                  <div
+                    key={prop.cluster_id}
+                    className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-4 space-y-3"
+                  >
+                    <div className="flex items-start gap-3">
+                      <img
+                        src={prop.crop_url}
+                        alt="대표 얼굴"
+                        onClick={() => onOpenPhoto(prop.representative_media_id)}
+                        className="w-16 h-16 rounded-full object-cover bg-[#111113] border border-white/[0.12] cursor-pointer hover:opacity-90 transition shrink-0"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-[#F5F5F7]">
+                            유사 얼굴 {prop.count}건
+                          </span>
+                          <span className="text-[11px] text-[#636366] tabular-nums">
+                            품질 {(prop.quality_score * 100).toFixed(0)}
+                          </span>
+                        </div>
+                        <div className="flex gap-1 overflow-x-auto">
+                          {prop.samples.slice(1, 6).map((s) => (
+                            <img
+                              key={s.face_id}
+                              src={s.crop_url}
+                              alt="샘플"
+                              onClick={() => onOpenPhoto(s.media_id)}
+                              className="w-7 h-7 rounded-full object-cover bg-[#111113] cursor-pointer opacity-80 hover:opacity-100"
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <input
+                        value={nameInputs[fid] || ''}
+                        onChange={(e) => {
+                          setNameInputs((m) => ({ ...m, [fid]: e.target.value }))
+                          if (e.target.value) setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
+                        }}
+                        onKeyDown={(e) => e.key === 'Enter' && handleLabelProposal(prop)}
+                        placeholder="인물 이름 입력"
+                        className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366]"
+                      />
+                      {people.length > 0 && (
+                        <select
+                          value={linkPersonIds[fid] || ''}
+                          onChange={(e) => {
+                            setLinkPersonIds((m) => ({ ...m, [fid]: e.target.value }))
+                            if (e.target.value) setNameInputs((m) => ({ ...m, [fid]: '' }))
+                          }}
+                          className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
+                        >
+                          <option value="">또는 기존 인물 대표 얼굴로 추가...</option>
+                          {people.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} (대표 {p.prototype_count})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <div className="flex gap-1.5">
+                        <button
+                          onClick={() => handleLabelProposal(prop)}
+                          className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          지정 & Re-ID
+                        </button>
+                        <button
+                          onClick={() => handleReviewAction(fid, 'ignore')}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[#98989D] hover:text-white text-xs"
+                          title="무시"
+                        >
+                          <EyeOff className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* People Grid (Apple Photos People Circles) */}
+      {subTab === 'people' && (
+        <section className="space-y-5">
+          {people.length >= 2 && (
+            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-4 py-3 flex flex-wrap items-center gap-2 text-xs">
+              <GitMerge className="w-3.5 h-3.5 text-[#98989D]" />
+              <span className="text-[#98989D]">인물 병합</span>
+              <select
+                value={mergeSource}
+                onChange={(e) => setMergeSource(e.target.value)}
+                className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
+              >
+                <option value="">합칠 인물...</option>
+                {people.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.photo_count})
+                  </option>
+                ))}
+              </select>
+              <span className="text-[#636366]">→</span>
+              <select
+                value={mergeTarget}
+                onChange={(e) => setMergeTarget(e.target.value)}
+                className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
+              >
+                <option value="">대상 인물...</option>
+                {people.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.photo_count})
+                  </option>
+                ))}
+              </select>
+              <button
+                onClick={handleMerge}
+                className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium"
+              >
+                병합
+              </button>
+            </div>
+          )}
+
+          {people.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-xs text-[#636366]">
+              등록된 인물이 없습니다. 「대표 얼굴 제안」에서 이름을 지정해 주세요.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-6 pt-2">
+              {people.map((p) => (
+                <div key={p.id} className="group flex flex-col items-center text-center gap-2">
+                  <div
+                    onClick={() => onJumpToPerson({ person_id: p.id, stack_pairs: true }, p.name)}
+                    className="w-28 h-28 rounded-full overflow-hidden bg-[#1C1C20] border border-white/[0.1] group-hover:border-[#0A84FF] cursor-pointer transition"
+                  >
+                    {p.crop_url ? (
+                      <img src={p.crop_url} alt={p.name} className="w-full h-full object-cover" />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-[#636366]">
+                        <Users className="w-8 h-8" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="min-w-0 w-full">
+                    {editingPersonId === p.id ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          autoFocus
+                          value={editingPersonName}
+                          onChange={(e) => setEditingPersonName(e.target.value)}
+                          onKeyDown={async (e) => {
+                            if (e.key === 'Enter' && editingPersonName.trim()) {
+                              await api.updatePerson(p.id, { name: editingPersonName.trim() })
+                              setEditingPersonId(null)
+                              loadAll()
+                            } else if (e.key === 'Escape') {
+                              setEditingPersonId(null)
+                            }
+                          }}
+                          className="w-full rounded bg-[#111113] border border-[#0A84FF] px-1.5 py-0.5 text-xs text-white text-center"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!editingPersonName.trim()) return
+                            await api.updatePerson(p.id, { name: editingPersonName.trim() })
+                            setEditingPersonId(null)
+                            loadAll()
+                          }}
+                          className="p-1 rounded bg-[#0A84FF] text-white shrink-0"
+                          title="저장"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => onJumpToPerson({ person_id: p.id, stack_pairs: true }, p.name)}
+                        className="font-medium text-[13px] text-[#F5F5F7] hover:text-[#0A84FF] truncate block w-full"
+                      >
+                        {p.name}
+                      </button>
+                    )}
+                    <div className="text-[11px] text-[#636366] tabular-nums">
+                      {p.photo_count.toLocaleString()}장 · 대표 {p.prototype_count}
+                    </div>
+                  </div>
+                  <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition">
+                    <button
+                      onClick={() => {
+                        setEditingPersonId(p.id)
+                        setEditingPersonName(p.name)
+                      }}
+                      className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-white"
+                      title="이름 변경"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={async () => {
+                        if (!confirm(`'${p.name}' 인물 라벨을 삭제할까요?`)) return
+                        await api.deletePerson(p.id)
+                        loadAll()
+                        onRefreshAI()
+                      }}
+                      className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#FF453A]"
+                      title="삭제"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Needs Review Queue */}
+      {subTab === 'review' && (
+        <section>
+          {reviewItems.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-xs text-[#98989D]">
+              확인 대기 중인 애매한 매칭이 없습니다.
+            </div>
+          ) : (
+            <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#1B1B1F] overflow-hidden">
+              {reviewItems.map((it) => (
+                <div
+                  key={it.face_id}
+                  className="px-4 py-3.5 flex items-center justify-between gap-4 hover:bg-white/[0.02]"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <img
+                      src={it.face_crop_url}
+                      alt="후보 얼굴"
+                      onClick={() => onOpenPhoto(it.media_id)}
+                      className="w-14 h-14 rounded-full object-cover bg-[#111113] cursor-pointer border border-white/[0.14] shrink-0"
+                    />
+                    <span className="text-[#636366] text-xs">≈</span>
+                    {it.person_crop_url && (
+                      <img
+                        src={it.person_crop_url}
+                        alt={it.person_name}
+                        className="w-12 h-12 rounded-full object-cover bg-[#111113] border border-white/[0.08] shrink-0"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[13px] text-[#F5F5F7] truncate">
+                        {it.person_name}?
+                      </div>
+                      <div className="text-[11px] text-[#98989D] tabular-nums">
+                        유사도 {(it.match_score * 100).toFixed(1)}%
+                        {it.margin_score != null ? ` · 마진 ${(it.margin_score * 100).toFixed(1)}%` : ''}
+                      </div>
+                      <div className="text-[10px] text-[#636366] truncate">{it.filename}</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      onClick={() => handleReviewAction(it.face_id, 'confirm')}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium inline-flex items-center gap-1"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      맞음
+                    </button>
+                    <button
+                      onClick={() => handleReviewAction(it.face_id, 'confirm_as_prototype')}
+                      className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] text-xs inline-flex items-center gap-1"
+                      title="확정 + 대표 얼굴로 추가"
+                    >
+                      <Star className="w-3.5 h-3.5" />
+                      대표추가
+                    </button>
+                    <button
+                      onClick={() => handleReviewAction(it.face_id, 'reject')}
+                      className="px-2 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#98989D] hover:text-white text-xs"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => handleReviewAction(it.face_id, 'ignore')}
+                      className="px-2 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#636366] hover:text-white text-xs"
+                      title="무시"
+                    >
+                      <EyeOff className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Scope & Engine Controls */}
+      {subTab === 'engine' && (
+        <section className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-5 space-y-4 text-xs">
+          <div className="space-y-1">
+            <h2 className="font-semibold text-[13px] text-[#F5F5F7]">우선 범위 AI 분석</h2>
+            <p className="text-[#98989D]">
+              특정 DAS나 연도부터 먼저 분석할 수 있습니다. 로컬 썸네일이 있으면 DAS 미연결 시에도 분석이 이어집니다.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label className="space-y-1">
+              <span className="text-[#98989D]">분석 엔진</span>
+              <select
+                value={runMode}
+                onChange={(e) => setRunMode(e.target.value as 'both' | 'face' | 'scene')}
+                className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-2 text-[#F5F5F7]"
+              >
+                <option value="both">얼굴 Re-ID + SigLIP 2 함께</option>
+                <option value="face">얼굴 Re-ID만</option>
+                <option value="scene">SigLIP 2 장면 · 피처만</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#98989D]">대상 DAS</span>
+              <select
+                value={scopeStorageId}
+                onChange={(e) => setScopeStorageId(e.target.value)}
+                className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-2 text-[#F5F5F7]"
+              >
+                <option value="">전체</option>
+                {storages.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#98989D]">우선 연도</span>
+              <input
+                value={scopeYear}
+                onChange={(e) => setScopeYear(e.target.value.replace(/[^0-9]/g, ''))}
+                placeholder="예: 2025 (비우면 최신순 전체)"
+                className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366]"
+              />
+            </label>
+          </div>
+          <button
+            disabled={isRunning || loading || !canRunSelectedMode}
+            onClick={() =>
+              api
+                .startAI({
+                  mode: runMode,
+                  storage_id: scopeStorageId ? Number(scopeStorageId) : null,
+                  year: scopeYear ? Number(scopeYear) : null,
+                })
+                .then(() => {
+                  onNotify('선택 범위로 AI 분석을 시작했습니다.')
+                  onRefreshAI()
+                })
+                .catch((e) => onNotify(e instanceof Error ? e.message : 'AI 시작 실패'))
+            }
+            className="px-4 py-2 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-35 disabled:cursor-not-allowed text-white font-medium"
+          >
+            이 조건으로 실행
+          </button>
+        </section>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,523 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '../App'
+import { api } from '../api'
+import type { MediaItem } from '../types'
+
+class MockEventSource {
+  onmessage: ((ev: MessageEvent) => void) | null = null
+  close() {}
+}
+
+describe('App Sidebar Actions', () => {
+  beforeEach(() => {
+    vi.stubGlobal('EventSource', MockEventSource)
+    vi.spyOn(api, 'getSettings').mockResolvedValue({
+      bootstrap: {
+        db_path: '~/dasfolio.db',
+        local_thumb_dir: '~/thumbs',
+        local_preview_dir: '~/previews',
+        host: '127.0.0.1',
+        port: 8765,
+        auth_mode: 'none',
+        app_window_mode: 'browser',
+        auto_open_browser: true,
+      },
+      runtime: {
+        strict_das_readonly: false,
+        default_thumb_location: 'local',
+        default_preview_location: 'das',
+        local_thumb_max_gb: 10,
+        preview_cache_max_gb: 20,
+        auto_backup_to_das: true,
+        backup_keep_count: 5,
+        on_das_connect: 'auto_sync',
+        indexer_workers: 4,
+        indexer_batch_size: 50,
+        low_power_mode: false,
+        date_fallback_filename: true,
+        gps_time_interpolation_enabled: true,
+        gps_time_interpolation_hours: 2,
+        stack_raw_jpg_default: true,
+        global_exclude_patterns: [],
+        folder_tag_rules: [],
+        face_model_id: 'buffalo_l',
+        scene_model_id: 'google/siglip2-base-patch16-256',
+        ai_feature_tags_enabled: true,
+        ai_feature_confidence_threshold: 0.78,
+        ai_geoclip_enabled: false,
+        ai_geoclip_confidence_threshold: 0.85,
+        face_reid_auto_threshold: 0.65,
+        face_reid_review_threshold: 0.45,
+        face_reid_margin_threshold: 0.08,
+        finder_integration_enabled: true,
+      },
+      is_local_client: true,
+      stats: {
+        db_size_bytes: 0,
+        local_thumb_size_bytes: 0,
+        local_preview_size_bytes: 0,
+        mounted_volumes: [],
+        binaries: { exiftool: null, ffmpeg: null, ffprobe: null },
+      },
+    })
+    vi.spyOn(api, 'listStorages').mockResolvedValue({ storages: [] })
+    vi.spyOn(api, 'getIndexerStatus').mockResolvedValue({
+      state: 'idle',
+      job_id: null,
+      job_type: null,
+      storage_id: null,
+      storage_name: null,
+      stage_label: '대기 중',
+      total: 0,
+      processed: 0,
+      failed: 0,
+      percent: 100,
+      items_per_sec: 0,
+      eta_seconds: null,
+      current_file: null,
+      message: null,
+      last_completed_at: null,
+      total_library_items: 0,
+      total_failed_items: 0,
+    })
+    vi.spyOn(api, 'getAIStatus').mockResolvedValue({
+      state: 'idle',
+      mode: 'both',
+      stage_label: '대기 중',
+      total: 0,
+      processed: 0,
+      failed: 0,
+      faces_found: 0,
+      tags_added: 0,
+      percent: 0,
+      items_per_sec: 0,
+      eta_seconds: null,
+      current_file: null,
+      message: null,
+      total_eligible: 0,
+      face_done_count: 0,
+      scene_done_count: 0,
+      total_faces: 0,
+      named_people_count: 0,
+      needs_review_count: 0,
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        any_ready: false,
+        all_ready: false,
+        any_busy: false,
+      },
+    })
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({ albums: [] })
+    vi.spyOn(api, 'listSmartCategories').mockResolvedValue({ smart_categories: [] })
+    vi.spyOn(api, 'getTimelineBuckets').mockResolvedValue({
+      buckets: [
+        { year: 2025, month: 11, count: 42 },
+        { year: 2025, month: 5, count: 18 },
+        { year: 2024, month: 8, count: 65 },
+      ],
+    })
+    vi.spyOn(api, 'getDashboard').mockResolvedValue({
+      overview: {
+        total_items: 0, total_bytes: 0, photo_count: 0, photo_bytes: 0, raw_count: 0, raw_bytes: 0,
+        video_count: 0, video_bytes: 0, indexed_ok: 0, place_tagged: 0, gps_exif_count: 0,
+        gps_inferred_count: 0, favorite_count: 0, rated_count: 0, pick_count: 0, reject_count: 0,
+        curated_count: 0, raw_paired_count: 0, album_count: 0, smart_category_count: 0,
+      },
+      rates: { indexed_rate: 100, place_rate: 0, curated_rate: 0, raw_ratio: 0 },
+      by_year: [], by_raw_ext: [], top_places: [], top_cameras: [], top_user_tags: [], featured: [],
+    })
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listAIModels').mockResolvedValue({
+      active: { face_model_id: 'buffalo_l', scene_model_id: 'google/siglip2-base-patch16-256' },
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        any_ready: false, all_ready: false, any_busy: false,
+      },
+      affected_counts: { face: 0, scene: 0 },
+      face_models: [],
+      scene_models: [],
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('opens AddStorageModal from sidebar + and + 경로 연결하기 even while on Settings tab', async () => {
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('+ 경로 연결하기')).toBeInTheDocument())
+
+    // Navigate to Settings tab first (reproduces the exact bug where clicking + did nothing!)
+    fireEvent.click(screen.getByText('설정'))
+    await waitFor(() => expect(screen.getByText(/엄격한 DAS 읽기 전용 모드/)).toBeInTheDocument())
+
+    // Clicking sidebar `+` button opens AddStorageModal immediately
+    fireEvent.click(screen.getByTitle('DAS 경로 추가'))
+    expect(screen.getByText('DAS 사진 경로 추가')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('취소'))
+    expect(screen.queryByText('DAS 사진 경로 추가')).not.toBeInTheDocument()
+
+    // Clicking `+ 경로 연결하기` also opens AddStorageModal immediately
+    fireEvent.click(screen.getByText('+ 경로 연결하기'))
+    expect(screen.getByText('DAS 사진 경로 추가')).toBeInTheDocument()
+  })
+
+  it('opens AIInstallProgressModal when clicking sidebar AI 모델 설치', async () => {
+    const installSpy = vi.spyOn(api, 'installAIModels').mockResolvedValue({
+      ok: true,
+      already_installed: false,
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'installing', target_model_id: 'buffalo_l', message: '시작 중', percent: 5, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'installing', target_model_id: 'google/siglip2-base-patch16-256', message: '시작 중', percent: 5, ready: false },
+        any_ready: false,
+        all_ready: false,
+        any_busy: true,
+        logs: [{ ts: '10:30:00', kind: 'system', level: 'step', text: '설치 시작' }],
+      },
+    })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('AI 모델 설치')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('AI 모델 설치'))
+
+    await waitFor(() => expect(installSpy).toHaveBeenCalledWith('both'))
+    expect(screen.getByText('로컬 AI 모델 설치 · 준비 중')).toBeInTheDocument()
+  })
+
+  it('adjusts photo and album grid sizes and toggles aspect fit with localStorage persistence', async () => {
+    window.localStorage.clear()
+    vi.spyOn(api, 'queryMedia').mockResolvedValue({
+      items: [],
+      total: 0,
+      has_more: false,
+      next_cursor: null,
+    })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('모든 사진')).toBeInTheDocument())
+
+    // Timeline photo size slider & aspect toggle
+    fireEvent.click(screen.getByText('모든 사진'))
+    const photoSlider = (await screen.findByLabelText('사진 크기 조절')) as HTMLInputElement
+    expect(photoSlider.value).toBe('180')
+    fireEvent.click(screen.getByLabelText('사진 크게'))
+    expect(photoSlider.value).toBe('200')
+    expect(window.localStorage.getItem('dasfolio_tile_size')).toBe('200')
+
+    fireEvent.click(screen.getByLabelText('원본 비율로 보기'))
+    expect(window.localStorage.getItem('dasfolio_tile_fit')).toBe('contain')
+
+    // Albums cover size slider
+    fireEvent.click(screen.getByText('앨범'))
+    const albumSlider = (await screen.findByLabelText('앨범 크기 조절')) as HTMLInputElement
+    expect(albumSlider.value).toBe('210')
+    fireEvent.click(screen.getByLabelText('앨범 크게'))
+    expect(albumSlider.value).toBe('230')
+    expect(window.localStorage.getItem('dasfolio_album_tile_size')).toBe('230')
+  })
+
+  it('automatically loads next page via IntersectionObserver infinite scroll', async () => {
+    let ioCallback: IntersectionObserverCallback | null = null
+    class MockIntersectionObserver {
+      constructor(cb: IntersectionObserverCallback) {
+        ioCallback = cb
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver)
+
+    vi.spyOn(api, 'listStorages').mockResolvedValue({
+      storages: [
+        {
+          id: 1,
+          name: 'PhotoDAS',
+          volume_uuid: 'UUID-1',
+          volume_name: 'PhotoDAS',
+          root_rel_path: 'Photos',
+          last_mount_path: '/Volumes/PhotoDAS',
+          root_abs_path: '/Volumes/PhotoDAS/Photos',
+          preview_cache_dir: null,
+          thumb_location: 'local',
+          exclude_patterns: [],
+          status: 'online',
+          auto_sync_enabled: 1,
+          item_count: 200,
+          raw_count: 0,
+          total_bytes: 1000,
+          last_seen_at: null,
+          last_synced_at: null,
+          last_backup_at: null,
+        },
+      ],
+    })
+    const querySpy = vi
+      .spyOn(api, 'queryMedia')
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 10,
+            storage_id: 1,
+            rel_path: 'a.jpg',
+            dir_path: '',
+            filename: 'a.jpg',
+            ext: '.jpg',
+            media_type: 'photo',
+            file_size: 100,
+            captured_at: '2025-05-01T10:00:00',
+            favorite: 0,
+            rating: 0,
+            pick_flag: 'none',
+            storage_status: 'online',
+            is_online: true,
+            thumb_url: '/api/media/10/thumb',
+            preview_url: '/api/media/10/preview',
+            original_url: '/api/media/10/original',
+          } as unknown as MediaItem,
+        ],
+        total: 200,
+        has_more: true,
+        next_cursor: { captured_at: '2025-05-01T10:00:00', id: 10 },
+      })
+      .mockResolvedValueOnce({
+        items: [],
+        total: 200,
+        has_more: false,
+        next_cursor: null,
+      })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('모든 사진')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('모든 사진'))
+
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(ioCallback).not.toBeNull())
+
+    ioCallback!(
+      [{ isIntersecting: true } as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    )
+
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(2))
+    expect(querySpy).toHaveBeenNthCalledWith(
+      2,
+      expect.any(Object),
+      { captured_at: '2025-05-01T10:00:00', id: 10 },
+      120,
+    )
+  })
+
+  it('expands year -> month tree in sidebar and filters timeline by year and month', async () => {
+    const querySpy = vi.spyOn(api, 'queryMedia').mockResolvedValue({
+      items: [],
+      total: 42,
+      has_more: false,
+      next_cursor: null,
+    })
+
+    render(<App />)
+    // Sidebar shows year with total count (42 + 18 = 60)
+    await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
+    expect(screen.getByText('60')).toBeInTheDocument()
+
+    // Expand 2025 -> reveals 11월 and 5월
+    fireEvent.click(screen.getByLabelText('2025년 월 펼치기'))
+    fireEvent.click(await screen.findByText('11월'))
+
+    await waitFor(() =>
+      expect(querySpy).toHaveBeenCalledWith(
+        expect.objectContaining({ year: 2025, month: 11, stack_pairs: true }),
+        null,
+        120,
+      ),
+    )
+    expect(screen.getByText('2025년 11월')).toBeInTheDocument()
+  })
+
+  it('opens Create Album modal when clicking 생성 with empty input and creates album cleanly', async () => {
+    const createAlbumSpy = vi.spyOn(api, 'createAlbum').mockResolvedValue({ id: 7 })
+    vi.spyOn(api, 'listAlbums')
+      .mockResolvedValueOnce({ albums: [] })
+      .mockResolvedValueOnce({ albums: [] })
+      .mockResolvedValueOnce({
+        albums: [
+          {
+            id: 7,
+            name: '오키나와 여행',
+            description: '가족 여행',
+            cover_media_id: null,
+            effective_cover_id: null,
+            item_count: 0,
+          },
+        ],
+      })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getAllByText('앨범').length).toBeGreaterThan(0))
+    fireEvent.click(screen.getAllByText('앨범')[0])
+
+    // Clicking 생성 with empty inline input opens the Create Album modal
+    fireEvent.click(await screen.findByText('생성'))
+    expect(await screen.findByPlaceholderText('예: 2025 오키나와 여행')).toBeInTheDocument()
+
+    fireEvent.change(screen.getByPlaceholderText('예: 2025 오키나와 여행'), {
+      target: { value: '오키나와 여행' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('간단한 메모나 설명'), {
+      target: { value: '가족 여행' },
+    })
+    fireEvent.click(screen.getByText('앨범 생성'))
+
+    await waitFor(() => expect(createAlbumSpy).toHaveBeenCalledWith('오키나와 여행', '가족 여행'))
+    expect(await screen.findByText('오키나와 여행')).toBeInTheDocument()
+  })
+
+  it('clears stale year/storage filters when clicking RAW 보관함 in sidebar', async () => {
+    const querySpy = vi.spyOn(api, 'queryMedia').mockResolvedValue({
+      items: [],
+      total: 0,
+      has_more: false,
+      next_cursor: null,
+    })
+    vi.spyOn(api, 'getRawSummary').mockResolvedValue({
+      summary: { total_raw: 11322, total_bytes: 1000, paired_count: 0, raw_only_count: 11322 },
+      by_ext: [{ ext: '.cr3', count: 11322, total_bytes: 1000 }],
+    })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
+
+    // First filter timeline to 2025
+    fireEvent.click(screen.getByText('2025년'))
+    await waitFor(() =>
+      expect(querySpy).toHaveBeenCalledWith(
+        expect.objectContaining({ year: 2025 }),
+        null,
+        120,
+      ),
+    )
+
+    // Clicking RAW 보관함 in sidebar resets year filter so ALL RAWs are queried
+    fireEvent.click(screen.getAllByText('RAW 보관함')[0])
+    await waitFor(() =>
+      expect(querySpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ media_type: 'raw', stack_pairs: false }),
+        null,
+        120,
+      ),
+    )
+    const lastFilter = querySpy.mock.calls[querySpy.mock.calls.length - 1][0]
+    expect(lastFilter.year).toBeUndefined()
+  })
+
+  it('opens Save-to-Album modal from filtered timeline and supports create & append to existing album', async () => {
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        {
+          id: 9,
+          name: '가족 베스트',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 15,
+        },
+      ],
+    })
+    const saveAlbumSpy = vi.spyOn(api, 'saveToAlbumFromFilter').mockResolvedValue({
+      ok: true,
+      album_id: 12,
+      album_name: '2025 베스트',
+      added_count: 12,
+      total_in_album: 12,
+    })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
+
+    // Activate a filter (2025년) so 앨범에 저장 button appears
+    fireEvent.click(screen.getByText('2025년'))
+    const saveBtn = await screen.findByText('앨범에 저장')
+    fireEvent.click(saveBtn)
+
+    // Modal opens with auto-suggested album name and both create / append modes
+    const dialog = await screen.findByRole('dialog', { name: '앨범에 저장' })
+    expect(dialog).toBeInTheDocument()
+    const input = screen.getByPlaceholderText('예: 2025 오키나와 여행') as HTMLInputElement
+    expect(input.value).toBe('2025년')
+
+    fireEvent.change(input, { target: { value: '2025 베스트' } })
+    fireEvent.click(screen.getByText('새 앨범으로 저장'))
+
+    await waitFor(() =>
+      expect(saveAlbumSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'create',
+          name: '2025 베스트',
+          filter: expect.objectContaining({ year: 2025 }),
+        }),
+      ),
+    )
+
+    // Also verify switching to Existing Album mode
+    fireEvent.click(await screen.findByText('앨범에 저장'))
+    fireEvent.click(await screen.findByText(/기존 앨범에 추가/))
+    fireEvent.click(await screen.findByText('가족 베스트'))
+    fireEvent.click(screen.getByText('선택한 앨범에 추가'))
+
+    await waitFor(() =>
+      expect(saveAlbumSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          mode: 'append',
+          album_id: 9,
+          filter: expect.objectContaining({ year: 2025 }),
+        }),
+      ),
+    )
+  })
+
+  it('saves a Smart Category with readable Korean filter condition chips in Albums view', async () => {
+    const createSmartSpy = vi.spyOn(api, 'createSmartCategory').mockResolvedValue({ id: 7 })
+    vi.spyOn(api, 'listSmartCategories')
+      .mockResolvedValueOnce({ smart_categories: [] })
+      .mockResolvedValue({
+        smart_categories: [
+          {
+            id: 7,
+            name: '2025 베스트 필터',
+            icon: 'sparkles',
+            filter: { year: 2025, favorite: true, stack_pairs: true },
+          },
+        ],
+      })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByText('2025년'))
+    fireEvent.click(await screen.findByText('스마트 필터 저장'))
+
+    const dialog = await screen.findByRole('dialog', { name: '스마트 카테고리 저장' })
+    expect(dialog).toBeInTheDocument()
+    const input = screen.getByPlaceholderText('예: 2025 일본 · 즐겨찾기') as HTMLInputElement
+    fireEvent.change(input, { target: { value: '2025 베스트 필터' } })
+    fireEvent.click(dialog.querySelector('button.bg-\\[\\#BF5AF2\\]')!)
+
+    await waitFor(() =>
+      expect(createSmartSpy).toHaveBeenCalledWith(
+        '2025 베스트 필터',
+        expect.objectContaining({ year: 2025 }),
+      ),
+    )
+
+    // Navigate to 앨범 tab and verify human-readable chips (not raw JSON)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    expect((await screen.findAllByText('2025 베스트 필터')).length).toBeGreaterThanOrEqual(2)
+    expect(screen.getAllByText('2025년').length).toBeGreaterThan(0)
+    expect(screen.getByText('즐겨찾기')).toBeInTheDocument()
+  })
+})

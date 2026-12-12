@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Swift / macOS App Build
+app/.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+dist/
+build/
+*.app
+*.dmg
+*.zip
+*.DS_Store
+._*
+
+# Local runtime / data & secrets (never commit!)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+auth.json
+credentials.json
+*secret*
+*token*
+TODO.local.md

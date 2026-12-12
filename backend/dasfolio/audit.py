@@ -1,0 +1,292 @@
+"""Integrity audit engine: missing/orphan detection, failed items, missing thumbs, and 2-stage duplicate verification."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from .config import BootstrapConfig
+from .db import Database, utcnow_iso
+from .media_utils import classify_media_type, compute_full_sha256, matches_exclude
+from .volumes import get_storage_thumb_dir, resolve_storage_mount
+
+
+def run_integrity_audit(
+    db: Database,
+    bootstrap: BootstrapConfig,
+    storage_id: int | None = None,
+    verify_duplicates_sha256: bool = True,
+    max_samples: int = 200,
+) -> dict[str, Any]:
+    """Run a comprehensive non-destructive integrity audit across registered storages."""
+    settings = db.get_runtime_settings()
+
+    with db.read() as conn:
+        if storage_id is not None:
+            storages = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM storages WHERE id = ?", (storage_id,)).fetchall()
+            ]
+        else:
+            storages = [
+                dict(r) for r in conn.execute("SELECT * FROM storages ORDER BY id ASC").fetchall()
+            ]
+
+    storage_map = {st["id"]: st for st in storages}
+    if not storage_map:
+        return {
+            "summary": {
+                "total_indexed": 0,
+                "missing_orphans": 0,
+                "failed_items": 0,
+                "incomplete_items": 0,
+                "missing_thumbs": 0,
+                "unindexed_on_disk": 0,
+                "duplicate_groups": 0,
+                "duplicate_extra_bytes": 0,
+            },
+            "orphans": [],
+            "failed": [],
+            "incomplete": [],
+            "missing_thumbs": [],
+            "unindexed_samples": [],
+            "duplicates": [],
+        }
+
+    # Resolve current mount state
+    for st in storages:
+        is_online, resolved_root, mount_path = resolve_storage_mount(st)
+        st["status"] = "online" if is_online else "offline"
+        st["root_abs_path"] = resolved_root
+        st["last_mount_path"] = mount_path
+
+    sids = list(storage_map.keys())
+    ph = ",".join("?" for _ in sids)
+
+    with db.read() as conn:
+        items = [
+            dict(r)
+            for r in conn.execute(
+                f"""
+                SELECT id, storage_id, rel_path, filename, media_type, file_size,
+                       fast_hash, full_sha256, index_stage, index_error, retry_count,
+                       is_missing, thumb_rel_path, thumb_location
+                FROM media_items
+                WHERE storage_id IN ({ph})
+                """,
+                sids,
+            ).fetchall()
+        ]
+
+    orphans: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    incomplete: list[dict[str, Any]] = []
+    missing_thumbs: list[dict[str, Any]] = []
+    fast_hash_groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    known_rels_by_storage: dict[int, set[str]] = {sid: set() for sid in sids}
+
+    for it in items:
+        sid = it["storage_id"]
+        st = storage_map[sid]
+        known_rels_by_storage[sid].add(it["rel_path"])
+
+        is_missing = bool(it["is_missing"])
+        if not is_missing and st["status"] == "online":
+            abs_p = Path(st["root_abs_path"]) / it["rel_path"]
+            if not abs_p.exists():
+                is_missing = True
+
+        if is_missing:
+            orphans.append(
+                {
+                    "id": it["id"],
+                    "storage_id": sid,
+                    "storage_name": st["name"],
+                    "rel_path": it["rel_path"],
+                    "filename": it["filename"],
+                    "file_size": it["file_size"],
+                }
+            )
+            continue
+
+        if it["index_error"]:
+            failed.append(
+                {
+                    "id": it["id"],
+                    "storage_id": sid,
+                    "storage_name": st["name"],
+                    "rel_path": it["rel_path"],
+                    "filename": it["filename"],
+                    "error": it["index_error"],
+                    "retry_count": it["retry_count"],
+                }
+            )
+
+        if it["index_stage"] != "geocoded":
+            incomplete.append(
+                {
+                    "id": it["id"],
+                    "storage_id": sid,
+                    "storage_name": st["name"],
+                    "rel_path": it["rel_path"],
+                    "filename": it["filename"],
+                    "index_stage": it["index_stage"],
+                }
+            )
+
+        # Check thumbnail existence
+        if it["thumb_rel_path"]:
+            if it["thumb_location"] == "das":
+                if st["status"] == "online":
+                    tbase, _ = get_storage_thumb_dir(st, bootstrap.local_thumb_dir, "das")
+                    if not (tbase / it["thumb_rel_path"]).exists():
+                        missing_thumbs.append(
+                            {
+                                "id": it["id"],
+                                "storage_id": sid,
+                                "filename": it["filename"],
+                                "rel_path": it["rel_path"],
+                            }
+                        )
+            else:
+                tbase = Path(bootstrap.local_thumb_dir).expanduser()
+                if not (tbase / it["thumb_rel_path"]).exists():
+                    missing_thumbs.append(
+                        {
+                            "id": it["id"],
+                            "storage_id": sid,
+                            "filename": it["filename"],
+                            "rel_path": it["rel_path"],
+                        }
+                    )
+        elif it["index_stage"] == "geocoded" and not it["index_error"]:
+            missing_thumbs.append(
+                {
+                    "id": it["id"],
+                    "storage_id": sid,
+                    "filename": it["filename"],
+                    "rel_path": it["rel_path"],
+                }
+            )
+
+        if it["fast_hash"] and it["file_size"] > 0:
+            fast_hash_groups.setdefault((it["fast_hash"], it["file_size"]), []).append(it)
+
+    # Check unindexed files on online storages
+    unindexed_count = 0
+    unindexed_samples: list[dict[str, Any]] = []
+    for st in storages:
+        if st["status"] != "online":
+            continue
+        root = Path(st["root_abs_path"])
+        if not root.is_dir():
+            continue
+        excludes = list(settings.global_exclude_patterns)
+        known = known_rels_by_storage[st["id"]]
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_dir = os.path.relpath(dirpath, root)
+            if rel_dir == ".":
+                rel_dir = ""
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not matches_exclude(d, f"{rel_dir}/{d}".lstrip("/"), excludes)
+            ]
+            for fn in filenames:
+                rel_path = f"{rel_dir}/{fn}".lstrip("/")
+                if matches_exclude(fn, rel_path, excludes):
+                    continue
+                ext = Path(fn).suffix.lower()
+                if not classify_media_type(ext):
+                    continue
+                if rel_path not in known:
+                    unindexed_count += 1
+                    if len(unindexed_samples) < max_samples:
+                        unindexed_samples.append(
+                            {
+                                "storage_id": st["id"],
+                                "storage_name": st["name"],
+                                "rel_path": rel_path,
+                                "filename": fn,
+                            }
+                        )
+
+    # 2nd-pass exact SHA-256 verification on duplicate candidates
+    duplicate_groups: list[dict[str, Any]] = []
+    duplicate_extra_bytes = 0
+    sha_updates: list[tuple[str, str, int]] = []
+    now = utcnow_iso()
+
+    for (fh, fsize), group in fast_hash_groups.items():
+        if len(group) < 2:
+            continue
+        if verify_duplicates_sha256:
+            by_sha: dict[str, list[dict[str, Any]]] = {}
+            for it in group:
+                sha = it.get("full_sha256")
+                if not sha:
+                    st = storage_map[it["storage_id"]]
+                    if st["status"] == "online":
+                        p = Path(st["root_abs_path"]) / it["rel_path"]
+                        if p.exists():
+                            try:
+                                sha = compute_full_sha256(p)
+                                sha_updates.append((sha, now, it["id"]))
+                            except OSError:
+                                sha = f"fast:{fh}"
+                        else:
+                            sha = f"fast:{fh}"
+                    else:
+                        sha = f"fast:{fh}"
+                by_sha.setdefault(sha, []).append(it)
+            confirmed = [g for g in by_sha.values() if len(g) >= 2]
+        else:
+            confirmed = [group]
+
+        for cg in confirmed:
+            duplicate_extra_bytes += fsize * (len(cg) - 1)
+            if len(duplicate_groups) < max_samples:
+                duplicate_groups.append(
+                    {
+                        "fast_hash": fh,
+                        "file_size": fsize,
+                        "count": len(cg),
+                        "items": [
+                            {
+                                "id": x["id"],
+                                "storage_id": x["storage_id"],
+                                "storage_name": storage_map[x["storage_id"]]["name"],
+                                "rel_path": x["rel_path"],
+                                "filename": x["filename"],
+                            }
+                            for x in cg
+                        ],
+                    }
+                )
+
+    if sha_updates:
+        with db.write() as conn:
+            conn.executemany(
+                "UPDATE media_items SET full_sha256 = ?, updated_at = ? WHERE id = ?",
+                sha_updates,
+            )
+
+    return {
+        "summary": {
+            "total_indexed": len(items) - len(orphans),
+            "missing_orphans": len(orphans),
+            "failed_items": len(failed),
+            "incomplete_items": len(incomplete),
+            "missing_thumbs": len(missing_thumbs),
+            "unindexed_on_disk": unindexed_count,
+            "duplicate_groups": len(duplicate_groups),
+            "duplicate_extra_bytes": duplicate_extra_bytes,
+        },
+        "orphans": orphans[:max_samples],
+        "failed": failed[:max_samples],
+        "incomplete": incomplete[:max_samples],
+        "missing_thumbs": missing_thumbs[:max_samples],
+        "unindexed_samples": unindexed_samples,
+        "duplicates": duplicate_groups,
+    }

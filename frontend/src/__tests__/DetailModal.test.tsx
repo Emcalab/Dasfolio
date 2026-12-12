@@ -1,0 +1,130 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import { DetailModal } from '../components/DetailModal'
+import { api } from '../api'
+import type { MediaItem } from '../types'
+
+const AI_GEO_MEDIA: MediaItem = {
+  id: 77,
+  storage_id: 1,
+  storage_name: 'Old Archive',
+  storage_status: 'online',
+  is_online: true,
+  rel_path: 'scan/old_tokyo.jpg',
+  dir_path: 'scan',
+  filename: 'old_tokyo.jpg',
+  stem: 'old_tokyo',
+  ext: '.jpg',
+  media_type: 'photo',
+  pair_group_id: null,
+  file_size: 2048000,
+  captured_at: null,
+  date_source: null,
+  capture_year: null,
+  capture_month: null,
+  capture_day: null,
+  camera_make: null,
+  camera_model: null,
+  lens_model: null,
+  focal_length: null,
+  aperture: null,
+  shutter_speed: null,
+  iso: null,
+  width: 2400,
+  height: 1600,
+  duration_sec: null,
+  video_codec: null,
+  gps_lat: 35.6762,
+  gps_lon: 139.6503,
+  gps_source: 'ai_estimated',
+  gps_confidence: 0.88,
+  place_country: '일본',
+  place_admin1: '도쿄도',
+  place_admin2: '도쿄',
+  place_display: '일본 도쿄도 도쿄',
+  favorite: 0,
+  rating: 0,
+  pick_flag: 'none',
+  hidden: 0,
+  thumb_url: '/api/media/77/thumb',
+  preview_url: '/api/media/77/preview',
+  original_url: '/api/media/77/original',
+  tags: [
+    { id: 10, name: '일본', category: 'place', source: 'ai_estimated', confidence: 0.88 },
+    { id: 11, name: '도쿄도', category: 'place', source: 'ai_estimated', confidence: 0.88 },
+  ],
+  albums: [{ id: 3, name: '일본 여행' }],
+  faces: [],
+}
+
+describe('DetailModal AI-estimated location metadata', () => {
+  it('displays AI-estimated location badge, GPS metadata source/confidence, AI place tags, and allows dismissal', async () => {
+    const getDetailSpy = vi
+      .spyOn(api, 'getMediaDetail')
+      .mockResolvedValueOnce(AI_GEO_MEDIA)
+      .mockResolvedValueOnce({ ...AI_GEO_MEDIA, albums: [] })
+      .mockResolvedValueOnce({
+        ...AI_GEO_MEDIA,
+        gps_lat: null,
+        gps_lon: null,
+        gps_source: null,
+        gps_confidence: null,
+        place_display: null,
+        tags: [],
+      })
+    const dismissSpy = vi
+      .spyOn(api, 'dismissAILocation')
+      .mockResolvedValue({ ok: true, media_id: 77 })
+    const batchSpy = vi.spyOn(api, 'batchMedia').mockResolvedValue({ updated: 1 })
+    const onUpdated = vi.fn()
+    const onNotify = vi.fn()
+
+    render(
+      <DetailModal
+        mediaId={77}
+        onClose={vi.fn()}
+        onNavigate={vi.fn()}
+        onSelectId={vi.fn()}
+        onUpdated={onUpdated}
+        onNotify={onNotify}
+        isLocalClient={true}
+      />,
+    )
+
+    // Metadata shows AI-estimated badge, GeoCLIP source, confidence, and coordinates
+    await waitFor(() => expect(screen.getByText('일본 도쿄도 도쿄')).toBeInTheDocument())
+    expect(screen.getByText(/AI 추정 · 88%/)).toBeInTheDocument()
+    expect(screen.getByText('GeoCLIP AI 추정 (신뢰도 88%)')).toBeInTheDocument()
+    expect(screen.getByText('35.6762, 139.6503')).toBeInTheDocument()
+
+    // Tags also indicate AI추정
+    expect(screen.getAllByText('AI추정').length).toBe(2)
+
+    // Zoom controls work (100% -> + -> 150%, Z -> 250%, 맞춤 -> 100%)
+    expect(screen.getByText('100%')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('확대'))
+    expect(screen.getByText('150%')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('화면 맞춤'))
+    expect(screen.getByText('100%')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'z' })
+    expect(screen.getByText('250%')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'z' })
+    expect(screen.getByText('100%')).toBeInTheDocument()
+
+    // Remove from album in inspector
+    expect(screen.getByText('일본 여행')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('일본 여행 앨범에서 빼기'))
+    await waitFor(() =>
+      expect(batchSpy).toHaveBeenCalledWith({ media_ids: [77], remove_album_id: 3 }),
+    )
+
+    // Click dismiss button
+    fireEvent.click(screen.getByText('AI 위치 삭제'))
+    await waitFor(() => expect(dismissSpy).toHaveBeenCalledWith(77))
+    expect(getDetailSpy).toHaveBeenCalledTimes(3)
+    expect(onUpdated).toHaveBeenCalledTimes(2)
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('AI 추정 위치를 삭제했습니다'))
+
+    vi.restoreAllMocks()
+  })
+})

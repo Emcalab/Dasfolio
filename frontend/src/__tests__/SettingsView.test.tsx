@@ -1,0 +1,198 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import { SettingsView } from '../components/SettingsView'
+import { api } from '../api'
+import type { SettingsPayload } from '../types'
+
+const MOCK_SETTINGS: SettingsPayload = {
+  bootstrap: {
+    db_path: '~/Library/Application Support/Dasfolio/dasfolio.db',
+    local_thumb_dir: '~/Library/Caches/Dasfolio/thumbs',
+    local_preview_dir: '~/Library/Caches/Dasfolio/previews',
+    host: '127.0.0.1',
+    port: 8765,
+    auth_mode: 'none',
+    app_window_mode: 'browser',
+    auto_open_browser: true,
+  },
+  runtime: {
+    strict_das_readonly: false,
+    default_thumb_location: 'local',
+    default_preview_location: 'das',
+    local_thumb_max_gb: 10,
+    preview_cache_max_gb: 20,
+    auto_backup_to_das: true,
+    backup_keep_count: 5,
+    on_das_connect: 'auto_sync',
+    indexer_workers: 4,
+    indexer_batch_size: 50,
+    low_power_mode: false,
+    date_fallback_filename: true,
+    gps_time_interpolation_enabled: true,
+    gps_time_interpolation_hours: 2,
+    stack_raw_jpg_default: true,
+    global_exclude_patterns: ['.DS_Store'],
+    folder_tag_rules: [],
+    face_model_id: 'buffalo_l',
+    scene_model_id: 'google/siglip2-base-patch16-256',
+    ai_feature_tags_enabled: true,
+    ai_feature_confidence_threshold: 0.78,
+    ai_geoclip_enabled: false,
+    ai_geoclip_confidence_threshold: 0.85,
+    face_reid_auto_threshold: 0.65,
+    face_reid_review_threshold: 0.45,
+    face_reid_margin_threshold: 0.08,
+    finder_integration_enabled: true,
+  },
+  is_local_client: true,
+  stats: {
+    db_size_bytes: 1024,
+    local_thumb_size_bytes: 2048,
+    local_preview_size_bytes: 0,
+    mounted_volumes: [],
+    binaries: { exiftool: '/opt/homebrew/bin/exiftool', ffmpeg: '/opt/homebrew/bin/ffmpeg', ffprobe: '/opt/homebrew/bin/ffprobe' },
+  },
+}
+
+describe('SettingsView', () => {
+  it('adds a folder-name auto-tag rule and applies it immediately across existing photos', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listAIModels').mockResolvedValue({
+      active: { face_model_id: 'buffalo_l', scene_model_id: 'google/siglip2-base-patch16-256' },
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        any_ready: false,
+        all_ready: false,
+        any_busy: false,
+      },
+      affected_counts: { face: 0, scene: 0 },
+      face_models: [],
+      scene_models: [],
+    })
+    const patchSpy = vi.spyOn(api, 'patchRuntimeSettings').mockResolvedValue({ runtime: MOCK_SETTINGS.runtime })
+    const applySpy = vi.spyOn(api, 'applyFolderTagRules').mockResolvedValue({
+      ok: true,
+      scanned_media: 120,
+      matched_media: 34,
+      tags_attached: 34,
+    })
+    const onNotify = vi.fn()
+
+    render(
+      <SettingsView
+        settings={MOCK_SETTINGS}
+        storages={[]}
+        onReloadAll={vi.fn()}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+
+    // Toggle strict DAS read-only mode
+    expect(screen.getByText(/엄격한 DAS 읽기 전용 모드/)).toBeInTheDocument()
+
+    // Add folder tag rule "스냅사진"
+    fireEvent.change(screen.getByPlaceholderText('폴더명 키워드 (예: 스냅사진)'), {
+      target: { value: '스냅사진' },
+    })
+    fireEvent.click(screen.getByText('추가'))
+    expect(screen.getByText('"스냅사진"')).toBeInTheDocument()
+
+    // Save & apply immediately
+    fireEvent.click(screen.getByText('규칙 저장 & 기존 사진 즉시 적용'))
+    await waitFor(() => expect(applySpy).toHaveBeenCalledTimes(1))
+    expect(patchSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        folder_tag_rules: [
+          { keyword: '스냅사진', tag_name: '스냅사진', match_mode: 'contains', enabled: true },
+        ],
+      }),
+    )
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('34건'))
+
+    vi.restoreAllMocks()
+  })
+
+  it('shows sticky floating save bar on threshold change, protects unsaved edits from SSE refresh, and supports save + Re-ID', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listAIModels').mockResolvedValue({
+      active: { face_model_id: 'buffalo_l', scene_model_id: 'google/siglip2-base-patch16-256' },
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: true, disk_bytes: 100, op_state: 'idle', target_model_id: null, message: null, ready: true },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: true, disk_bytes: 100, op_state: 'idle', target_model_id: null, message: null, ready: true },
+        any_ready: true,
+        all_ready: true,
+        any_busy: false,
+      },
+      affected_counts: { face: 0, scene: 0 },
+      face_models: [],
+      scene_models: [],
+    })
+    const patchSpy = vi.spyOn(api, 'patchRuntimeSettings').mockResolvedValue({
+      runtime: { ...MOCK_SETTINGS.runtime, face_reid_auto_threshold: 0.75 },
+    })
+    const reidSpy = vi.spyOn(api, 'runReID').mockResolvedValue({
+      ok: true,
+      reid: { auto_confirmed: 12, needs_review: 3, unassigned: 5 },
+    })
+    const onNotify = vi.fn()
+    const onReloadAll = vi.fn()
+
+    const { rerender, container } = render(
+      <SettingsView
+        settings={MOCK_SETTINGS}
+        storages={[]}
+        onReloadAll={onReloadAll}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+
+    // Initially no unsaved banner
+    expect(screen.queryByText('저장되지 않은 설정이 있습니다')).not.toBeInTheDocument()
+
+    // Find the Face Re-ID auto threshold range input (min=0.5, max=0.9)
+    const autoSlider = container.querySelector('input[type="range"][min="0.5"][max="0.9"]') as HTMLInputElement
+    expect(autoSlider).not.toBeNull()
+
+    fireEvent.change(autoSlider, { target: { value: '0.75' } })
+
+    // Floating sticky bar appears with Save + Re-ID button
+    expect(screen.getByText('저장되지 않은 설정이 있습니다')).toBeInTheDocument()
+    expect(screen.getByText('저장 + Re-ID 재실행')).toBeInTheDocument()
+    expect(screen.getByText('0.75')).toBeInTheDocument()
+
+    // Simulate background SSE settings refresh with old value -> must NOT overwrite unsaved draft
+    rerender(
+      <SettingsView
+        settings={{ ...MOCK_SETTINGS, runtime: { ...MOCK_SETTINGS.runtime } }}
+        storages={[]}
+        onReloadAll={onReloadAll}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+    expect(screen.getByText('0.75')).toBeInTheDocument()
+    expect(screen.getByText('저장되지 않은 설정이 있습니다')).toBeInTheDocument()
+
+    // Discard restores original value and hides floating bar
+    fireEvent.click(screen.getByText('되돌리기'))
+    expect(screen.queryByText('저장되지 않은 설정이 있습니다')).not.toBeInTheDocument()
+    expect(screen.getByText('0.65')).toBeInTheDocument()
+
+    // Change again and click Save + Re-ID
+    fireEvent.change(autoSlider, { target: { value: '0.75' } })
+    fireEvent.click(screen.getByText('저장 + Re-ID 재실행'))
+
+    await waitFor(() => expect(reidSpy).toHaveBeenCalledTimes(1))
+    expect(patchSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ face_reid_auto_threshold: 0.75 }),
+    )
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('자동 확정 12건'))
+    expect(onReloadAll).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText('저장되지 않은 설정이 있습니다')).not.toBeInTheDocument()
+
+    vi.restoreAllMocks()
+  })
+})

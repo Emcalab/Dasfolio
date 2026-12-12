@@ -1,0 +1,447 @@
+import type {
+  AIModelCatalogPayload,
+  AIModelComparison,
+  AIReadiness,
+  AIWorkerStatus,
+  Album,
+  AuditReport,
+  DashboardPayload,
+  DirectoryEntry,
+  FaceProposal,
+  FaceReviewItem,
+  IndexerStatus,
+  MediaFilter,
+  MediaItem,
+  PersonItem,
+  SettingsPayload,
+  SmartCategory,
+  StorageItem,
+} from './types'
+
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  })
+  if (!res.ok) {
+    let msg = `요청 실패 (${res.status})`
+    try {
+      const data = await res.json()
+      if (data?.detail) msg = String(data.detail)
+    } catch {
+      // ignore
+    }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let idx = 0
+  let val = bytes
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`
+}
+
+export function formatDuration(sec: number | null | undefined): string {
+  if (!sec || sec <= 0) return ''
+  const s = Math.floor(sec)
+  const m = Math.floor(s / 60)
+  const h = Math.floor(m / 60)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  if (h > 0) return `${h}:${pad(m % 60)}:${pad(s % 60)}`
+  return `${m}:${pad(s % 60)}`
+}
+
+export function formatEta(sec: number | null | undefined): string {
+  if (sec == null || sec <= 0) return ''
+  if (sec < 60) return `약 ${Math.ceil(sec)}초 남음`
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  if (m < 60) return `약 ${m}분 ${s}초 남음`
+  const h = Math.floor(m / 60)
+  return `약 ${h}시간 ${m % 60}분 남음`
+}
+
+export const api = {
+  getSettings: () => apiFetch<SettingsPayload>('/api/settings'),
+  patchRuntimeSettings: (payload: Record<string, unknown>) =>
+    apiFetch<{ runtime: SettingsPayload['runtime'] }>('/api/settings/runtime', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  applyFolderTagRules: () =>
+    apiFetch<{
+      ok: boolean
+      scanned_media: number
+      matched_media: number
+      tags_attached: number
+    }>('/api/tags/apply-folder-rules', { method: 'POST' }),
+  patchBootstrapSettings: (payload: Record<string, unknown>) =>
+    apiFetch<{ bootstrap: SettingsPayload['bootstrap']; restart_required: boolean }>(
+      '/api/settings/bootstrap',
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+  switchDbPath: (db_path: string, mode: 'create' | 'connect' | 'migrate') =>
+    apiFetch<{ ok: boolean; db_path: string }>('/api/settings/db-path', {
+      method: 'POST',
+      body: JSON.stringify({ db_path, mode }),
+    }),
+  listBackups: () =>
+    apiFetch<{
+      backups: Array<{
+        storage_id: number
+        storage_name: string
+        path: string
+        filename: string
+        size_bytes: number
+        mtime: number
+      }>
+    }>('/api/settings/backups'),
+  triggerBackup: (storage_id?: number) =>
+    apiFetch<{ ok: boolean; created: string[] }>(
+      `/api/settings/backup${storage_id ? `?storage_id=${storage_id}` : ''}`,
+      { method: 'POST' },
+    ),
+  restoreBackup: (backup_path: string) =>
+    apiFetch<{ ok: boolean }>('/api/settings/restore', {
+      method: 'POST',
+      body: JSON.stringify({ backup_path }),
+    }),
+  clearCache: (target: 'previews' | 'local_thumbs') =>
+    apiFetch<{ ok: boolean; removed_files: number }>(
+      `/api/settings/clear-cache?target=${target}`,
+      { method: 'POST' },
+    ),
+
+  browseDirs: (path?: string) =>
+    apiFetch<{
+      current: string
+      parent: string | null
+      entries: Array<{ name: string; path: string }>
+      shortcuts: Array<{ name: string; path: string }>
+      mounted_volumes: Array<{ mount_point: string; volume_uuid: string | null; volume_name: string }>
+    }>(`/api/system/browse-dirs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+
+  revealInFinder: (payload: {
+    media_id?: number
+    storage_id?: number
+    dir_path?: string
+    mode: 'reveal' | 'open_dir'
+  }) =>
+    apiFetch<{ ok: boolean; opened_path: string }>('/api/system/reveal-in-finder', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listStorages: () => apiFetch<{ storages: StorageItem[] }>('/api/storages'),
+  createStorage: (payload: {
+    name: string
+    root_abs_path: string
+    thumb_location: 'local' | 'das'
+    preview_cache_dir?: string | null
+    exclude_patterns?: string[]
+    auto_sync_enabled?: boolean
+    start_scan_now?: boolean
+  }) =>
+    apiFetch<{ id: number }>('/api/storages', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateStorage: (id: number, payload: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean }>(`/api/storages/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteStorage: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/api/storages/${id}`, { method: 'DELETE' }),
+  refreshStorages: () => apiFetch<{ transitions: unknown[] }>('/api/storages/refresh', { method: 'POST' }),
+
+  getIndexerStatus: () => apiFetch<IndexerStatus>('/api/indexer/status'),
+  startIndexer: (storage_id?: number, job_type = 'incremental') =>
+    apiFetch<IndexerStatus>('/api/indexer/start', {
+      method: 'POST',
+      body: JSON.stringify({ storage_id: storage_id ?? null, job_type }),
+    }),
+  pauseIndexer: () => apiFetch<IndexerStatus>('/api/indexer/pause', { method: 'POST' }),
+  resumeIndexer: () => apiFetch<IndexerStatus>('/api/indexer/resume', { method: 'POST' }),
+  safeEject: (eject_volumes = false, storage_id?: number) =>
+    apiFetch<
+      IndexerStatus & {
+        eject_requested?: boolean
+        ejected?: Array<{ storage_id: number; storage_name: string; mount_point: string; detail: string }>
+        skipped_internal?: Array<{ storage_id: number; storage_name: string; reason: string }>
+        failed?: Array<{ storage_id: number; storage_name: string; error: string }>
+        safe_to_unplug?: boolean
+        message?: string
+      }
+    >('/api/indexer/safe-eject', {
+      method: 'POST',
+      body: JSON.stringify({ eject_volumes, storage_id: storage_id ?? null }),
+    }),
+  cancelIndexer: () => apiFetch<IndexerStatus>('/api/indexer/cancel', { method: 'POST' }),
+
+  queryMedia: (
+    filter: MediaFilter,
+    cursor?: { captured_at: string; id: number } | null,
+    limit = 120,
+  ) => {
+    const p = new URLSearchParams()
+    p.set('limit', String(limit))
+    if (filter.q) p.set('q', filter.q)
+    if (filter.storage_id != null) p.set('storage_id', String(filter.storage_id))
+    if (filter.dir_path != null) p.set('dir_path', filter.dir_path)
+    if (filter.media_type) p.set('media_type', filter.media_type)
+    if (filter.raw_ext) p.set('raw_ext', filter.raw_ext)
+    if (filter.raw_pair_filter) p.set('raw_pair_filter', filter.raw_pair_filter)
+    if (filter.stack_pairs !== undefined) p.set('stack_pairs', String(filter.stack_pairs))
+    if (filter.tag_ids?.length) p.set('tag_ids', filter.tag_ids.join(','))
+    if (filter.album_id != null) p.set('album_id', String(filter.album_id))
+    if (filter.person_id != null) p.set('person_id', String(filter.person_id))
+    if (filter.place_country) p.set('place_country', filter.place_country)
+    if (filter.place_admin1) p.set('place_admin1', filter.place_admin1)
+    if (filter.place_admin2) p.set('place_admin2', filter.place_admin2)
+    if (filter.gps_source) p.set('gps_source', filter.gps_source)
+    if (filter.year != null) p.set('year', String(filter.year))
+    if (filter.month != null) p.set('month', String(filter.month))
+    if (filter.camera_model) p.set('camera_model', filter.camera_model)
+    if (filter.lens_model) p.set('lens_model', filter.lens_model)
+    if (filter.favorite) p.set('favorite', 'true')
+    if (filter.min_rating) p.set('min_rating', String(filter.min_rating))
+    if (filter.pick_flag) p.set('pick_flag', filter.pick_flag)
+    if (cursor) {
+      p.set('cursor_captured_at', cursor.captured_at)
+      p.set('cursor_id', String(cursor.id))
+    }
+    return apiFetch<{
+      items: MediaItem[]
+      total: number
+      has_more: boolean
+      next_cursor: { captured_at: string; id: number } | null
+    }>(`/api/media?${p.toString()}`)
+  },
+
+  getMediaDetail: (id: number) => apiFetch<MediaItem>(`/api/media/${id}`),
+  patchMedia: (id: number, payload: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean }>(`/api/media/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  dismissAILocation: (id: number) =>
+    apiFetch<{ ok: boolean; media_id: number; cleared_source?: string }>(
+      `/api/media/${id}/ai-location`,
+      { method: 'DELETE' },
+    ),
+  inferLocationsFromFolders: (storage_id?: number) =>
+    apiFetch<{
+      ok: boolean
+      scanned: number
+      by_folder_consensus: number
+      by_folder_name: number
+      total_inferred: number
+    }>(`/api/locations/infer-folders${storage_id != null ? `?storage_id=${storage_id}` : ''}`, {
+      method: 'POST',
+    }),
+  clearAILocations: (include_folder = false) =>
+    apiFetch<{ ok: boolean; cleared: number }>(
+      `/api/ai/geo/clear?include_folder=${include_folder}`,
+      { method: 'DELETE' },
+    ),
+  batchMedia: (payload: {
+    media_ids: number[]
+    favorite?: boolean
+    rating?: number
+    pick_flag?: 'none' | 'pick' | 'reject'
+    hidden?: boolean
+    add_tags?: string[]
+    remove_tag_ids?: number[]
+    add_album_id?: number
+    remove_album_id?: number
+  }) =>
+    apiFetch<{ updated: number }>('/api/media/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getDashboard: () => apiFetch<DashboardPayload>('/api/dashboard'),
+
+  getTimelineBuckets: () =>
+    apiFetch<{
+      buckets: Array<{ year: number; month: number | null; count: number }>
+    }>('/api/timeline/buckets'),
+
+  getRawSummary: () =>
+    apiFetch<{
+      summary: { total_raw: number; total_bytes: number; paired_count: number; raw_only_count: number }
+      by_ext: Array<{ ext: string; count: number; total_bytes: number }>
+    }>('/api/raw/summary'),
+
+  getDirectories: (storage_id?: number) =>
+    apiFetch<{ directories: DirectoryEntry[] }>(
+      `/api/directories${storage_id != null ? `?storage_id=${storage_id}` : ''}`,
+    ),
+
+  getFacets: () =>
+    apiFetch<{
+      tags: Array<{ id: number; name: string; category: string; count: number }>
+      places: Array<{ country: string; admin1: string | null; admin2?: string | null; count: number }>
+      cameras: Array<{ camera_model: string; count: number }>
+      lenses?: Array<{ lens_model: string; count: number }>
+      years: Array<{ year: number; count: number }>
+    }>('/api/facets'),
+
+  listAlbums: () => apiFetch<{ albums: Album[] }>('/api/albums'),
+  createAlbum: (name: string, description = '', media_ids: number[] = []) =>
+    apiFetch<{ id: number }>('/api/albums', {
+      method: 'POST',
+      body: JSON.stringify({ name, description, media_ids }),
+    }),
+  saveToAlbumFromFilter: (payload: {
+    mode: 'create' | 'append'
+    album_id?: number | null
+    name?: string | null
+    description?: string
+    filter?: MediaFilter
+    media_ids?: number[] | null
+  }) =>
+    apiFetch<{
+      ok: boolean
+      album_id: number
+      album_name: string
+      added_count: number
+      total_in_album: number
+    }>('/api/albums/save-from-filter', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteAlbum: (id: number) => apiFetch<{ ok: boolean }>(`/api/albums/${id}`, { method: 'DELETE' }),
+
+  listSmartCategories: () => apiFetch<{ smart_categories: SmartCategory[] }>('/api/smart-categories'),
+  createSmartCategory: (name: string, filter: MediaFilter, icon = 'sparkles') =>
+    apiFetch<{ id: number }>('/api/smart-categories', {
+      method: 'POST',
+      body: JSON.stringify({ name, filter, icon }),
+    }),
+  deleteSmartCategory: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/api/smart-categories/${id}`, { method: 'DELETE' }),
+
+  getAudit: (storage_id?: number, verify_duplicates = true) =>
+    apiFetch<AuditReport>(
+      `/api/audit/summary?verify_duplicates=${verify_duplicates}${storage_id != null ? `&storage_id=${storage_id}` : ''}`,
+    ),
+  purgeOrphans: (storage_id?: number) =>
+    apiFetch<{ purged: number }>(
+      `/api/audit/purge-orphans${storage_id != null ? `?storage_id=${storage_id}` : ''}`,
+      { method: 'POST' },
+    ),
+  retryFailed: (storage_id?: number) =>
+    apiFetch<IndexerStatus>(
+      `/api/audit/retry-failed${storage_id != null ? `?storage_id=${storage_id}` : ''}`,
+      { method: 'POST' },
+    ),
+  rebuildMissingThumbs: (storage_id?: number) =>
+    apiFetch<{ queued: number }>(
+      `/api/audit/rebuild-missing-thumbs${storage_id != null ? `?storage_id=${storage_id}` : ''}`,
+      { method: 'POST' },
+    ),
+
+  // Phase 2 Local AI (Face Re-ID & SigLIP 2)
+  getAIStatus: () => apiFetch<AIWorkerStatus>('/api/ai/status'),
+  startAI: (payload: {
+    mode: 'both' | 'face' | 'scene' | 'geo' | 'all'
+    storage_id?: number | null
+    year?: number | null
+    dir_path?: string | null
+    reprocess_errors?: boolean
+    reprocess_all_geo?: boolean
+  }) =>
+    apiFetch<AIWorkerStatus>('/api/ai/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pauseAI: () => apiFetch<AIWorkerStatus>('/api/ai/pause', { method: 'POST' }),
+  resumeAI: () => apiFetch<AIWorkerStatus>('/api/ai/resume', { method: 'POST' }),
+
+  listPeople: () => apiFetch<{ people: PersonItem[] }>('/api/ai/people'),
+  updatePerson: (id: number, payload: { name?: string; cover_face_id?: number }) =>
+    apiFetch<{ ok: boolean }>(`/api/ai/people/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  mergePeople: (source_person_id: number, target_person_id: number) =>
+    apiFetch<{ ok: boolean; reid: Record<string, number> }>('/api/ai/people/merge', {
+      method: 'POST',
+      body: JSON.stringify({ source_person_id, target_person_id }),
+    }),
+  deletePerson: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/api/ai/people/${id}`, { method: 'DELETE' }),
+
+  getFaceProposals: (sim_threshold = 0.56) =>
+    apiFetch<{ proposals: FaceProposal[] }>(
+      `/api/ai/faces/proposals?sim_threshold=${sim_threshold}`,
+    ),
+  getFaceReviewQueue: () => apiFetch<{ items: FaceReviewItem[] }>('/api/ai/faces/review-queue'),
+  labelFace: (payload: {
+    face_id: number
+    name?: string
+    person_id?: number
+    add_as_prototype?: boolean
+    run_reid_now?: boolean
+  }) =>
+    apiFetch<{ ok: boolean; person_id: number; reid: Record<string, number> | null }>(
+      '/api/ai/faces/label',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  reviewFace: (
+    face_id: number,
+    action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+  ) =>
+    apiFetch<{ ok: boolean }>(`/api/ai/faces/${face_id}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+  runReID: () =>
+    apiFetch<{ ok: boolean; reid: { auto_confirmed: number; needs_review: number; unassigned: number } }>(
+      '/api/ai/reid/run',
+      { method: 'POST' },
+    ),
+
+  semanticSearch: (q: string, limit = 80) =>
+    apiFetch<{ items: MediaItem[]; total: number }>(
+      `/api/ai/semantic-search?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
+
+  listAIModels: () => apiFetch<AIModelCatalogPayload>('/api/ai/models'),
+  installAIModels: (kind: 'both' | 'face' | 'scene' | 'geo' | 'all' = 'both') =>
+    apiFetch<{ ok: boolean; already_installed: boolean; readiness: AIReadiness }>(
+      '/api/ai/models/install',
+      { method: 'POST', body: JSON.stringify({ kind }) },
+    ),
+  compareAIModels: (kind: 'face' | 'scene' | 'geo', target_model_id: string) =>
+    apiFetch<AIModelComparison>(
+      `/api/ai/models/compare?kind=${kind}&target_model_id=${encodeURIComponent(target_model_id)}`,
+    ),
+  downloadAIModel: (kind: 'face' | 'scene' | 'geo', target_model_id: string) =>
+    apiFetch<{ ok: boolean }>('/api/ai/models/download', {
+      method: 'POST',
+      body: JSON.stringify({ kind, target_model_id }),
+    }),
+  switchAIModel: (
+    kind: 'face' | 'scene' | 'geo',
+    target_model_id: string,
+    reembed_now: boolean,
+    download_now = true,
+  ) =>
+    apiFetch<{ ok: boolean; active_model_id: string; readiness: AIReadiness }>(
+      '/api/ai/models/switch',
+      {
+        method: 'POST',
+        body: JSON.stringify({ kind, target_model_id, reembed_now, download_now }),
+      },
+    ),
+}

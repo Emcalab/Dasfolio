@@ -1,0 +1,3180 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  Calendar,
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Compass,
+  Download,
+  Film,
+  Flag,
+  FolderOpen,
+  FolderTree,
+  HardDrive,
+  Heart,
+  Image as ImageIcon,
+  Layers,
+  LayoutDashboard,
+  Loader2,
+  Maximize2,
+  Minus,
+  Plus,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Star,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react'
+import { api, formatBytes, formatDuration } from './api'
+import { AddStorageModal } from './components/AddStorageModal'
+import { AIInstallProgressModal } from './components/AIInstallProgressModal'
+import { AuditView } from './components/AuditView'
+import { DashboardView } from './components/DashboardView'
+import { DetailModal } from './components/DetailModal'
+import { FooterStatusBar } from './components/FooterStatusBar'
+import { PeopleAIView } from './components/PeopleAIView'
+import { SettingsView } from './components/SettingsView'
+import type {
+  AIReadiness,
+  AIWorkerStatus,
+  Album,
+  DirectoryEntry,
+  IndexerStatus,
+  MediaFilter,
+  MediaItem,
+  NavTab,
+  SettingsPayload,
+  SmartCategory,
+  StorageItem,
+} from './types'
+
+const INITIAL_STATUS: IndexerStatus = {
+  state: 'idle',
+  job_id: null,
+  job_type: null,
+  storage_id: null,
+  storage_name: null,
+  stage_label: '대기 중',
+  total: 0,
+  processed: 0,
+  failed: 0,
+  percent: 0,
+  items_per_sec: 0,
+  eta_seconds: null,
+  current_file: null,
+  message: null,
+  last_completed_at: null,
+  total_library_items: 0,
+  total_failed_items: 0,
+}
+
+const INITIAL_AI_STATUS: AIWorkerStatus = {
+  state: 'idle',
+  mode: 'both',
+  stage_label: 'AI 분석 대기 중',
+  total: 0,
+  processed: 0,
+  failed: 0,
+  faces_found: 0,
+  tags_added: 0,
+  percent: 0,
+  items_per_sec: 0,
+  eta_seconds: null,
+  current_file: null,
+  message: null,
+  total_eligible: 0,
+  face_done_count: 0,
+  scene_done_count: 0,
+  total_faces: 0,
+  named_people_count: 0,
+  needs_review_count: 0,
+}
+
+const INITIAL_AI_READINESS: AIReadiness = {
+  face: {
+    model_id: 'buffalo_l',
+    installed: false,
+    disk_bytes: 0,
+    op_state: 'idle',
+    target_model_id: null,
+    message: null,
+    ready: false,
+  },
+  scene: {
+    model_id: 'google/siglip2-base-patch16-256',
+    installed: false,
+    disk_bytes: 0,
+    op_state: 'idle',
+    target_model_id: null,
+    message: null,
+    ready: false,
+  },
+  any_ready: false,
+  all_ready: false,
+  any_busy: false,
+}
+
+export default function App() {
+  const [tab, setTab] = useState<NavTab>('dashboard')
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
+  const [settings, setSettings] = useState<SettingsPayload | null>(null)
+  const [storages, setStorages] = useState<StorageItem[]>([])
+  const [indexerStatus, setIndexerStatus] = useState<IndexerStatus>(INITIAL_STATUS)
+  const [aiStatus, setAiStatus] = useState<AIWorkerStatus>(INITIAL_AI_STATUS)
+  const [aiReadiness, setAiReadiness] = useState<AIReadiness>(INITIAL_AI_READINESS)
+  const [toast, setToast] = useState<string | null>(null)
+
+  const [filter, setFilter] = useState<MediaFilter>({ stack_pairs: true })
+  const [searchInput, setSearchInput] = useState('')
+  const [semanticMode, setSemanticMode] = useState(false)
+  const [items, setItems] = useState<MediaItem[]>([])
+  const [total, setTotal] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
+  const [nextCursor, setNextCursor] = useState<{ captured_at: string; id: number } | null>(null)
+  const [loadingMedia, setLoadingMedia] = useState(false)
+
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const lastSelectedIdxRef = useRef<number | null>(null)
+  const [detailId, setDetailId] = useState<number | null>(null)
+  const [detailNavIds, setDetailNavIds] = useState<number[] | null>(null)
+  const [showAIInstallModal, setShowAIInstallModal] = useState(false)
+  const [showAddStorageModal, setShowAddStorageModal] = useState(false)
+  const [batchTagInput, setBatchTagInput] = useState('')
+  const [batchAlbumId, setBatchAlbumId] = useState<string>('')
+
+  const [rawSummary, setRawSummary] = useState<{
+    summary: { total_raw: number; total_bytes: number; paired_count: number; raw_only_count: number }
+    by_ext: Array<{ ext: string; count: number; total_bytes: number }>
+  } | null>(null)
+  const [directories, setDirectories] = useState<DirectoryEntry[]>([])
+  const [dirSearch, setDirSearch] = useState('')
+  const [facets, setFacets] = useState<{
+    tags: Array<{ id: number; name: string; category: string; count: number }>
+    places: Array<{ country: string; admin1: string | null; admin2?: string | null; count: number }>
+    cameras: Array<{ camera_model: string; count: number }>
+    lenses?: Array<{ lens_model: string; count: number }>
+    years: Array<{ year: number; count: number }>
+  } | null>(null)
+  const [albums, setAlbums] = useState<Album[]>([])
+  const [smartCategories, setSmartCategories] = useState<SmartCategory[]>([])
+  const [timelineBuckets, setTimelineBuckets] = useState<
+    Array<{ year: number; month: number | null; count: number }>
+  >([])
+  const [expandedSidebarYears, setExpandedSidebarYears] = useState<Record<number, boolean>>({})
+  const [expandedExploreYear, setExpandedExploreYear] = useState<number | null>(null)
+  const [newAlbumName, setNewAlbumName] = useState('')
+  const [showCreateAlbumModal, setShowCreateAlbumModal] = useState(false)
+  const [modalAlbumName, setModalAlbumName] = useState('')
+  const [modalAlbumDesc, setModalAlbumDesc] = useState('')
+  const [creatingAlbum, setCreatingAlbum] = useState(false)
+  const [albumFormError, setAlbumFormError] = useState<string | null>(null)
+  const [showSaveAlbumModal, setShowSaveAlbumModal] = useState(false)
+  const [saveAlbumSource, setSaveAlbumSource] = useState<'filter' | 'selection'>('filter')
+  const [saveAlbumMode, setSaveAlbumMode] = useState<'create' | 'append'>('create')
+  const [saveAlbumName, setSaveAlbumName] = useState('')
+  const [saveAlbumDesc, setSaveAlbumDesc] = useState('')
+  const [saveTargetAlbumId, setSaveTargetAlbumId] = useState<string>('')
+  const [savingToAlbum, setSavingToAlbum] = useState(false)
+  const [saveAlbumError, setSaveAlbumError] = useState<string | null>(null)
+  const [showSmartFilterModal, setShowSmartFilterModal] = useState(false)
+  const [smartFilterName, setSmartFilterName] = useState('')
+  const [savingSmartFilter, setSavingSmartFilter] = useState(false)
+  const [smartFilterError, setSmartFilterError] = useState<string | null>(null)
+  const [activePersonName, setActivePersonName] = useState<string | null>(null)
+
+  const [tileSize, setTileSize] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('dasfolio_tile_size'))
+      if (Number.isFinite(saved) && saved >= 100 && saved <= 380) return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 180
+  })
+  const [tileFit, setTileFit] = useState<'cover' | 'contain'>(() => {
+    try {
+      const saved = window.localStorage.getItem('dasfolio_tile_fit')
+      if (saved === 'contain' || saved === 'cover') return saved
+    } catch {
+      // ignore
+    }
+    return 'cover'
+  })
+  const [albumTileSize, setAlbumTileSize] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('dasfolio_album_tile_size'))
+      if (Number.isFinite(saved) && saved >= 140 && saved <= 340) return saved
+    } catch {
+      // ignore
+    }
+    return 210
+  })
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dasfolio_tile_size', String(tileSize))
+    } catch {
+      // ignore
+    }
+  }, [tileSize])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dasfolio_tile_fit', tileFit)
+    } catch {
+      // ignore
+    }
+  }, [tileFit])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dasfolio_album_tile_size', String(albumTileSize))
+    } catch {
+      // ignore
+    }
+  }, [albumTileSize])
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg)
+    window.setTimeout(() => {
+      setToast((cur) => (cur === msg ? null : cur))
+    }, 3500)
+  }, [])
+
+  const triggerAIInstall = useCallback(
+    async (kind: 'both' | 'face' | 'scene' = 'both') => {
+      setShowAIInstallModal(true)
+      try {
+        const res = await api.installAIModels(kind)
+        setAiReadiness(res.readiness)
+        if (res.already_installed) {
+          notify('AI 모델이 이미 설치되어 있습니다.')
+        }
+      } catch (e) {
+        notify(e instanceof Error ? e.message : 'AI 모델 설치 실패')
+      }
+    },
+    [notify],
+  )
+
+  const metaInFlightRef = useRef(false)
+  const metaPendingRef = useRef(false)
+
+  const loadMetaState = useCallback(async () => {
+    if (metaInFlightRef.current) {
+      metaPendingRef.current = true
+      return
+    }
+    metaInFlightRef.current = true
+    try {
+      const [sPayload, stRes, idxRes, aiRes, albRes, smartRes, bucketRes] = await Promise.all([
+        api.getSettings(),
+        api.listStorages(),
+        api.getIndexerStatus(),
+        api.getAIStatus(),
+        api.listAlbums(),
+        api.listSmartCategories(),
+        api.getTimelineBuckets().catch(() => ({ buckets: [] })),
+      ])
+      setSettings(sPayload)
+      setStorages(stRes.storages)
+      setIndexerStatus(idxRes)
+      setAiStatus(aiRes)
+      if (aiRes.readiness) setAiReadiness(aiRes.readiness)
+      setAlbums(albRes.albums)
+      setSmartCategories(smartRes.smart_categories)
+      setTimelineBuckets(bucketRes.buckets || [])
+    } catch {
+      // ignore on boot
+    } finally {
+      metaInFlightRef.current = false
+      if (metaPendingRef.current) {
+        metaPendingRef.current = false
+        void loadMetaState()
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    loadMetaState()
+    let prevIndexerState: string | null = null
+    let prevAiState: string | null = null
+    let prevAiBusy: boolean | null = null
+
+    const es = new EventSource('/api/events')
+    es.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data)
+        if (parsed.type === 'indexer_status' && parsed.data) {
+          const nextIdx = parsed.data as IndexerStatus
+          setIndexerStatus(nextIdx)
+          // Only refresh metadata when transitioning into 'completed', not on initial SSE snapshot
+          if (prevIndexerState !== null && prevIndexerState !== 'completed' && nextIdx.state === 'completed') {
+            loadMetaState()
+          }
+          prevIndexerState = nextIdx.state
+        } else if (parsed.type === 'ai_status' && parsed.data) {
+          const nextAi = parsed.data as AIWorkerStatus
+          setAiStatus((prev) => ({ ...prev, ...nextAi }))
+          if (prevAiState !== null && prevAiState !== 'completed' && nextAi.state === 'completed') {
+            loadMetaState()
+          }
+          prevAiState = nextAi.state
+        } else if (parsed.type === 'ai_readiness' && parsed.data) {
+          const nextReady = parsed.data as AIReadiness
+          setAiReadiness(nextReady)
+          if (!nextReady.scene.ready) setSemanticMode(false)
+          if (prevAiBusy === true && !nextReady.any_busy && nextReady.any_ready) {
+            loadMetaState()
+          }
+          prevAiBusy = Boolean(nextReady.any_busy)
+        } else if (parsed.type === 'storage_status') {
+          loadMetaState()
+        } else if (parsed.type === 'das_connected_notice' && parsed.data?.message) {
+          notify(parsed.data.message)
+        }
+      } catch {
+        // ignore keepalive
+      }
+    }
+    return () => es.close()
+  }, [loadMetaState, notify])
+
+  const effectiveFilter = useMemo<MediaFilter>(() => {
+    if (tab === 'raw') return { ...filter, media_type: 'raw', stack_pairs: false }
+    return filter
+  }, [tab, filter])
+
+  const mediaReqSeqRef = useRef(0)
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
+  const loadingMediaRef = useRef(false)
+
+  const loadMedia = useCallback(
+    async (reset: boolean, cursorArg?: { captured_at: string; id: number } | null) => {
+      if (!reset && loadingMediaRef.current) return
+      const seq = ++mediaReqSeqRef.current
+      loadingMediaRef.current = true
+      setLoadingMedia(true)
+      try {
+        if (semanticMode && effectiveFilter.q) {
+          const res = await api.semanticSearch(effectiveFilter.q, 80)
+          if (seq !== mediaReqSeqRef.current) return
+          setItems(res.items)
+          setTotal(res.total)
+          setHasMore(false)
+          setNextCursor(null)
+        } else {
+          const res = await api.queryMedia(effectiveFilter, reset ? null : cursorArg, 120)
+          if (seq !== mediaReqSeqRef.current) return
+          setItems((prev) => {
+            if (reset) return res.items
+            const seen = new Set(prev.map((x) => x.id))
+            return [...prev, ...res.items.filter((x) => !seen.has(x.id))]
+          })
+          setTotal(res.total)
+          setHasMore(res.has_more)
+          setNextCursor(res.next_cursor)
+        }
+      } catch (e) {
+        if (seq !== mediaReqSeqRef.current) return
+        notify(e instanceof Error ? e.message : '사진 목록을 불러올 수 없습니다.')
+      } finally {
+        if (seq === mediaReqSeqRef.current) {
+          loadingMediaRef.current = false
+          setLoadingMedia(false)
+        }
+      }
+    },
+    [effectiveFilter, semanticMode, notify],
+  )
+
+  // Infinite scroll: automatically preload next batch ~600px before reaching the bottom
+  useEffect(() => {
+    if ((tab !== 'timeline' && tab !== 'raw') || !hasMore || !nextCursor || loadingMedia) return
+    const el = loadMoreSentinelRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting) && !loadingMediaRef.current) {
+          loadMedia(false, nextCursor)
+        }
+      },
+      { rootMargin: '600px 0px' },
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [tab, hasMore, nextCursor, loadingMedia, loadMedia])
+
+  useEffect(() => {
+    if (tab === 'timeline' || tab === 'raw') {
+      setSelectedIds(new Set())
+      loadMedia(true)
+    }
+    if (tab === 'raw') api.getRawSummary().then(setRawSummary).catch(() => {})
+    if (tab === 'directories') api.getDirectories().then((r) => setDirectories(r.directories)).catch(() => {})
+    if (tab === 'explore') api.getFacets().then(setFacets).catch(() => {})
+    if (tab === 'albums') {
+      api.listAlbums().then((r) => setAlbums(r.albums)).catch(() => {})
+      api.listSmartCategories().then((r) => setSmartCategories(r.smart_categories)).catch(() => {})
+    }
+  }, [tab, effectiveFilter, loadMedia])
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setFilter((prev) => {
+        const nextQ = searchInput.trim() || undefined
+        if (prev.q === nextQ) return prev
+        return { ...prev, q: nextQ }
+      })
+    }, 250)
+    return () => window.clearTimeout(t)
+  }, [searchInput])
+
+  const prevStateRef = useRef<string>(indexerStatus.state)
+  useEffect(() => {
+    // If another tab/window started indexing or added storages while this tab had none, sync immediately
+    if (indexerStatus.state === 'running' && storages.length === 0) {
+      loadMetaState()
+    }
+    if (prevStateRef.current === 'running' && indexerStatus.state === 'completed') {
+      if (tab === 'timeline' || tab === 'raw') loadMedia(true)
+      if (tab === 'raw') api.getRawSummary().then(setRawSummary).catch(() => {})
+      if (tab === 'directories') api.getDirectories().then((r) => setDirectories(r.directories)).catch(() => {})
+      if (tab === 'explore') api.getFacets().then(setFacets).catch(() => {})
+    }
+    prevStateRef.current = indexerStatus.state
+  }, [indexerStatus.state, storages.length, tab, loadMedia, loadMetaState])
+
+  // Also keep another open window/tab synced on focus/visibility regain
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        loadMetaState()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [loadMetaState])
+
+  const groupedItems = useMemo(() => {
+    const groups: Array<{ dateKey: string; items: Array<{ item: MediaItem; idx: number }> }> = []
+    const map = new Map<string, Array<{ item: MediaItem; idx: number }>>()
+    items.forEach((item, idx) => {
+      const key = item.captured_at ? item.captured_at.slice(0, 10) : '날짜 미상'
+      if (!map.has(key)) {
+        const arr: Array<{ item: MediaItem; idx: number }> = []
+        map.set(key, arr)
+        groups.push({ dateKey: key, items: arr })
+      }
+      map.get(key)!.push({ item, idx })
+    })
+    return groups
+  }, [items])
+
+  function toggleSelect(idx: number, id: number, e: React.MouseEvent) {
+    e.stopPropagation()
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (e.shiftKey && lastSelectedIdxRef.current !== null) {
+        const start = Math.min(lastSelectedIdxRef.current, idx)
+        const end = Math.max(lastSelectedIdxRef.current, idx)
+        for (let i = start; i <= end; i++) {
+          if (items[i]) next.add(items[i].id)
+        }
+      } else {
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+      }
+      lastSelectedIdxRef.current = idx
+      return next
+    })
+  }
+
+  function selectDateGroup(groupItems: Array<{ item: MediaItem }>) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      const allSelected = groupItems.every((g) => next.has(g.item.id))
+      for (const g of groupItems) {
+        if (allSelected) next.delete(g.item.id)
+        else next.add(g.item.id)
+      }
+      return next
+    })
+  }
+
+  async function runBatch(payload: Omit<Parameters<typeof api.batchMedia>[0], 'media_ids'>) {
+    const ids = Array.from(selectedIds)
+    if (ids.length === 0) return
+    try {
+      await api.batchMedia({ media_ids: ids, ...payload })
+      notify(`${ids.length}개 항목에 일괄 적용했습니다.`)
+      await loadMedia(true)
+      loadMetaState()
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '일괄 적용 실패')
+    }
+  }
+
+  function describeFilterChips(
+    f: MediaFilter,
+  ): Array<{ label: string; className: string }> {
+    const chips: Array<{ label: string; className: string }> = []
+    if (f.year != null) {
+      chips.push({
+        label: f.month != null ? `${f.year}년 ${f.month}월` : `${f.year}년`,
+        className: 'bg-[#FF9F0A]/15 text-[#FFB340]',
+      })
+    }
+    if (f.place_country || f.place_admin1 || f.place_admin2) {
+      const placeLabel = [f.place_country, f.place_admin1, f.place_admin2]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .filter((v, i, arr) => i === 0 || v !== arr[i - 1])
+        .join(' · ')
+      chips.push({ label: `장소: ${placeLabel}`, className: 'bg-[#30D158]/15 text-[#30D158]' })
+    }
+    if (f.gps_source) {
+      const srcLabel =
+        f.gps_source === 'ai_estimated'
+          ? 'AI 추정 위치'
+          : f.gps_source === 'inferred_folder'
+            ? '폴더 추정 위치'
+            : f.gps_source === 'inferred_time'
+              ? '시간 보간 위치'
+              : f.gps_source === 'none'
+                ? 'GPS 없음'
+                : 'EXIF GPS'
+      chips.push({ label: srcLabel, className: 'bg-[#AF52DE]/18 text-[#DA8FFF]' })
+    }
+    if (f.media_type) {
+      const mtLabel = f.media_type === 'raw' ? 'RAW' : f.media_type === 'video' ? '동영상' : '사진'
+      chips.push({
+        label: f.raw_ext ? `${mtLabel} (${f.raw_ext.replace('.', '').toUpperCase()})` : mtLabel,
+        className: 'bg-[#32ADE6]/15 text-[#64D2FF]',
+      })
+    }
+    if (f.raw_pair_filter) {
+      chips.push({
+        label: f.raw_pair_filter === 'paired' ? 'RAW+JPG 쌍' : 'RAW 단독',
+        className: 'bg-white/[0.08] text-[#E5E5EA]',
+      })
+    }
+    if (f.camera_model) {
+      chips.push({ label: `카메라: ${f.camera_model}`, className: 'bg-white/[0.08] text-[#E5E5EA]' })
+    }
+    if (f.lens_model) {
+      chips.push({ label: `렌즈: ${f.lens_model}`, className: 'bg-[#BF5AF2]/15 text-[#DA8FFF]' })
+    }
+    if (f.storage_id != null) {
+      const stName = storages.find((s) => s.id === f.storage_id)?.name || `스토리지 #${f.storage_id}`
+      chips.push({
+        label: f.dir_path ? `${stName}/${f.dir_path}` : stName,
+        className: 'bg-[#0A84FF]/15 text-[#64B5FF]',
+      })
+    }
+    if (f.album_id != null) {
+      const albName = albums.find((a) => a.id === f.album_id)?.name || `앨범 #${f.album_id}`
+      chips.push({ label: `앨범: ${albName}`, className: 'bg-[#FF375F]/15 text-[#FF6482]' })
+    }
+    if (f.person_id != null) {
+      const pLabel =
+        f.person_id === filter.person_id && activePersonName
+          ? activePersonName
+          : `인물 #${f.person_id}`
+      chips.push({ label: `인물: ${pLabel}`, className: 'bg-[#BF5AF2]/18 text-[#DA8FFF]' })
+    }
+    if (f.favorite) {
+      chips.push({ label: '즐겨찾기', className: 'bg-[#FF453A]/15 text-[#FF6961]' })
+    }
+    if (f.pick_flag === 'pick') {
+      chips.push({ label: '선별 (Pick)', className: 'bg-[#30D158]/15 text-[#30D158]' })
+    } else if (f.pick_flag === 'reject') {
+      chips.push({ label: '제외 (Reject)', className: 'bg-[#FF453A]/15 text-[#FF6961]' })
+    }
+    if (f.min_rating && f.min_rating > 0) {
+      chips.push({ label: `★${f.min_rating} 이상`, className: 'bg-[#FFD60A]/15 text-[#FFD60A]' })
+    }
+    if (f.q?.trim()) {
+      chips.push({ label: `검색: "${f.q.trim()}"`, className: 'bg-white/[0.1] text-white' })
+    }
+    if (f.tag_ids && f.tag_ids.length > 0) {
+      chips.push({ label: `태그 ${f.tag_ids.length}개`, className: 'bg-white/[0.08] text-[#D1D1D6]' })
+    }
+    return chips
+  }
+
+  function openSmartFilterModal() {
+    setSmartFilterError(null)
+    setSmartFilterName(suggestAlbumNameFromFilter())
+    setShowSmartFilterModal(true)
+  }
+
+  async function handleConfirmSmartFilter() {
+    const clean = smartFilterName.trim()
+    if (!clean) {
+      setSmartFilterError('스마트 카테고리 이름을 입력해 주세요.')
+      return
+    }
+    setSavingSmartFilter(true)
+    setSmartFilterError(null)
+    try {
+      await api.createSmartCategory(clean, effectiveFilter)
+      setShowSmartFilterModal(false)
+      setSmartFilterName('')
+      notify(`스마트 카테고리 '${clean}'을(를) 저장했습니다.`)
+      const scRes = await api.listSmartCategories()
+      setSmartCategories(scRes.smart_categories)
+      loadMetaState()
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '스마트 카테고리 저장 실패'
+      setSmartFilterError(msg)
+      notify(msg)
+    } finally {
+      setSavingSmartFilter(false)
+    }
+  }
+
+  function suggestAlbumNameFromFilter(): string {
+    const parts: string[] = []
+    if (filter.year != null) {
+      parts.push(filter.month != null ? `${filter.year}년 ${filter.month}월` : `${filter.year}년`)
+    }
+    if (activePersonName) parts.push(activePersonName)
+    if (filter.place_admin2 || filter.place_admin1 || filter.place_country) {
+      parts.push(filter.place_admin2 || filter.place_admin1 || filter.place_country || '')
+    }
+    if (filter.gps_source === 'ai_estimated') parts.push('AI 추정 위치')
+    else if (filter.gps_source === 'inferred_folder') parts.push('폴더 추정 위치')
+    else if (filter.gps_source === 'none') parts.push('GPS 없음')
+    if (filter.camera_model) parts.push(filter.camera_model)
+    if (filter.lens_model) parts.push(filter.lens_model)
+    if (filter.media_type === 'raw') parts.push('RAW')
+    else if (filter.media_type === 'video') parts.push('동영상')
+    if (filter.favorite) parts.push('즐겨찾기')
+    if (filter.pick_flag === 'pick') parts.push('선별')
+    if (filter.min_rating) parts.push(`★${filter.min_rating}+`)
+    if (filter.q?.trim()) parts.push(filter.q.trim())
+    return parts.filter(Boolean).slice(0, 3).join(' · ')
+  }
+
+  function openSaveToAlbumModal(source: 'filter' | 'selection' = 'filter') {
+    setSaveAlbumSource(source)
+    setSaveAlbumError(null)
+    setSaveAlbumName(suggestAlbumNameFromFilter())
+    setSaveAlbumDesc('')
+    setSaveAlbumMode('create')
+    setSaveTargetAlbumId(albums[0] ? String(albums[0].id) : '')
+    setShowSaveAlbumModal(true)
+  }
+
+  async function handleConfirmSaveToAlbum() {
+    if (saveAlbumMode === 'create' && !saveAlbumName.trim()) {
+      setSaveAlbumError('새 앨범 이름을 입력해 주세요.')
+      return
+    }
+    if (saveAlbumMode === 'append' && !saveTargetAlbumId) {
+      setSaveAlbumError('추가할 기존 앨범을 선택해 주세요.')
+      return
+    }
+    setSavingToAlbum(true)
+    setSaveAlbumError(null)
+    try {
+      const res = await api.saveToAlbumFromFilter({
+        mode: saveAlbumMode,
+        album_id: saveAlbumMode === 'append' ? Number(saveTargetAlbumId) : null,
+        name: saveAlbumMode === 'create' ? saveAlbumName.trim() : null,
+        description: saveAlbumMode === 'create' ? saveAlbumDesc.trim() : '',
+        filter: saveAlbumSource === 'filter' ? effectiveFilter : undefined,
+        media_ids: saveAlbumSource === 'selection' ? Array.from(selectedIds) : null,
+      })
+      setShowSaveAlbumModal(false)
+      setSaveAlbumName('')
+      setSaveAlbumDesc('')
+      if (saveAlbumSource === 'selection') setSelectedIds(new Set())
+      notify(
+        saveAlbumMode === 'create'
+          ? `'${res.album_name}' 앨범을 만들고 ${res.total_in_album.toLocaleString()}장을 저장했습니다.`
+          : `'${res.album_name}' 앨범에 ${res.added_count.toLocaleString()}장을 추가했습니다. (총 ${res.total_in_album.toLocaleString()}장)`,
+      )
+      const alb = await api.listAlbums()
+      setAlbums(alb.albums)
+      loadMetaState()
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '앨범 저장 실패'
+      setSaveAlbumError(msg)
+      notify(msg)
+    } finally {
+      setSavingToAlbum(false)
+    }
+  }
+
+  async function handleCreateAlbum(albumName: string, description = '') {
+    const clean = albumName.trim()
+    if (!clean) {
+      setAlbumFormError('앨범 이름을 입력해 주세요.')
+      return false
+    }
+    setCreatingAlbum(true)
+    setAlbumFormError(null)
+    try {
+      await api.createAlbum(clean, description.trim())
+      const res = await api.listAlbums()
+      setAlbums(res.albums)
+      setNewAlbumName('')
+      setModalAlbumName('')
+      setModalAlbumDesc('')
+      setShowCreateAlbumModal(false)
+      notify(`'${clean}' 앨범을 생성했습니다.`)
+      return true
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '앨범 생성에 실패했습니다.'
+      setAlbumFormError(msg)
+      notify(msg)
+      return false
+    } finally {
+      setCreatingAlbum(false)
+    }
+  }
+
+  async function openCurrentFolderInFinder(storageId: number, dirPath: string) {
+    try {
+      await api.revealInFinder({ storage_id: storageId, dir_path: dirPath, mode: 'open_dir' })
+      notify('Finder에서 폴더를 열었습니다.')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Finder 열기 실패')
+    }
+  }
+
+  function navigateDetail(dir: -1 | 1) {
+    if (detailId == null) return
+    const navList = detailNavIds ?? items.map((x) => x.id)
+    const idx = navList.indexOf(detailId)
+    if (idx === -1) return
+    const target = navList[idx + dir]
+    if (target != null) setDetailId(target)
+  }
+
+  const yearTree = useMemo(() => {
+    const byYear = new Map<number, { year: number; total: number; months: Array<{ month: number; count: number }> }>()
+    for (const b of timelineBuckets) {
+      if (b.year == null) continue
+      let entry = byYear.get(b.year)
+      if (!entry) {
+        entry = { year: b.year, total: 0, months: [] }
+        byYear.set(b.year, entry)
+      }
+      entry.total += b.count
+      if (b.month != null && b.month >= 1 && b.month <= 12) {
+        entry.months.push({ month: b.month, count: b.count })
+      }
+    }
+    const list = Array.from(byYear.values()).sort((a, b) => b.year - a.year)
+    for (const y of list) {
+      y.months.sort((a, b) => b.month - a.month)
+    }
+    return list
+  }, [timelineBuckets])
+
+  const isLocalClient = settings?.is_local_client ?? true
+  const hasActiveFilters = Boolean(
+    filter.q ||
+      filter.storage_id != null ||
+      filter.dir_path != null ||
+      filter.media_type ||
+      filter.raw_ext ||
+      filter.raw_pair_filter ||
+      filter.tag_ids?.length ||
+      filter.album_id != null ||
+      filter.person_id != null ||
+      filter.place_country ||
+      filter.place_admin1 ||
+      filter.place_admin2 ||
+      filter.gps_source ||
+      filter.year != null ||
+      filter.month != null ||
+      filter.camera_model ||
+      filter.lens_model ||
+      filter.favorite ||
+      filter.min_rating ||
+      filter.pick_flag,
+  )
+
+  const toggleNavGroup = (groupKey: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }))
+  }
+
+  const navGroups: Array<{
+    key: string
+    title: string
+    items: Array<{
+      key: NavTab
+      label: string
+      icon: typeof ImageIcon
+      iconColor: string
+      badge?: number
+    }>
+  }> = [
+    {
+      key: 'overview',
+      title: '개요',
+      items: [{ key: 'dashboard', label: '대시보드', icon: LayoutDashboard, iconColor: 'text-[#0A84FF]' }],
+    },
+    {
+      key: 'library',
+      title: '라이브러리',
+      items: [
+        { key: 'timeline', label: '모든 사진', icon: ImageIcon, iconColor: 'text-[#32ADE6]' },
+        { key: 'raw', label: 'RAW 보관함', icon: Camera, iconColor: 'text-[#FF9F0A]' },
+        { key: 'directories', label: '폴더', icon: FolderTree, iconColor: 'text-[#5AC8FA]' },
+      ],
+    },
+    {
+      key: 'discover',
+      title: '분류 · AI',
+      items: [
+        {
+          key: 'people',
+          label: '인물 · AI',
+          icon: Users,
+          iconColor: 'text-[#BF5AF2]',
+          badge: aiStatus.needs_review_count,
+        },
+        { key: 'explore', label: '장소 · 태그', icon: Compass, iconColor: 'text-[#30D158]' },
+        { key: 'albums', label: '앨범', icon: Layers, iconColor: 'text-[#FF375F]' },
+      ],
+    },
+    {
+      key: 'system',
+      title: '관리 · 시스템',
+      items: [
+        {
+          key: 'audit',
+          label: '인덱싱 검사',
+          icon: ShieldCheck,
+          iconColor: 'text-[#64D2FF]',
+          badge: indexerStatus.total_failed_items,
+        },
+        { key: 'settings', label: '설정', icon: Settings, iconColor: 'text-[#AEAEB2]' },
+      ],
+    },
+  ]
+
+  return (
+    <div className="min-h-screen flex bg-[#111113] text-[#F5F5F7] pb-10">
+      {/* macOS Translucent Sidebar */}
+      <aside className="w-[232px] shrink-0 border-r border-white/[0.07] bg-[#161619] flex flex-col justify-between sticky top-0 h-[calc(100vh-2.5rem)]">
+        <div className="px-3 py-4 space-y-4 overflow-y-auto">
+          {/* Minimal macOS Wordmark with Colorful App Icon */}
+          <div className="px-2 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <img src="/icon.png" alt="Dasfolio" className="w-6 h-6 rounded-[6px]" />
+              <span className="font-semibold text-[15px] tracking-[-0.02em] text-[#F5F5F7]">
+                Dasfolio
+              </span>
+            </div>
+            <span className="text-[10px] text-[#636366] font-medium">Studio</span>
+          </div>
+
+          {/* Categorized Navigation */}
+          <nav className="space-y-4 text-[13px]">
+            {navGroups.slice(0, 3).map((group) => {
+              const collapsed = !!collapsedGroups[group.key]
+              return (
+                <div key={group.key} className="space-y-0.5">
+                  <button
+                    onClick={() => toggleNavGroup(group.key)}
+                    className="w-full px-2.5 py-1 flex items-center justify-between text-[11px] font-semibold text-[#636366] hover:text-[#98989D] transition"
+                  >
+                    <span>{group.title}</span>
+                    {collapsed ? (
+                      <ChevronRight className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </button>
+                  {!collapsed && (
+                    <div className="space-y-0.5">
+                      {group.items.map(({ key, label, icon: Icon, iconColor, badge }) => {
+                        const active = tab === key
+                        const isPeopleDisabled =
+                          key === 'people' && (!aiReadiness.any_ready || aiReadiness.any_busy)
+                        return (
+                          <div key={key} className="space-y-1">
+                            <button
+                              disabled={isPeopleDisabled}
+                              title={
+                                isPeopleDisabled
+                                  ? aiReadiness.any_busy
+                                    ? 'AI 모델 설치/업데이트 중에는 일시 비활성화됩니다.'
+                                    : 'AI 모델이 설치되어 있지 않습니다. 아래 AI 모델 설치 버튼을 눌러 주세요.'
+                                  : undefined
+                              }
+                              onClick={() => {
+                                if (key === 'timeline' || key === 'raw') {
+                                  setSearchInput('')
+                                  setSemanticMode(false)
+                                  setFilter({ stack_pairs: true })
+                                }
+                                setTab(key)
+                              }}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[7px] transition ${
+                                isPeopleDisabled
+                                  ? 'opacity-40 cursor-not-allowed text-[#636366]'
+                                  : active
+                                    ? 'bg-white/[0.11] text-white font-medium'
+                                    : 'text-[#D1D1D6] hover:bg-white/[0.05]'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2.5 min-w-0">
+                                <Icon
+                                  className={`w-4 h-4 shrink-0 stroke-[1.8] ${
+                                    isPeopleDisabled ? 'text-[#636366]' : iconColor
+                                  }`}
+                                />
+                                <span className="truncate">{label}</span>
+                              </span>
+                              {key === 'people' && aiReadiness.any_busy ? (
+                                <span className="text-[10px] text-[#98989D] inline-flex items-center gap-1">
+                                  <Loader2 className="w-2.5 h-2.5 animate-spin text-[#0A84FF]" />
+                                  {aiReadiness.face.op_state === 'updating' ||
+                                  aiReadiness.scene.op_state === 'updating'
+                                    ? '업데이트'
+                                    : '설치중'}
+                                </span>
+                              ) : key === 'people' && !aiReadiness.any_ready ? (
+                                <span className="text-[10px] text-[#636366]">미설치</span>
+                              ) : (
+                                badge != null &&
+                                badge > 0 && (
+                                  <span className="text-[11px] text-[#98989D] tabular-nums">
+                                    {badge}
+                                  </span>
+                                )
+                              )}
+                            </button>
+
+                            {key === 'people' && (!aiReadiness.all_ready || aiReadiness.any_busy || aiReadiness.has_error) && (
+                              <div className="relative group px-1">
+                                <button
+                                  title="1회성으로 동작됩니다. 최초 1회 다운로드 후 오프라인으로 동작합니다."
+                                  onClick={() => {
+                                    if (aiReadiness.any_busy || aiReadiness.has_error) {
+                                      setShowAIInstallModal(true)
+                                    } else {
+                                      triggerAIInstall('both')
+                                    }
+                                  }}
+                                  className={`w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-[7px] text-[11px] font-medium transition ${
+                                    aiReadiness.has_error && !aiReadiness.any_busy
+                                      ? 'bg-[#FF453A]/15 hover:bg-[#FF453A]/25 text-[#FF6961]'
+                                      : 'bg-[#0A84FF]/15 hover:bg-[#0A84FF]/25 text-[#409CFF]'
+                                  }`}
+                                >
+                                  {aiReadiness.any_busy ? (
+                                    <>
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                      설치 중 {Math.round(((aiReadiness.face.ready ? 100 : aiReadiness.face.percent ?? 0) + (aiReadiness.scene.ready ? 100 : aiReadiness.scene.percent ?? 0)) / 2)}% · 보기
+                                    </>
+                                  ) : aiReadiness.has_error ? (
+                                    <>
+                                      <AlertTriangle className="w-3 h-3" />
+                                      설치 오류 · 로그 보기
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Download className="w-3 h-3" />
+                                      AI 모델 설치
+                                    </>
+                                  )}
+                                </button>
+                                {!aiReadiness.any_busy && !aiReadiness.has_error && (
+                                  <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition absolute left-1 top-full mt-1.5 w-52 rounded-lg border border-white/[0.12] bg-[#232328] px-2.5 py-2 text-[10px] leading-relaxed text-[#E5E5EA] shadow-xl z-40">
+                                    1회성으로 동작됩니다. 최초 1회 설치 후에는 버튼이 사라지고 오프라인으로 동작합니다.
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+
+                      {/* Expandable Year -> Month tree right inside 분류 · AI */}
+                      {group.key === 'discover' && yearTree.length > 0 && (
+                        <div className="pt-1 mt-1 border-t border-white/[0.05] space-y-0.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleNavGroup('year_tree')}
+                            className="w-full flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-[#98989D] hover:text-[#F5F5F7] transition"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <Calendar className="w-3.5 h-3.5 text-[#FF9F0A]" />
+                              <span>연도 · 월별</span>
+                            </span>
+                            {collapsedGroups.year_tree ? (
+                              <ChevronRight className="w-3 h-3" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3" />
+                            )}
+                          </button>
+                          {!collapsedGroups.year_tree && (
+                            <div className="space-y-0.5 pl-1">
+                              {yearTree.map((y) => {
+                                const isYearOpen = Boolean(expandedSidebarYears[y.year])
+                                const isYearActive =
+                                  tab === 'timeline' &&
+                                  filter.year === y.year &&
+                                  filter.month == null
+                                return (
+                                  <div key={y.year} className="space-y-0.5">
+                                    <div className="flex items-center gap-0.5">
+                                      <button
+                                        type="button"
+                                        aria-label={`${y.year}년 월 펼치기`}
+                                        onClick={() =>
+                                          setExpandedSidebarYears((prev) => ({
+                                            ...prev,
+                                            [y.year]: !prev[y.year],
+                                          }))
+                                        }
+                                        className="p-1 rounded hover:bg-white/[0.08] text-[#636366] hover:text-[#F5F5F7] shrink-0"
+                                      >
+                                        {isYearOpen ? (
+                                          <ChevronDown className="w-3 h-3" />
+                                        ) : (
+                                          <ChevronRight className="w-3 h-3" />
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setFilter({ year: y.year, stack_pairs: true })
+                                          setTab('timeline')
+                                        }}
+                                        className={`flex-1 min-w-0 flex items-center justify-between px-2 py-1 rounded-[6px] text-[12px] transition ${
+                                          isYearActive
+                                            ? 'bg-white/[0.11] text-white font-medium'
+                                            : 'text-[#D1D1D6] hover:bg-white/[0.05]'
+                                        }`}
+                                      >
+                                        <span className="tabular-nums">{y.year}년</span>
+                                        <span className="text-[10.5px] text-[#636366] tabular-nums">
+                                          {y.total.toLocaleString()}
+                                        </span>
+                                      </button>
+                                    </div>
+                                    {isYearOpen && y.months.length > 0 && (
+                                      <div className="pl-6 pr-1 pb-1 space-y-0.5">
+                                        {y.months.map((m) => {
+                                          const isMonthActive =
+                                            tab === 'timeline' &&
+                                            filter.year === y.year &&
+                                            filter.month === m.month
+                                          return (
+                                            <button
+                                              key={`${y.year}-${m.month}`}
+                                              type="button"
+                                              onClick={() => {
+                                                setFilter({
+                                                  year: y.year,
+                                                  month: m.month,
+                                                  stack_pairs: true,
+                                                })
+                                                setTab('timeline')
+                                              }}
+                                              className={`w-full flex items-center justify-between px-2 py-1 rounded-[5px] text-[11.5px] transition ${
+                                                isMonthActive
+                                                  ? 'bg-[#0A84FF]/25 text-[#64B5FF] font-medium'
+                                                  : 'text-[#98989D] hover:bg-white/[0.05] hover:text-[#F5F5F7]'
+                                              }`}
+                                            >
+                                              <span className="tabular-nums">{m.month}월</span>
+                                              <span className="text-[10px] text-[#636366] tabular-nums">
+                                                {m.count.toLocaleString()}
+                                              </span>
+                                            </button>
+                                          )
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </nav>
+
+          {/* DAS Storages */}
+          <div className="pt-2 border-t border-white/[0.06] space-y-1">
+            <div className="px-2.5 flex items-center justify-between text-[11px] font-semibold text-[#636366]">
+              <button
+                onClick={() => toggleNavGroup('storages')}
+                className="flex items-center gap-1 hover:text-[#98989D] transition"
+              >
+                <span>DAS 스토리지</span>
+              </button>
+              <button
+                onClick={() => setShowAddStorageModal(true)}
+                className="text-[#98989D] hover:text-white"
+                title="DAS 경로 추가"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {!collapsedGroups.storages &&
+              (storages.length === 0 ? (
+                <button
+                  onClick={() => setShowAddStorageModal(true)}
+                  className="w-full px-2.5 py-1.5 rounded-[7px] text-left text-xs text-[#0A84FF] hover:bg-white/[0.05] transition"
+                >
+                  + 경로 연결하기
+                </button>
+              ) : (
+                <div className="space-y-0.5">
+                  {storages.map((st) => (
+                    <button
+                      key={st.id}
+                      onClick={() => {
+                        setFilter({ storage_id: st.id, stack_pairs: true })
+                        setTab('timeline')
+                      }}
+                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-[7px] text-[13px] transition ${
+                        filter.storage_id === st.id && tab === 'timeline'
+                          ? 'bg-white/[0.11] text-white font-medium'
+                          : 'text-[#D1D1D6] hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            st.status === 'online' ? 'bg-[#30D158]' : 'bg-[#636366]'
+                          }`}
+                        />
+                        <span className="truncate">{st.name}</span>
+                      </span>
+                      <span className="text-[11px] text-[#636366] tabular-nums">
+                        {st.item_count.toLocaleString()}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ))}
+          </div>
+
+          {/* Smart Categories */}
+          {smartCategories.length > 0 && (
+            <div className="pt-2 border-t border-white/[0.06] space-y-1">
+              <button
+                onClick={() => toggleNavGroup('smart')}
+                className="w-full px-2.5 flex items-center justify-between text-[11px] font-semibold text-[#636366] hover:text-[#98989D]"
+              >
+                <span>스마트 카테고리</span>
+                {collapsedGroups.smart ? (
+                  <ChevronRight className="w-3 h-3" />
+                ) : (
+                  <ChevronDown className="w-3 h-3" />
+                )}
+              </button>
+              {!collapsedGroups.smart && (
+                <div className="space-y-0.5">
+                  {smartCategories.map((sc) => (
+                    <button
+                      key={sc.id}
+                      onClick={() => {
+                        setFilter({ stack_pairs: true, ...sc.filter })
+                        setTab('timeline')
+                      }}
+                      title={
+                        describeFilterChips(sc.filter)
+                          .map((c) => c.label)
+                          .join(' · ') || sc.name
+                      }
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[7px] text-[13px] text-[#D1D1D6] hover:bg-white/[0.05] transition"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#BF5AF2] shrink-0" />
+                      <span className="truncate">{sc.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* System / Maintenance */}
+          <div className="pt-2 border-t border-white/[0.06] space-y-0.5 text-[13px]">
+            <button
+              onClick={() => toggleNavGroup('system')}
+              className="w-full px-2.5 py-1 flex items-center justify-between text-[11px] font-semibold text-[#636366] hover:text-[#98989D]"
+            >
+              <span>관리 · 시스템</span>
+              {collapsedGroups.system ? (
+                <ChevronRight className="w-3 h-3" />
+              ) : (
+                <ChevronDown className="w-3 h-3" />
+              )}
+            </button>
+            {!collapsedGroups.system &&
+              navGroups[3].items.map(({ key, label, icon: Icon, iconColor, badge }) => {
+                const active = tab === key
+                return (
+                  <button
+                    key={key}
+                    onClick={() => setTab(key)}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[7px] transition ${
+                      active
+                        ? 'bg-white/[0.11] text-white font-medium'
+                        : 'text-[#D1D1D6] hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Icon className={`w-4 h-4 shrink-0 stroke-[1.8] ${iconColor}`} />
+                      <span className="truncate">{label}</span>
+                    </span>
+                    {badge != null && badge > 0 && (
+                      <span className="text-[11px] text-[#FF9F0A] tabular-nums">{badge}</span>
+                    )}
+                  </button>
+                )
+              })}
+          </div>
+        </div>
+
+        {/* Quiet Local AI Status Footer */}
+        <button
+          disabled={!aiReadiness.any_ready && !aiReadiness.any_busy && !aiReadiness.has_error}
+          onClick={() => {
+            if (aiReadiness.any_busy || aiReadiness.has_error) {
+              setShowAIInstallModal(true)
+            } else {
+              setTab('people')
+            }
+          }}
+          className="px-4 py-3 border-t border-white/[0.06] text-left text-[11px] text-[#636366] hover:bg-white/[0.03] disabled:opacity-50 disabled:cursor-not-allowed transition"
+        >
+          <div className="flex items-center justify-between text-[#98989D] font-medium">
+            <span>로컬 AI</span>
+            <span
+              className={`tabular-nums ${
+                aiReadiness.has_error && !aiReadiness.any_busy
+                  ? 'text-[#FF453A]'
+                  : aiReadiness.any_busy
+                    ? 'text-[#409CFF]'
+                    : ''
+              }`}
+            >
+              {aiReadiness.any_busy
+                ? '설치 진행 중'
+                : aiReadiness.has_error
+                  ? '오류 · 로그 보기'
+                  : aiReadiness.any_ready
+                    ? `인물 ${aiStatus.named_people_count}명`
+                    : '미설치'}
+            </span>
+          </div>
+          <div className="mt-0.5 text-[10px] text-[#636366] tabular-nums">
+            {aiReadiness.any_busy
+              ? '클릭하여 단계별 진행 상태 보기'
+              : aiReadiness.has_error
+                ? '클릭하여 오류 로그 확인'
+                : aiReadiness.any_ready
+                  ? `얼굴 ${aiStatus.face_done_count}/${aiStatus.total_eligible} · 장면 ${aiStatus.scene_done_count}/${aiStatus.total_eligible}`
+                  : '모델 설치 후 활성화'}
+          </div>
+        </button>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 min-w-0 flex flex-col">
+        {tab === 'dashboard' && (
+          <DashboardView
+            storages={storages}
+            indexerStatus={indexerStatus}
+            isLocalClient={isLocalClient}
+            onNavigateTab={setTab}
+            onJumpWithFilter={(nextFilter, targetTab = 'timeline') => {
+              setFilter(nextFilter)
+              setTab(targetTab)
+            }}
+            onOpenDetail={(mid, ids) => {
+              setDetailNavIds(ids)
+              setDetailId(mid)
+            }}
+            onNotify={notify}
+          />
+        )}
+
+        {/* Apple Photos Gallery / RAW Views */}
+        {(tab === 'timeline' || tab === 'raw') && (
+          <>
+            <header className="sticky top-0 z-20 border-b border-white/[0.07] bg-[#111113]/88 backdrop-blur-xl px-6 py-2.5 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* macOS Search Field */}
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search className="w-3.5 h-3.5 text-[#636366] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    placeholder={
+                      semanticMode
+                        ? 'AI 장면 검색 (바다 노을, 카페, 눈 오는 산...)'
+                        : '검색 (장소, 인물, 카메라, 파일명, 태그)'
+                    }
+                    className={`w-full rounded-lg bg-white/[0.06] border pl-8 pr-7 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] transition ${
+                      semanticMode
+                        ? 'border-[#0A84FF]/70 bg-[#0A84FF]/[0.07]'
+                        : 'border-white/[0.07] focus:border-white/[0.2]'
+                    }`}
+                  />
+                  {searchInput && (
+                    <button
+                      onClick={() => setSearchInput('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#636366] hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {tab === 'timeline' && (
+                  <button
+                    disabled={!aiReadiness.scene.ready || aiReadiness.any_busy}
+                    onClick={() => setSemanticMode((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs transition ${
+                      !aiReadiness.scene.ready || aiReadiness.any_busy
+                        ? 'opacity-35 cursor-not-allowed bg-white/[0.04] text-[#636366]'
+                        : semanticMode
+                          ? 'bg-[#0A84FF] text-white font-medium'
+                          : 'bg-white/[0.06] hover:bg-white/[0.11] text-[#D1D1D6]'
+                    }`}
+                    title={
+                      aiReadiness.scene.ready && !aiReadiness.any_busy
+                        ? 'SigLIP 2 로컬 AI 의미 검색'
+                        : 'SigLIP 2 AI 모델 설치 및 업데이트 완료 후 사용할 수 있습니다.'
+                    }
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    AI 검색
+                  </button>
+                )}
+
+                {/* macOS Segmented Control */}
+                {tab === 'timeline' && (
+                  <div className="flex items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
+                    {(
+                      [
+                        [undefined, '전체'],
+                        ['photo', '사진'],
+                        ['raw', 'RAW'],
+                        ['video', '동영상'],
+                      ] as const
+                    ).map(([mt, label]) => (
+                      <button
+                        key={label}
+                        onClick={() => setFilter((f) => ({ ...f, media_type: mt }))}
+                        className={`px-2.5 py-1 rounded-[6px] transition ${
+                          filter.media_type === mt
+                            ? 'bg-white/[0.14] text-white font-medium shadow-sm'
+                            : 'text-[#98989D] hover:text-[#F5F5F7]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  onClick={() =>
+                    setFilter((f) => ({ ...f, favorite: f.favorite ? undefined : true }))
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs transition ${
+                    filter.favorite
+                      ? 'bg-[#FF453A]/15 text-[#FF453A]'
+                      : 'bg-white/[0.06] text-[#98989D] hover:text-[#F5F5F7]'
+                  }`}
+                >
+                  <Heart className={`w-3.5 h-3.5 ${filter.favorite ? 'fill-[#FF453A]' : ''}`} />
+                  즐겨찾기
+                </button>
+
+                <button
+                  onClick={() =>
+                    setFilter((f) => ({
+                      ...f,
+                      pick_flag: f.pick_flag === 'pick' ? undefined : 'pick',
+                    }))
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs transition ${
+                    filter.pick_flag === 'pick'
+                      ? 'bg-[#30D158]/20 text-[#30D158] font-medium'
+                      : 'bg-white/[0.06] text-[#98989D] hover:text-[#F5F5F7]'
+                  }`}
+                  title="잘 나온 A컷(선별·Pick) 표시된 사진만 보기"
+                >
+                  <Flag className="w-3 h-3" />
+                  선별
+                </button>
+
+                <button
+                  onClick={() =>
+                    setFilter((f) => ({
+                      ...f,
+                      pick_flag: f.pick_flag === 'reject' ? undefined : 'reject',
+                    }))
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs transition ${
+                    filter.pick_flag === 'reject'
+                      ? 'bg-[#FF453A]/20 text-[#FF6961] font-medium'
+                      : 'bg-white/[0.06] text-[#98989D] hover:text-[#F5F5F7]'
+                  }`}
+                  title="제외(Reject) 표시된 사진만 모아보기"
+                >
+                  <X className="w-3 h-3" />
+                  제외
+                </button>
+
+                <select
+                  value={filter.min_rating || 0}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    setFilter((f) => ({ ...f, min_rating: v > 0 ? v : undefined }))
+                  }}
+                  className="rounded-lg bg-white/[0.06] border border-white/[0.07] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
+                >
+                  <option value={0}>별점 전체</option>
+                  <option value={1}>★ 1+</option>
+                  <option value={3}>★ 3+</option>
+                  <option value={4}>★ 4+</option>
+                  <option value={5}>★ 5</option>
+                </select>
+
+                {tab === 'timeline' && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[#98989D] cursor-pointer px-1">
+                    <input
+                      type="checkbox"
+                      checked={filter.stack_pairs !== false}
+                      onChange={(e) =>
+                        setFilter((f) => ({ ...f, stack_pairs: e.target.checked }))
+                      }
+                      className="accent-[#0A84FF]"
+                    />
+                    RAW+JPG 묶기
+                  </label>
+                )}
+
+                <div className="flex items-center gap-2 ml-auto">
+                  {/* Apple Photos–style Thumbnail Size Slider + Aspect Ratio Toggle */}
+                  <div
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] border border-white/[0.07] px-2 py-1"
+                    title={`썸네일 크기 ${tileSize}px`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setTileSize((s) => Math.max(100, s - 20))}
+                      disabled={tileSize <= 100}
+                      aria-label="사진 작게"
+                      className="p-0.5 rounded hover:bg-white/[0.1] text-[#98989D] hover:text-white disabled:opacity-35 transition"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <input
+                      type="range"
+                      min={100}
+                      max={380}
+                      step={20}
+                      value={tileSize}
+                      onChange={(e) => setTileSize(Number(e.target.value))}
+                      aria-label="사진 크기 조절"
+                      className="w-20 sm:w-24 accent-[#0A84FF] cursor-pointer h-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setTileSize((s) => Math.min(380, s + 20))}
+                      disabled={tileSize >= 380}
+                      aria-label="사진 크게"
+                      className="p-0.5 rounded hover:bg-white/[0.1] text-[#98989D] hover:text-white disabled:opacity-35 transition"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                    <span className="w-px h-3.5 bg-white/[0.1] mx-0.5" />
+                    <button
+                      type="button"
+                      onClick={() => setTileFit((f) => (f === 'cover' ? 'contain' : 'cover'))}
+                      aria-label={tileFit === 'cover' ? '원본 비율로 보기' : '정사각형으로 채우기'}
+                      title={tileFit === 'cover' ? '원본 비율로 보기' : '정사각형으로 채우기'}
+                      className={`p-0.5 rounded transition ${
+                        tileFit === 'contain'
+                          ? 'bg-[#0A84FF]/25 text-[#409CFF]'
+                          : 'text-[#98989D] hover:text-white hover:bg-white/[0.1]'
+                      }`}
+                    >
+                      {tileFit === 'contain' ? (
+                        <Maximize2 className="w-3 h-3" />
+                      ) : (
+                        <Square className="w-3 h-3" />
+                      )}
+                    </button>
+                  </div>
+
+                  {hasActiveFilters && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openSaveToAlbumModal('filter')}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0A84FF]/15 hover:bg-[#0A84FF]/25 border border-[#0A84FF]/35 text-[#64B5FF] text-xs font-medium transition"
+                        title="현재 필터에 맞는 사진들을 새 앨범이나 기존 앨범에 담습니다."
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        앨범에 저장
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openSmartFilterModal}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#BF5AF2]/15 hover:bg-[#BF5AF2]/25 border border-[#BF5AF2]/35 text-[#DA8FFF] text-xs font-medium transition"
+                        title="현재 필터 조건 자체를 스마트 카테고리로 저장합니다 (새 사진 자동 반영)."
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        스마트 필터 저장
+                      </button>
+                      <button
+                        onClick={() => {
+                          setSearchInput('')
+                          setSemanticMode(false)
+                          setFilter({ stack_pairs: true })
+                        }}
+                        className="px-2 py-1.5 rounded-lg text-[#98989D] hover:text-white text-xs"
+                      >
+                        초기화
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* RAW Summary Sub-bar */}
+              {tab === 'raw' && rawSummary && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="font-medium text-[#F5F5F7] tabular-nums">
+                      RAW {rawSummary.summary.total_raw.toLocaleString()}장 ·{' '}
+                      {formatBytes(rawSummary.summary.total_bytes)}
+                    </span>
+                    <div className="flex items-center rounded-md bg-white/[0.06] p-[2px]">
+                      {(
+                        [
+                          [undefined, `전체 (${rawSummary.summary.total_raw})`],
+                          ['paired', `쌍 (${rawSummary.summary.paired_count})`],
+                          ['raw_only', `단독 (${rawSummary.summary.raw_only_count})`],
+                        ] as const
+                      ).map(([pf, lbl]) => (
+                        <button
+                          key={lbl}
+                          onClick={() => setFilter((f) => ({ ...f, raw_pair_filter: pf }))}
+                          className={`px-2 py-0.5 rounded text-[11px] ${
+                            filter.raw_pair_filter === pf
+                              ? 'bg-white/[0.14] text-white font-medium'
+                              : 'text-[#98989D] hover:text-white'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      onClick={() => setFilter((f) => ({ ...f, raw_ext: undefined }))}
+                      className={`px-2 py-0.5 rounded text-[11px] ${
+                        !filter.raw_ext
+                          ? 'bg-[#0A84FF] text-white font-medium'
+                          : 'bg-white/[0.06] text-[#98989D] hover:text-white'
+                      }`}
+                    >
+                      전체 포맷
+                    </button>
+                    {rawSummary.by_ext.map((e) => (
+                      <button
+                        key={e.ext}
+                        onClick={() => setFilter((f) => ({ ...f, raw_ext: e.ext }))}
+                        className={`px-2 py-0.5 rounded text-[11px] tabular-nums ${
+                          filter.raw_ext === e.ext
+                            ? 'bg-[#0A84FF] text-white font-medium'
+                            : 'bg-white/[0.06] text-[#D1D1D6] hover:bg-white/[0.11]'
+                        }`}
+                      >
+                        {e.ext.replace('.', '').toUpperCase()} {e.count}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Active Scope Filter Chips (Storage / Album / Person / Place / GPS Source / Camera / Lens) */}
+              {(filter.storage_id != null && filter.dir_path == null) ||
+              filter.album_id != null ||
+              filter.person_id != null ||
+              filter.place_country ||
+              filter.gps_source ||
+              filter.camera_model ||
+              filter.lens_model ? (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+                  {filter.storage_id != null && filter.dir_path == null && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#0A84FF]/15 text-[#64B5FF]">
+                      스토리지: {storages.find((s) => s.id === filter.storage_id)?.name || `#${filter.storage_id}`}
+                      <button
+                        type="button"
+                        onClick={() => setFilter((f) => ({ ...f, storage_id: undefined }))}
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                  {filter.album_id != null && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FF375F]/15 text-[#FF6482]">
+                      앨범: {albums.find((a) => a.id === filter.album_id)?.name || `#${filter.album_id}`}
+                      <button
+                        type="button"
+                        onClick={() => setFilter((f) => ({ ...f, album_id: undefined }))}
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                  {filter.person_id != null && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#BF5AF2]/20 text-[#DA8FFF]">
+                      인물: {activePersonName || `#${filter.person_id}`}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActivePersonName(null)
+                          setFilter((f) => ({ ...f, person_id: undefined }))
+                        }}
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                  {filter.place_country && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#30D158]/15 text-[#30D158]">
+                      장소: {[filter.place_country, filter.place_admin1, filter.place_admin2].filter(Boolean).join(' · ')}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFilter((f) => ({
+                            ...f,
+                            place_country: undefined,
+                            place_admin1: undefined,
+                            place_admin2: undefined,
+                          }))
+                        }
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                  {filter.gps_source && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#AF52DE]/20 text-[#DA8FFF]">
+                      위치 출처:{' '}
+                      {filter.gps_source === 'ai_estimated'
+                        ? 'AI 위치 추정 (GeoCLIP)'
+                        : filter.gps_source === 'inferred_folder'
+                          ? '폴더 기반 위치 분류'
+                          : filter.gps_source === 'none'
+                            ? 'GPS 없음'
+                            : filter.gps_source === 'inferred_time'
+                              ? '시간 보간'
+                              : 'EXIF GPS'}
+                      <button
+                        type="button"
+                        onClick={() => setFilter((f) => ({ ...f, gps_source: undefined }))}
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                  {filter.camera_model && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.1] text-[#F5F5F7]">
+                      카메라: {filter.camera_model}
+                      <button
+                        type="button"
+                        onClick={() => setFilter((f) => ({ ...f, camera_model: undefined }))}
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                  {filter.lens_model && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#BF5AF2]/15 text-[#DA8FFF]">
+                      렌즈: {filter.lens_model}
+                      <button
+                        type="button"
+                        onClick={() => setFilter((f) => ({ ...f, lens_model: undefined }))}
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                </div>
+              ) : null}
+
+              {/* Active Year / Month Bar */}
+              {filter.year != null && (
+                <div className="flex items-center justify-between rounded-lg bg-white/[0.05] px-3 py-1.5 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Calendar className="w-3.5 h-3.5 text-[#FF9F0A] shrink-0" />
+                    <span className="text-[#F5F5F7] font-medium tabular-nums">
+                      {filter.year}년 {filter.month != null ? `${filter.month}월` : '전체'}
+                    </span>
+                    <span className="text-[#636366] tabular-nums">
+                      ({total.toLocaleString()}항목)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {filter.month != null && (
+                      <button
+                        type="button"
+                        onClick={() => setFilter((f) => ({ ...f, month: undefined }))}
+                        className="px-2 py-0.5 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-[11px] text-[#D1D1D6]"
+                      >
+                        {filter.year}년 전체 보기
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFilter((f) => ({ ...f, year: undefined, month: undefined }))
+                      }
+                      aria-label="날짜 필터 해제"
+                      className="text-[#98989D] hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Active Directory Bar with Open in Finder */}
+              {filter.dir_path != null && filter.storage_id != null && (
+                <div className="flex items-center justify-between rounded-lg bg-white/[0.05] px-3 py-1.5 text-xs">
+                  <span className="font-mono text-[#E5E5EA] truncate">
+                    /{filter.dir_path || '루트'}{' '}
+                    <span className="text-[#636366]">({total.toLocaleString()})</span>
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isLocalClient && (
+                      <button
+                        onClick={() =>
+                          openCurrentFolderInFinder(filter.storage_id!, filter.dir_path!)
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-white text-[11px] font-medium"
+                      >
+                        <FolderOpen className="w-3 h-3" />
+                        Finder에서 열기
+                      </button>
+                    )}
+                    <button
+                      onClick={() =>
+                        setFilter((f) => ({ ...f, dir_path: undefined, storage_id: undefined }))
+                      }
+                      className="text-[#98989D] hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </header>
+
+            {/* Edge-to-Edge Apple Photos Grid */}
+            <div className="px-6 py-5 flex-1 space-y-6">
+              {storages.length === 0 ? (
+                <div className="max-w-md mx-auto mt-20 text-center space-y-3">
+                  <HardDrive className="w-8 h-8 text-[#636366] mx-auto stroke-[1.5]" />
+                  <h2 className="text-sm font-semibold text-[#F5F5F7]">
+                    DAS 사진 경로를 먼저 연결해 주세요
+                  </h2>
+                  <button
+                    onClick={() => setTab('settings')}
+                    className="px-4 py-2 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium"
+                  >
+                    설정 열기
+                  </button>
+                </div>
+              ) : items.length === 0 && !loadingMedia ? (
+                <div className="mt-20 text-center text-xs text-[#636366]">
+                  조건에 맞는 항목이 없습니다.
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between text-[11px] text-[#636366] tabular-nums">
+                    <span>
+                      {total.toLocaleString()}항목 중 {items.length.toLocaleString()}개 표시
+                    </span>
+                    {selectedIds.size > 0 && (
+                      <button
+                        onClick={() => setSelectedIds(new Set())}
+                        className="text-[#0A84FF] hover:underline"
+                      >
+                        선택 해제 ({selectedIds.size})
+                      </button>
+                    )}
+                  </div>
+
+                  {groupedItems.map((grp) => (
+                    <section key={grp.dateKey} className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-[14px] font-semibold tracking-[-0.01em] text-[#F5F5F7]">
+                          {grp.dateKey}
+                          <span className="text-xs font-normal text-[#636366] ml-2 tabular-nums">
+                            {grp.items.length}
+                          </span>
+                        </h3>
+                        <button
+                          onClick={() => selectDateGroup(grp.items)}
+                          className="text-[11px] text-[#636366] hover:text-[#F5F5F7] transition"
+                        >
+                          전체 선택
+                        </button>
+                      </div>
+
+                      <div
+                        className="grid gap-1.5"
+                        style={{
+                          gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))`,
+                        }}
+                      >
+                        {grp.items.map(({ item, idx }) => {
+                          const selected = selectedIds.has(item.id)
+                          return (
+                            <div
+                              key={item.id}
+                              onClick={(e) => {
+                                if (e.metaKey || e.ctrlKey || e.shiftKey || selectedIds.size > 0) {
+                                  toggleSelect(idx, item.id, e)
+                                } else {
+                                  setDetailNavIds(null)
+                                  setDetailId(item.id)
+                                }
+                              }}
+                              className={`group relative aspect-square rounded-[4px] overflow-hidden bg-[#1C1C20] cursor-pointer transition ${
+                                selected ? 'ring-2 ring-[#0A84FF] ring-offset-2 ring-offset-[#111113]' : ''
+                              }`}
+                            >
+                              <img
+                                src={item.thumb_url}
+                                alt={item.filename}
+                                loading="lazy"
+                                className={`w-full h-full ${
+                                  tileFit === 'contain' ? 'object-contain bg-[#141417]' : 'object-cover'
+                                } ${
+                                  item.pick_flag === 'reject' ? 'opacity-40 grayscale-[50%]' : ''
+                                } group-hover:scale-[1.02] transition duration-300 ease-out`}
+                              />
+
+                              <button
+                                onClick={(e) => toggleSelect(idx, item.id, e)}
+                                className={`absolute top-2 left-2 w-5 h-5 rounded-full border flex items-center justify-center transition ${
+                                  selected
+                                    ? 'bg-[#0A84FF] border-[#0A84FF] text-white opacity-100'
+                                    : 'bg-black/40 border-white/60 text-transparent opacity-0 group-hover:opacity-100'
+                                }`}
+                              >
+                                <Check className="w-3 h-3 stroke-[2.5]" />
+                              </button>
+
+                              {/* Subtle Glass Corner Badges */}
+                              <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
+                                {item.pair_group_id && tab !== 'raw' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95">
+                                    RAW+JPG
+                                  </span>
+                                )}
+                                {item.media_type === 'raw' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95">
+                                    {item.ext.replace('.', '').toUpperCase()}
+                                  </span>
+                                )}
+                                {item.media_type === 'video' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white inline-flex items-center gap-1">
+                                    <Film className="w-2.5 h-2.5" />
+                                    {formatDuration(item.duration_sec)}
+                                  </span>
+                                )}
+                                {!item.is_online && (
+                                  <span className="px-1.5 py-0.5 rounded bg-black/70 text-[9px] text-[#FF9F0A]">
+                                    오프라인
+                                  </span>
+                                )}
+                                {item.gps_source === 'ai_estimated' && item.place_display && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded bg-[#AF52DE]/80 backdrop-blur-md text-[9.5px] font-medium text-white inline-flex items-center gap-0.5 shadow"
+                                    title={`AI 추정 위치: ${item.place_display}${item.gps_confidence != null ? ` (${Math.round(item.gps_confidence * 100)}%)` : ''}`}
+                                  >
+                                    <Sparkles className="w-2.5 h-2.5" />
+                                    AI 위치
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Persistent subtle favorite & Pick/Reject culling indicators */}
+                              <div className="absolute bottom-2 left-2 flex items-center gap-1 group-hover:opacity-0 transition pointer-events-none">
+                                {item.favorite === 1 && (
+                                  <Heart className="w-3.5 h-3.5 fill-white text-white drop-shadow" />
+                                )}
+                                {item.pick_flag === 'pick' && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#30D158]/85 text-[9.5px] font-semibold text-black shadow">
+                                    <Flag className="w-2.5 h-2.5 fill-black" />
+                                    선별
+                                  </span>
+                                )}
+                                {item.pick_flag === 'reject' && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FF453A]/90 text-[9.5px] font-semibold text-white shadow">
+                                    <X className="w-2.5 h-2.5 stroke-[2.5]" />
+                                    제외
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Clean hover footer */}
+                              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent p-2 pt-6 opacity-0 group-hover:opacity-100 transition duration-200 flex items-end justify-between gap-1">
+                                <div className="min-w-0">
+                                  <div className="text-[11px] text-white truncate flex items-center gap-1">
+                                    {item.gps_source === 'ai_estimated' && item.place_display && (
+                                      <span className="px-1 py-0.2 rounded bg-[#AF52DE]/85 text-[9px] font-medium shrink-0">
+                                        AI
+                                      </span>
+                                    )}
+                                    <span className="truncate">
+                                      {item.place_admin2 || item.place_admin1 || item.filename}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 text-[10px] text-white/75">
+                                    {item.rating > 0 && <span>★{item.rating}</span>}
+                                    {item.pick_flag === 'pick' && (
+                                      <span className="text-[#30D158] font-semibold">선별</span>
+                                    )}
+                                    {item.pick_flag === 'reject' && (
+                                      <span className="text-[#FF6961] font-semibold">제외</span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {filter.album_id != null && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        const aid = filter.album_id!
+                                        api
+                                          .batchMedia({
+                                            media_ids: [item.id],
+                                            remove_album_id: aid,
+                                          })
+                                          .then(async () => {
+                                            notify('이 앨범에서 사진을 뺐습니다. (원본 유지)')
+                                            await loadMedia(true)
+                                            loadMetaState()
+                                          })
+                                          .catch((err) => notify(err.message))
+                                      }}
+                                      className="p-1 rounded bg-black/55 hover:bg-[#FF453A] text-white transition"
+                                      title="이 앨범에서 빼기 (원본 유지)"
+                                      aria-label="이 앨범에서 빼기"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  {isLocalClient && item.is_online && (
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        api
+                                          .revealInFinder({ media_id: item.id, mode: 'reveal' })
+                                          .then(() => notify('Finder에서 파일을 열었습니다.'))
+                                          .catch((err) => notify(err.message))
+                                      }}
+                                      className="p-1 rounded bg-black/55 hover:bg-black/85 text-white transition"
+                                      title="Finder에서 파일 보기"
+                                    >
+                                      <FolderOpen className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </section>
+                  ))}
+
+                  {hasMore && (
+                    <div ref={loadMoreSentinelRef} className="pt-4 pb-8 text-center">
+                      <button
+                        disabled={loadingMedia}
+                        onClick={() => loadMedia(false, nextCursor)}
+                        className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-xs text-[#98989D] hover:text-[#F5F5F7] font-medium transition"
+                      >
+                        {loadingMedia && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0A84FF]" />}
+                        {loadingMedia ? '자동으로 더 불러오는 중...' : '스크롤하면 자동으로 불러옵니다 (더 불러오기)'}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === 'people' && (
+          <PeopleAIView
+            aiStatus={aiStatus}
+            aiReadiness={aiReadiness}
+            storages={storages}
+            onRefreshAI={loadMetaState}
+            onOpenInstallProgress={() => setShowAIInstallModal(true)}
+            onJumpToPerson={(nextFilter, personName) => {
+              setActivePersonName(personName ?? null)
+              setFilter(nextFilter)
+              setSemanticMode(false)
+              setTab('timeline')
+            }}
+            onOpenPhoto={(mid) => {
+              setDetailNavIds([mid])
+              setDetailId(mid)
+            }}
+            onNotify={notify}
+          />
+        )}
+
+        {/* Directories View */}
+        {tab === 'directories' && (() => {
+          const dirNeedle = dirSearch.trim().normalize('NFC').toLowerCase()
+          const visibleDirs = dirNeedle
+            ? directories.filter((d) => {
+                const hay = `${d.storage_name} ${d.dir_path}`.normalize('NFC').toLowerCase()
+                return dirNeedle.split(/\s+/).every((tok) => hay.includes(tok))
+              })
+            : directories
+          return (
+          <div className="max-w-5xl mx-auto w-full px-7 py-6 space-y-5">
+            <header className="flex flex-wrap items-end justify-between gap-3 pb-2 border-b border-white/[0.07]">
+              <div>
+                <h1 className="text-[22px] font-semibold tracking-[-0.02em]">폴더</h1>
+                <p className="text-xs text-[#98989D] mt-1">
+                  DAS 원본 디렉토리 구조 그대로 탐색하고 Finder에서 바로 열 수 있습니다.
+                </p>
+              </div>
+              <div className="relative w-64">
+                <Search className="w-3.5 h-3.5 text-[#636366] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={dirSearch}
+                  onChange={(e) => setDirSearch(e.target.value)}
+                  placeholder="폴더명 부분 검색 (예: 오키나와, 스냅)"
+                  className="w-full rounded-lg bg-white/[0.06] border border-white/[0.08] pl-8 pr-7 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                />
+                {dirSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setDirSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[#636366] hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </header>
+            {visibleDirs.length === 0 ? (
+              <div className="text-xs text-[#636366] py-10">
+                {directories.length === 0
+                  ? '인덱싱된 폴더가 없습니다.'
+                  : `'${dirSearch}'을(를) 포함하는 폴더가 없습니다.`}
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#1B1B1F] overflow-hidden">
+                {visibleDirs.map((d) => (
+                  <div
+                    key={`${d.storage_id}:${d.dir_path}`}
+                    className="px-4 py-3 hover:bg-white/[0.03] flex items-center gap-3.5 transition"
+                  >
+                    <img
+                      src={`/api/media/${d.cover_media_id}/thumb`}
+                      alt={d.dir_path}
+                      className="w-12 h-12 rounded-[5px] object-cover bg-[#111113] shrink-0 cursor-pointer"
+                      onClick={() => {
+                        setFilter({
+                          storage_id: d.storage_id,
+                          dir_path: d.dir_path,
+                          stack_pairs: true,
+                        })
+                        setTab('timeline')
+                      }}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <button
+                        onClick={() => {
+                          setFilter({
+                            storage_id: d.storage_id,
+                            dir_path: d.dir_path,
+                            stack_pairs: true,
+                          })
+                          setTab('timeline')
+                        }}
+                        className="text-left font-medium text-[13px] text-[#F5F5F7] hover:text-[#0A84FF] truncate block w-full"
+                      >
+                        {d.dir_path || '(최상단 루트)'}
+                      </button>
+                      <div className="text-[11px] text-[#636366] mt-0.5 tabular-nums">
+                        {d.storage_name} · {d.item_count}항목
+                        {d.raw_count > 0 ? ` · RAW ${d.raw_count}` : ''}
+                        {d.video_count > 0 ? ` · 영상 ${d.video_count}` : ''} ·{' '}
+                        {formatBytes(d.total_bytes)}
+                      </div>
+                    </div>
+                    {isLocalClient && d.storage_status === 'online' && (
+                      <button
+                        onClick={() => openCurrentFolderInFinder(d.storage_id, d.dir_path)}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs text-[#E5E5EA] inline-flex items-center gap-1.5 shrink-0 transition"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        Finder
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          )
+        })()}
+
+        {/* Explore View */}
+        {tab === 'explore' && (
+          <div className="max-w-5xl mx-auto w-full px-7 py-6 space-y-6">
+            <header className="pb-2 border-b border-white/[0.07]">
+              <h1 className="text-[22px] font-semibold tracking-[-0.02em]">장소 · 태그 · 카메라 · 렌즈</h1>
+            </header>
+
+            <section className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-[#98989D]">장소 (나라 · 시/구)</h2>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilter({ gps_source: 'inferred_folder', stack_pairs: true })
+                      setTab('timeline')
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#30D158]/15 hover:bg-[#30D158]/25 border border-[#30D158]/30 text-[11px] text-[#30D158] font-medium transition"
+                  >
+                    <FolderOpen className="w-3 h-3" />
+                    폴더 추정 위치만 보기
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilter({ gps_source: 'ai_estimated', stack_pairs: true })
+                      setTab('timeline')
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#AF52DE]/15 hover:bg-[#AF52DE]/25 border border-[#AF52DE]/30 text-[11px] text-[#DA8FFF] font-medium transition"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    AI 추정 위치만 보기
+                    {(aiStatus.geo_estimated_count ?? 0) > 0 && (
+                      <span className="tabular-nums opacity-85">
+                        ({(aiStatus.geo_estimated_count ?? 0).toLocaleString()})
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilter({ gps_source: 'none', stack_pairs: true })
+                      setTab('timeline')
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-[#98989D] hover:text-white transition"
+                  >
+                    GPS 없는 사진
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {facets?.places.map((p) => {
+                  const parts = [p.country, p.admin1, p.admin2].filter((v): v is string =>
+                    Boolean(v && v.trim()),
+                  )
+                  const label = parts
+                    .filter((v, idx) => idx === 0 || v !== parts[idx - 1])
+                    .join(' · ')
+                  return (
+                    <button
+                      key={`${p.country}-${p.admin1 || ''}-${p.admin2 || ''}`}
+                      onClick={() => {
+                        setFilter({
+                          place_country: p.country,
+                          place_admin1: p.admin1 || undefined,
+                          place_admin2: p.admin2 || undefined,
+                          stack_pairs: true,
+                        })
+                        setTab('timeline')
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#1B1B1F] hover:bg-white/[0.1] border border-white/[0.07] text-xs text-[#F5F5F7] transition"
+                    >
+                      {label} <span className="text-[#636366] ml-1 tabular-nums">{p.count}</span>
+                    </button>
+                  )
+                })}
+                {(!facets || facets.places.length === 0) && (
+                  <span className="text-xs text-[#636366]">장소 정보가 없습니다.</span>
+                )}
+              </div>
+            </section>
+
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-[#98989D]">연도 · 월별</h2>
+                <span className="text-[11px] text-[#636366]">연도를 누르면 월별 목록이 펼쳐집니다</span>
+              </div>
+              {yearTree.length === 0 && (!facets || facets.years.length === 0) ? (
+                <span className="text-xs text-[#636366]">날짜 정보가 없습니다.</span>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {(yearTree.length > 0
+                      ? yearTree
+                      : (facets?.years ?? []).map((y) => ({
+                          year: y.year,
+                          total: y.count,
+                          months: [] as Array<{ month: number; count: number }>,
+                        }))
+                    ).map((y) => {
+                      const isExpanded = expandedExploreYear === y.year
+                      return (
+                        <div
+                          key={y.year}
+                          className={`inline-flex items-center rounded-lg border transition overflow-hidden ${
+                            isExpanded
+                              ? 'bg-[#0A84FF]/15 border-[#0A84FF]/40 text-white'
+                              : 'bg-[#1B1B1F] border-white/[0.07] text-[#F5F5F7]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (y.months.length > 0) {
+                                setExpandedExploreYear(isExpanded ? null : y.year)
+                              } else {
+                                setFilter({ year: y.year, stack_pairs: true })
+                                setTab('timeline')
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 hover:bg-white/[0.08] text-xs tabular-nums transition"
+                          >
+                            {y.months.length > 0 &&
+                              (isExpanded ? (
+                                <ChevronDown className="w-3 h-3 text-[#409CFF]" />
+                              ) : (
+                                <ChevronRight className="w-3 h-3 text-[#636366]" />
+                              ))}
+                            <span>{y.year}년</span>
+                            <span className="text-[#636366]">{y.total.toLocaleString()}</span>
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  {expandedExploreYear != null && (() => {
+                    const activeYear = yearTree.find((y) => y.year === expandedExploreYear)
+                    if (!activeYear) return null
+                    return (
+                      <div className="rounded-xl border border-white/[0.08] bg-[#161619] p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#F5F5F7] tabular-nums">
+                            {activeYear.year}년 월별 분류
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFilter({ year: activeYear.year, stack_pairs: true })
+                              setTab('timeline')
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-[11px] text-white font-medium transition"
+                          >
+                            {activeYear.year}년 전체 보기 ({activeYear.total.toLocaleString()})
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-1.5">
+                          {activeYear.months
+                            .slice()
+                            .sort((a, b) => a.month - b.month)
+                            .map((m) => (
+                              <button
+                                key={`${activeYear.year}-${m.month}`}
+                                type="button"
+                                onClick={() => {
+                                  setFilter({
+                                    year: activeYear.year,
+                                    month: m.month,
+                                    stack_pairs: true,
+                                  })
+                                  setTab('timeline')
+                                }}
+                                className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#1B1B1F] hover:bg-[#0A84FF]/20 border border-white/[0.07] hover:border-[#0A84FF]/40 text-xs text-[#F5F5F7] tabular-nums transition"
+                              >
+                                <span className="font-medium">{m.month}월</span>
+                                <span className="text-[11px] text-[#98989D]">
+                                  {m.count.toLocaleString()}
+                                </span>
+                              </button>
+                            ))}
+                        </div>
+                      </div>
+                    )
+                  })()}
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-2.5">
+              <h2 className="text-xs font-semibold text-[#98989D]">카메라</h2>
+              <div className="flex flex-wrap gap-1.5">
+                {facets?.cameras.map((c) => (
+                  <button
+                    key={c.camera_model}
+                    onClick={() => {
+                      setFilter({ camera_model: c.camera_model, stack_pairs: true })
+                      setTab('timeline')
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#1B1B1F] hover:bg-white/[0.1] border border-white/[0.07] text-xs text-[#F5F5F7] transition"
+                  >
+                    {c.camera_model} <span className="text-[#636366] ml-1 tabular-nums">{c.count}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            <section className="space-y-2.5">
+              <h2 className="text-xs font-semibold text-[#98989D]">렌즈</h2>
+              <div className="flex flex-wrap gap-1.5">
+                {(facets?.lenses ?? []).map((l) => (
+                  <button
+                    key={l.lens_model}
+                    onClick={() => {
+                      setFilter({ lens_model: l.lens_model, stack_pairs: true })
+                      setTab('timeline')
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#1B1B1F] hover:bg-white/[0.1] border border-[#BF5AF2]/25 text-xs text-[#F5F5F7] transition"
+                  >
+                    {l.lens_model} <span className="text-[#636366] ml-1 tabular-nums">{l.count}</span>
+                  </button>
+                ))}
+                {(!facets?.lenses || facets.lenses.length === 0) && (
+                  <span className="text-xs text-[#636366]">렌즈 정보가 없습니다.</span>
+                )}
+              </div>
+            </section>
+
+            {facets && facets.tags.some((t) => t.category === 'folder') && (
+              <section className="space-y-2.5">
+                <h2 className="text-xs font-semibold text-[#98989D]">폴더 자동 태그</h2>
+                <div className="flex flex-wrap gap-1.5">
+                  {facets.tags
+                    .filter((t) => t.category === 'folder')
+                    .map((t) => (
+                      <button
+                        key={`folder-${t.id}`}
+                        onClick={() => {
+                          setFilter({ tag_ids: [t.id], stack_pairs: true })
+                          setTab('timeline')
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#30D158]/15 hover:bg-[#30D158]/25 border border-[#30D158]/25 text-xs text-[#30D158] font-medium transition"
+                      >
+                        #{t.name} <span className="opacity-70 ml-1 tabular-nums">{t.count}</span>
+                      </button>
+                    ))}
+                </div>
+              </section>
+            )}
+
+            <section className="space-y-2.5">
+              <h2 className="text-xs font-semibold text-[#98989D]">모든 태그</h2>
+              <div className="flex flex-wrap gap-1.5">
+                {facets?.tags.map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => {
+                      setFilter({ tag_ids: [t.id], stack_pairs: true })
+                      setTab('timeline')
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-xs transition ${
+                      t.category === 'user'
+                        ? 'bg-[#0A84FF]/15 hover:bg-[#0A84FF]/25 text-[#64B5FF]'
+                        : t.category === 'folder'
+                          ? 'bg-[#30D158]/15 hover:bg-[#30D158]/25 text-[#30D158]'
+                          : 'bg-[#1B1B1F] hover:bg-white/[0.1] border border-white/[0.07] text-[#E5E5EA]'
+                    }`}
+                  >
+                    #{t.name} <span className="text-[#636366] ml-0.5 tabular-nums">{t.count}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* Albums & Smart Categories */}
+        {tab === 'albums' && (
+          <div className="max-w-5xl mx-auto w-full px-7 py-6 space-y-8">
+            <section className="space-y-4">
+              <header className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-white/[0.07]">
+                <h1 className="text-[22px] font-semibold tracking-[-0.02em]">앨범</h1>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] border border-white/[0.07] px-2 py-1"
+                    title={`앨범 카드 크기 ${albumTileSize}px`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setAlbumTileSize((s) => Math.max(140, s - 20))}
+                      disabled={albumTileSize <= 140}
+                      aria-label="앨범 작게"
+                      className="p-0.5 rounded hover:bg-white/[0.1] text-[#98989D] hover:text-white disabled:opacity-35 transition"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <input
+                      type="range"
+                      min={140}
+                      max={340}
+                      step={20}
+                      value={albumTileSize}
+                      onChange={(e) => setAlbumTileSize(Number(e.target.value))}
+                      aria-label="앨범 크기 조절"
+                      className="w-20 accent-[#0A84FF] cursor-pointer h-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setAlbumTileSize((s) => Math.min(340, s + 20))}
+                      disabled={albumTileSize >= 340}
+                      aria-label="앨범 크게"
+                      className="p-0.5 rounded hover:bg-white/[0.1] text-[#98989D] hover:text-white disabled:opacity-35 transition"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <input
+                    value={newAlbumName}
+                    onChange={(e) => setNewAlbumName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newAlbumName.trim()) {
+                        handleCreateAlbum(newAlbumName)
+                      }
+                    }}
+                    placeholder="새 앨범 이름"
+                    className="rounded-lg bg-white/[0.06] border border-white/[0.08] px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingAlbum}
+                    onClick={() => {
+                      if (newAlbumName.trim()) {
+                        handleCreateAlbum(newAlbumName)
+                      } else {
+                        setModalAlbumName('')
+                        setModalAlbumDesc('')
+                        setAlbumFormError(null)
+                        setShowCreateAlbumModal(true)
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1 transition"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    생성
+                  </button>
+                </div>
+              </header>
+
+              {albums.length === 0 ? (
+                <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-6 py-10 text-center space-y-3">
+                  <Layers className="w-7 h-7 text-[#636366] mx-auto stroke-[1.5]" />
+                  <div className="space-y-1">
+                    <div className="text-sm font-medium text-[#F5F5F7]">아직 만든 앨범이 없습니다</div>
+                    <p className="text-xs text-[#98989D]">
+                      여행·가족·베스트컷 앨범을 만들고 원하는 사진들을 모아보세요.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalAlbumName('')
+                      setModalAlbumDesc('')
+                      setAlbumFormError(null)
+                      setShowCreateAlbumModal(true)
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium transition"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    새 앨범 만들기
+                  </button>
+                </div>
+              ) : (
+              <div
+                className="grid gap-4"
+                style={{
+                  gridTemplateColumns: `repeat(auto-fill, minmax(${albumTileSize}px, 1fr))`,
+                }}
+              >
+                {albums.map((a) => (
+                  <div key={a.id} className="group space-y-2">
+                    <div
+                      onClick={() => {
+                        setFilter({ album_id: a.id, stack_pairs: true })
+                        setTab('timeline')
+                      }}
+                      className="aspect-square rounded-lg bg-[#1C1C20] cursor-pointer overflow-hidden flex items-center justify-center"
+                    >
+                      {a.effective_cover_id ? (
+                        <img
+                          src={`/api/media/${a.effective_cover_id}/thumb`}
+                          alt={a.name}
+                          className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-300"
+                        />
+                      ) : (
+                        <ImageIcon className="w-7 h-7 text-[#636366]" />
+                      )}
+                    </div>
+                    <div className="flex items-start justify-between gap-2 px-0.5">
+                      <div className="min-w-0">
+                        <div className="font-medium text-[13px] text-[#F5F5F7] truncate">
+                          {a.name}
+                        </div>
+                        <div className="text-[11px] text-[#636366] tabular-nums">
+                          {a.item_count}항목
+                        </div>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          if (!confirm(`'${a.name}' 앨범을 삭제할까요? (사진은 유지됩니다)`)) return
+                          await api.deleteAlbum(a.id)
+                          loadMetaState()
+                        }}
+                        className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#FF453A] transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              )}
+            </section>
+
+            <section className="space-y-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <h2 className="text-[15px] font-semibold text-[#F5F5F7] inline-flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-[#BF5AF2]" />
+                  스마트 카테고리 (자동 필터)
+                </h2>
+                <span className="text-[11px] text-[#636366]">
+                  필터 조건이 저장되어 새 사진이 추가돼도 자동으로 모입니다
+                </span>
+              </div>
+              {smartCategories.length === 0 ? (
+                <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-5 py-6 text-xs text-[#98989D]">
+                  모든 사진에서 연도·장소·카메라·즐겨찾기 등 필터를 조합한 뒤 상단의{' '}
+                  <span className="text-[#DA8FFF] font-medium">「스마트 필터 저장」</span>을 누르면
+                  여기에 조건과 함께 추가됩니다.
+                </div>
+              ) : (
+                <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#1B1B1F] overflow-hidden">
+                  {smartCategories.map((sc) => {
+                    const chips = describeFilterChips(sc.filter)
+                    return (
+                      <div
+                        key={sc.id}
+                        className="px-4 py-3.5 flex items-start justify-between gap-3 hover:bg-white/[0.03] transition"
+                      >
+                        <button
+                          onClick={() => {
+                            setFilter({ stack_pairs: true, ...sc.filter })
+                            setTab('timeline')
+                          }}
+                          className="text-left min-w-0 flex-1 space-y-1.5"
+                        >
+                          <div className="font-medium text-[13px] text-[#F5F5F7] truncate">
+                            {sc.name}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {chips.length > 0 ? (
+                              chips.map((c, idx) => (
+                                <span
+                                  key={`${sc.id}-${idx}-${c.label}`}
+                                  className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium ${c.className}`}
+                                >
+                                  {c.label}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-[10.5px] text-[#98989D]">
+                                전체 사진
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                        <button
+                          onClick={async () => {
+                            await api.deleteSmartCategory(sc.id)
+                            loadMetaState()
+                          }}
+                          className="p-1.5 rounded hover:bg-white/[0.08] text-[#636366] hover:text-[#FF453A] shrink-0"
+                          title="스마트 카테고리 삭제"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === 'audit' && (
+          <AuditView
+            isLocalClient={isLocalClient}
+            onNotify={notify}
+            onRefreshGlobal={loadMetaState}
+          />
+        )}
+
+        {tab === 'settings' && (
+          <SettingsView
+            settings={settings}
+            storages={storages}
+            onReloadAll={loadMetaState}
+            onOpenInstallProgress={() => setShowAIInstallModal(true)}
+            onNotify={notify}
+          />
+        )}
+      </main>
+
+      {/* macOS Frosted Floating Batch Bar */}
+      {selectedIds.size > 0 && (tab === 'timeline' || tab === 'raw') && (
+        <div className="fixed bottom-12 left-1/2 -translate-x-1/2 z-30 rounded-xl border border-white/[0.12] bg-[#1C1C20]/95 backdrop-blur-xl shadow-2xl px-3.5 py-2 flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-semibold text-[#F5F5F7] tabular-nums">{selectedIds.size}개 선택</span>
+          <div className="h-3.5 w-px bg-white/[0.1]" />
+
+          <button
+            onClick={() => runBatch({ favorite: true })}
+            className="px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[#E5E5EA] inline-flex items-center gap-1"
+          >
+            <Heart className="w-3 h-3 text-[#FF453A]" />
+            즐겨찾기
+          </button>
+          <button
+            onClick={() => runBatch({ pick_flag: 'pick' })}
+            className="px-2 py-1 rounded-md bg-[#30D158]/15 hover:bg-[#30D158]/25 text-[#30D158] inline-flex items-center gap-1"
+            title="잘 나온 A컷으로 선별(Pick) 표시"
+          >
+            <Flag className="w-3 h-3" />
+            선별
+          </button>
+          <button
+            onClick={() => runBatch({ pick_flag: 'reject' })}
+            className="px-2 py-1 rounded-md bg-[#FF453A]/15 hover:bg-[#FF453A]/25 text-[#FF6961] inline-flex items-center gap-1"
+            title="제외(Reject) 표시 — 사진이 반투명 처리되며 원본 파일은 삭제되지 않습니다"
+          >
+            <X className="w-3 h-3" />
+            제외
+          </button>
+          <button
+            onClick={() => runBatch({ pick_flag: 'none' })}
+            className="px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[#98989D] hover:text-white"
+            title="선별/제외 표시 해제"
+          >
+            표시 해제
+          </button>
+
+          <div className="flex items-center gap-0.5">
+            {[1, 2, 3, 4, 5].map((n) => (
+              <button
+                key={n}
+                onClick={() => runBatch({ rating: n })}
+                className="p-0.5 text-[#FFD60A] hover:scale-110 transition"
+                title={`별점 ${n}`}
+              >
+                <Star className="w-3 h-3 fill-[#FFD60A]" />
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1">
+            <input
+              value={batchTagInput}
+              onChange={(e) => setBatchTagInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && batchTagInput.trim()) {
+                  runBatch({ add_tags: [batchTagInput.trim()] })
+                  setBatchTagInput('')
+                }
+              }}
+              placeholder="일괄 태그"
+              className="w-24 rounded-md bg-[#111113] border border-white/[0.1] px-2 py-1 text-xs"
+            />
+            <button
+              onClick={() => {
+                if (!batchTagInput.trim()) return
+                runBatch({ add_tags: [batchTagInput.trim()] })
+                setBatchTagInput('')
+              }}
+              className="px-2 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-white"
+            >
+              추가
+            </button>
+          </div>
+
+          {filter.album_id != null && (
+            <button
+              type="button"
+              onClick={async () => {
+                const aid = filter.album_id!
+                await runBatch({ remove_album_id: aid })
+                setSelectedIds(new Set())
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#FF453A]/20 hover:bg-[#FF453A]/30 border border-[#FF453A]/40 text-[#FF6961] font-medium transition"
+              title="선택한 사진을 현재 앨범에서만 제외합니다 (원본 파일 유지)"
+            >
+              <Trash2 className="w-3 h-3" />
+              이 앨범에서 빼기
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => openSaveToAlbumModal('selection')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A84FF]/20 hover:bg-[#0A84FF]/30 border border-[#0A84FF]/35 text-[#64B5FF] font-medium transition"
+          >
+            <Layers className="w-3 h-3" />
+            앨범에 저장
+          </button>
+
+          {albums.length > 0 && (
+            <div className="flex items-center gap-1">
+              <select
+                value={batchAlbumId}
+                onChange={(e) => setBatchAlbumId(e.target.value)}
+                className="rounded-md bg-[#111113] border border-white/[0.1] px-2 py-1 text-xs"
+              >
+                <option value="">앨범...</option>
+                {albums.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                disabled={!batchAlbumId}
+                onClick={() => {
+                  if (!batchAlbumId) return
+                  runBatch({ add_album_id: Number(batchAlbumId) })
+                  setBatchAlbumId('')
+                }}
+                className="px-2 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 text-[#F5F5F7]"
+              >
+                넣기
+              </button>
+            </div>
+          )}
+
+          <button
+            onClick={() => setSelectedIds(new Set())}
+            className="p-1 text-[#98989D] hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      <AddStorageModal
+        open={showAddStorageModal}
+        onClose={() => setShowAddStorageModal(false)}
+        onAdded={loadMetaState}
+        onNotify={notify}
+      />
+
+      {showSmartFilterModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-label="스마트 카테고리 저장"
+            className="w-full max-w-md rounded-2xl border border-white/[0.11] bg-[#1B1B1F] shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-[#F5F5F7] inline-flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-[#BF5AF2]" />
+                  스마트 카테고리 저장
+                </h2>
+                <p className="text-[11px] text-[#98989D] mt-0.5">
+                  현재 필터 조건을 저장하면 앞으로 추가되는 사진도 자동으로 모입니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSmartFilterModal(false)}
+                className="p-1.5 rounded-lg hover:bg-white/[0.08] text-[#98989D] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="space-y-1.5">
+                <label className="text-[#98989D] font-medium block">저장될 필터 조건</label>
+                <div className="flex flex-wrap gap-1.5 rounded-lg bg-[#141417] border border-white/[0.07] p-2.5">
+                  {describeFilterChips(effectiveFilter).map((c, idx) => (
+                    <span
+                      key={`${idx}-${c.label}`}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${c.className}`}
+                    >
+                      {c.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[#98989D] font-medium block">스마트 카테고리 이름</label>
+                <input
+                  autoFocus
+                  value={smartFilterName}
+                  onChange={(e) => {
+                    setSmartFilterName(e.target.value)
+                    if (smartFilterError) setSmartFilterError(null)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleConfirmSmartFilter()
+                    else if (e.key === 'Escape') setShowSmartFilterModal(false)
+                  }}
+                  placeholder="예: 2025 일본 · 즐겨찾기"
+                  className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#BF5AF2]"
+                />
+              </div>
+              {smartFilterError && (
+                <div className="rounded-lg bg-[#FF453A]/12 border border-[#FF453A]/35 px-3 py-2 text-[11px] text-[#FF6961]">
+                  {smartFilterError}
+                </div>
+              )}
+            </div>
+            <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#161619] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSmartFilterModal(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA] text-xs font-medium"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={savingSmartFilter}
+                onClick={handleConfirmSmartFilter}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#BF5AF2] hover:bg-[#A644DC] disabled:opacity-50 text-white text-xs font-medium"
+              >
+                {savingSmartFilter && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                스마트 필터 저장
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSaveAlbumModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-label="앨범에 저장"
+            className="w-full max-w-md rounded-2xl border border-white/[0.11] bg-[#1B1B1F] shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-[#F5F5F7]">앨범에 저장</h2>
+                <p className="text-[11px] text-[#98989D] mt-0.5 tabular-nums">
+                  {saveAlbumSource === 'selection'
+                    ? `선택한 ${selectedIds.size.toLocaleString()}장의 사진을 앨범에 담습니다.`
+                    : `현재 필터 결과 전체 ${total.toLocaleString()}장을 앨범에 담습니다.`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSaveAlbumModal(false)}
+                className="p-1.5 rounded-lg hover:bg-white/[0.08] text-[#98989D] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              {/* 2-way mode switcher */}
+              <div className="grid grid-cols-2 rounded-lg bg-white/[0.06] p-1 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSaveAlbumMode('create')
+                    setSaveAlbumError(null)
+                  }}
+                  className={`py-1.5 rounded-md font-medium transition ${
+                    saveAlbumMode === 'create'
+                      ? 'bg-[#0A84FF] text-white shadow-sm'
+                      : 'text-[#98989D] hover:text-white'
+                  }`}
+                >
+                  새 앨범 만들기
+                </button>
+                <button
+                  type="button"
+                  disabled={albums.length === 0}
+                  onClick={() => {
+                    setSaveAlbumMode('append')
+                    setSaveAlbumError(null)
+                    if (!saveTargetAlbumId && albums[0]) {
+                      setSaveTargetAlbumId(String(albums[0].id))
+                    }
+                  }}
+                  className={`py-1.5 rounded-md font-medium transition disabled:opacity-35 disabled:cursor-not-allowed ${
+                    saveAlbumMode === 'append'
+                      ? 'bg-[#0A84FF] text-white shadow-sm'
+                      : 'text-[#98989D] hover:text-white'
+                  }`}
+                  title={albums.length === 0 ? '생성된 기존 앨범이 없습니다.' : undefined}
+                >
+                  기존 앨범에 추가 ({albums.length})
+                </button>
+              </div>
+
+              {saveAlbumMode === 'create' ? (
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <label className="text-[#98989D] font-medium block">새 앨범 이름</label>
+                    <input
+                      autoFocus
+                      value={saveAlbumName}
+                      onChange={(e) => {
+                        setSaveAlbumName(e.target.value)
+                        if (saveAlbumError) setSaveAlbumError(null)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleConfirmSaveToAlbum()
+                        else if (e.key === 'Escape') setShowSaveAlbumModal(false)
+                      }}
+                      placeholder="예: 2025 오키나와 여행"
+                      className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[#98989D] font-medium block">설명 (선택)</label>
+                    <input
+                      value={saveAlbumDesc}
+                      onChange={(e) => setSaveAlbumDesc(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleConfirmSaveToAlbum()
+                      }}
+                      placeholder="간단한 메모나 설명"
+                      className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <label className="text-[#98989D] font-medium block">추가할 앨범 선택</label>
+                  <div className="max-h-52 overflow-y-auto rounded-lg border border-white/[0.08] bg-[#141417] divide-y divide-white/[0.06]">
+                    {albums.map((a) => {
+                      const active = saveTargetAlbumId === String(a.id)
+                      return (
+                        <button
+                          key={a.id}
+                          type="button"
+                          onClick={() => setSaveTargetAlbumId(String(a.id))}
+                          className={`w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left transition ${
+                            active
+                              ? 'bg-[#0A84FF]/20 text-white'
+                              : 'text-[#E5E5EA] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <span className="font-medium truncate">{a.name}</span>
+                          <span className="text-[11px] text-[#98989D] tabular-nums shrink-0">
+                            {a.item_count.toLocaleString()}장
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {saveAlbumError && (
+                <div className="rounded-lg bg-[#FF453A]/12 border border-[#FF453A]/35 px-3 py-2 text-[11px] text-[#FF6961]">
+                  {saveAlbumError}
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#161619] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSaveAlbumModal(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA] text-xs font-medium"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={savingToAlbum}
+                onClick={handleConfirmSaveToAlbum}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 text-white text-xs font-medium"
+              >
+                {savingToAlbum && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {saveAlbumMode === 'create' ? '새 앨범으로 저장' : '선택한 앨범에 추가'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showCreateAlbumModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-white/[0.12] bg-[#1B1B1F] shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#FF375F]" />
+                <h2 className="text-sm font-semibold text-[#F5F5F7]">새 앨범 만들기</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateAlbumModal(false)}
+                className="p-1 rounded-md hover:bg-white/[0.08] text-[#98989D] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3.5 text-xs">
+              <div className="space-y-1.5">
+                <label className="text-[#98989D] font-medium block">앨범 이름</label>
+                <input
+                  autoFocus
+                  value={modalAlbumName}
+                  onChange={(e) => {
+                    setModalAlbumName(e.target.value)
+                    setAlbumFormError(null)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc)
+                  }}
+                  placeholder="예: 2025 오키나와 여행"
+                  className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[#98989D] font-medium block">설명 (선택)</label>
+                <input
+                  value={modalAlbumDesc}
+                  onChange={(e) => setModalAlbumDesc(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc)
+                  }}
+                  placeholder="간단한 메모나 설명"
+                  className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                />
+              </div>
+              {albumFormError && (
+                <div className="rounded-lg bg-[#FF453A]/12 border border-[#FF453A]/35 px-3 py-2 text-[11px] text-[#FF6961]">
+                  {albumFormError}
+                </div>
+              )}
+            </div>
+            <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#161619] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCreateAlbumModal(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA] text-xs font-medium"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={creatingAlbum}
+                onClick={() => handleCreateAlbum(modalAlbumName, modalAlbumDesc)}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 text-white text-xs font-medium"
+              >
+                {creatingAlbum && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                앨범 생성
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <AIInstallProgressModal
+        open={showAIInstallModal}
+        readiness={aiReadiness}
+        onClose={() => setShowAIInstallModal(false)}
+        onRetry={() => triggerAIInstall('both')}
+        onOpenPeople={() => setTab('people')}
+      />
+
+      {detailId != null && (
+        <DetailModal
+          mediaId={detailId}
+          onClose={() => {
+            setDetailId(null)
+            setDetailNavIds(null)
+          }}
+          onNavigate={navigateDetail}
+          onSelectId={setDetailId}
+          onUpdated={() => {
+            if (tab === 'timeline' || tab === 'raw') loadMedia(true)
+            loadMetaState()
+          }}
+          onNotify={notify}
+          isLocalClient={isLocalClient}
+        />
+      )}
+
+      {toast && (
+        <div className="fixed top-4 right-4 z-50 rounded-xl border border-white/[0.12] bg-[#1C1C20]/95 backdrop-blur-xl px-4 py-2.5 text-xs text-[#F5F5F7] shadow-2xl">
+          {toast}
+        </div>
+      )}
+
+      <FooterStatusBar
+        status={indexerStatus}
+        aiStatus={aiStatus}
+        aiReadiness={aiReadiness}
+        storages={storages}
+        onOpenAudit={() => setTab('audit')}
+        onOpenPeople={() => {
+          if (aiReadiness.any_ready && !aiReadiness.any_busy) setTab('people')
+        }}
+        onRefresh={loadMetaState}
+        onNotify={notify}
+      />
+    </div>
+  )
+}

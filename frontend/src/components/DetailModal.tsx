@@ -1,0 +1,843 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Flag,
+  FolderOpen,
+  Heart,
+  Layers,
+  MapPin,
+  Plus,
+  RotateCcw,
+  ScanFace,
+  Sparkles,
+  Star,
+  Trash2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
+import { api, formatBytes, formatDuration } from '../api'
+import type { FaceDetection, MediaItem } from '../types'
+
+interface Props {
+  mediaId: number
+  onClose: () => void
+  onNavigate: (dir: -1 | 1) => void
+  onSelectId: (id: number) => void
+  onUpdated: () => void
+  onNotify: (msg: string) => void
+  isLocalClient: boolean
+}
+
+export function DetailModal({
+  mediaId,
+  onClose,
+  onNavigate,
+  onSelectId,
+  onUpdated,
+  onNotify,
+  isLocalClient,
+}: Props) {
+  const [item, setItem] = useState<MediaItem | null>(null)
+  const [newTag, setNewTag] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [showFaces, setShowFaces] = useState(true)
+  const [editingFace, setEditingFace] = useState<FaceDetection | null>(null)
+  const [faceNameInput, setFaceNameInput] = useState('')
+  const [dismissingGeo, setDismissingGeo] = useState(false)
+  const [zoom, setZoom] = useState(1)
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [isDragging, setIsDragging] = useState(false)
+  const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
+  const detailReqSeqRef = useRef(0)
+
+  function applyZoom(next: number) {
+    const clamped = Math.max(1, Math.min(5, Math.round(next * 100) / 100))
+    setZoom(clamped)
+    if (clamped <= 1) {
+      setPan({ x: 0, y: 0 })
+    }
+  }
+
+  function resetZoom() {
+    setZoom(1)
+    setPan({ x: 0, y: 0 })
+  }
+
+  async function loadDetail(id: number) {
+    const seq = ++detailReqSeqRef.current
+    setLoading(true)
+    try {
+      const data = await api.getMediaDetail(id)
+      if (seq !== detailReqSeqRef.current) return
+      setItem(data)
+    } catch (e) {
+      if (seq !== detailReqSeqRef.current) return
+      onNotify(e instanceof Error ? e.message : '상세 정보를 불러올 수 없습니다.')
+    } finally {
+      if (seq === detailReqSeqRef.current) {
+        setLoading(false)
+      }
+    }
+  }
+
+  useEffect(() => {
+    setEditingFace(null)
+    setFaceNameInput('')
+    setZoom(1)
+    setPan({ x: 0, y: 0 })
+    setIsDragging(false)
+    dragStartRef.current = null
+    loadDetail(mediaId)
+  }, [mediaId])
+
+  async function updateField(patch: Record<string, unknown>) {
+    if (!item || item.id !== mediaId) return
+    const targetId = item.id
+    await api.patchMedia(targetId, patch)
+    await loadDetail(targetId)
+    onUpdated()
+  }
+
+  async function addTag() {
+    if (!item || item.id !== mediaId || !newTag.trim()) return
+    const targetId = item.id
+    await api.batchMedia({ media_ids: [targetId], add_tags: [newTag.trim()] })
+    setNewTag('')
+    await loadDetail(targetId)
+    onUpdated()
+  }
+
+  async function removeTag(tagId: number) {
+    if (!item || item.id !== mediaId) return
+    const targetId = item.id
+    await api.batchMedia({ media_ids: [targetId], remove_tag_ids: [tagId] })
+    await loadDetail(targetId)
+    onUpdated()
+  }
+
+  async function removeFromAlbum(albumId: number, albumName: string) {
+    if (!item || item.id !== mediaId) return
+    const targetId = item.id
+    try {
+      await api.batchMedia({ media_ids: [targetId], remove_album_id: albumId })
+      onNotify(`'${albumName}' 앨범에서 뺐습니다. (원본 유지)`)
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '앨범에서 빼기 실패')
+    }
+  }
+
+  async function labelSelectedFace() {
+    if (!editingFace || !faceNameInput.trim() || !item || item.id !== mediaId) return
+    const targetId = item.id
+    try {
+      await api.labelFace({
+        face_id: editingFace.id,
+        name: faceNameInput.trim(),
+        add_as_prototype: true,
+        run_reid_now: true,
+      })
+      setEditingFace(null)
+      setFaceNameInput('')
+      onNotify('얼굴 이름을 저장하고 Re-ID를 실행했습니다.')
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '얼굴 이름 지정 실패')
+    }
+  }
+
+  async function openFinder(mode: 'reveal' | 'open_dir') {
+    if (!item || item.id !== mediaId) return
+    try {
+      await api.revealInFinder({ media_id: item.id, mode })
+      onNotify(mode === 'reveal' ? 'Finder에서 파일을 열었습니다.' : 'Finder에서 폴더를 열었습니다.')
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : 'Finder 열기 실패')
+    }
+  }
+
+  async function handleDismissAILocation() {
+    if (
+      !item ||
+      item.id !== mediaId ||
+      (item.gps_source !== 'ai_estimated' && item.gps_source !== 'inferred_folder')
+    )
+      return
+    const targetId = item.id
+    const isFolder = item.gps_source === 'inferred_folder'
+    setDismissingGeo(true)
+    try {
+      await api.dismissAILocation(targetId)
+      onNotify(
+        isFolder
+          ? '폴더 추정 위치를 삭제했습니다.'
+          : 'AI 추정 위치를 삭제했습니다. (이 사진은 다시 자동 추정하지 않습니다)',
+      )
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '추정 위치 삭제 실패')
+    } finally {
+      setDismissingGeo(false)
+    }
+  }
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (
+        document.activeElement?.tagName === 'INPUT' ||
+        document.activeElement?.tagName === 'TEXTAREA'
+      ) {
+        return
+      }
+      if (e.key === 'Escape') onClose()
+      else if (e.key === 'ArrowLeft') onNavigate(-1)
+      else if (e.key === 'ArrowRight') onNavigate(1)
+      else if (e.key.toLowerCase() === 'f' && item) updateField({ favorite: !item.favorite })
+      else if (e.key.toLowerCase() === 'p' && item)
+        updateField({ pick_flag: item.pick_flag === 'pick' ? 'none' : 'pick' })
+      else if (e.key.toLowerCase() === 'x' && item)
+        updateField({ pick_flag: item.pick_flag === 'reject' ? 'none' : 'reject' })
+      else if (['0', '1', '2', '3', '4', '5'].includes(e.key) && item)
+        updateField({ rating: Number(e.key) })
+      else if (e.key.toLowerCase() === 'o' && item && isLocalClient && item.is_online)
+        openFinder('reveal')
+      else if ((e.key === '+' || e.key === '=') && item && item.media_type !== 'video') {
+        e.preventDefault()
+        setZoom((z) => Math.min(5, Math.round((z + 0.5) * 100) / 100))
+      } else if ((e.key === '-' || e.key === '_') && item && item.media_type !== 'video') {
+        e.preventDefault()
+        setZoom((z) => {
+          const next = Math.max(1, Math.round((z - 0.5) * 100) / 100)
+          if (next <= 1) setPan({ x: 0, y: 0 })
+          return next
+        })
+      } else if (e.key.toLowerCase() === 'z' && item && item.media_type !== 'video') {
+        e.preventDefault()
+        setZoom((z) => {
+          if (z > 1.05) {
+            setPan({ x: 0, y: 0 })
+            return 1
+          }
+          return 2.5
+        })
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [item, isLocalClient])
+
+  return (
+    <div className="fixed inset-0 z-50 bg-[#0A0A0C]/95 backdrop-blur-xl flex">
+      {/* Main Studio Stage */}
+      <div
+        className="relative flex-1 flex items-center justify-center p-8 min-w-0 overflow-hidden select-none"
+        onWheel={(e) => {
+          if (!item || item.media_type === 'video') return
+          e.preventDefault()
+          const step = e.ctrlKey ? 0.15 : 0.25
+          const delta = e.deltaY < 0 ? step : -step
+          applyZoom(zoom + delta)
+        }}
+        onMouseMove={(e) => {
+          if (!isDragging || !dragStartRef.current) return
+          const dx = e.clientX - dragStartRef.current.x
+          const dy = e.clientY - dragStartRef.current.y
+          setPan({
+            x: dragStartRef.current.panX + dx,
+            y: dragStartRef.current.panY + dy,
+          })
+        }}
+        onMouseUp={() => {
+          setIsDragging(false)
+          dragStartRef.current = null
+        }}
+        onMouseLeave={() => {
+          setIsDragging(false)
+          dragStartRef.current = null
+        }}
+      >
+        <button
+          onClick={onClose}
+          className="absolute top-4 left-4 z-10 p-2 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-white/90 transition"
+          title="닫기 (Esc)"
+        >
+          <X className="w-4 h-4" />
+        </button>
+
+        {/* Floating Zoom Controls (Photos & RAW) */}
+        {item && item.media_type !== 'video' && (
+          <div className="absolute top-4 right-4 z-10 inline-flex items-center gap-1 rounded-full bg-black/60 backdrop-blur-md border border-white/[0.12] px-2 py-1 text-[11px] text-[#F5F5F7] shadow-lg">
+            <button
+              type="button"
+              onClick={() => applyZoom(zoom - 0.5)}
+              disabled={zoom <= 1}
+              aria-label="축소"
+              title="축소 (-)"
+              className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => (zoom > 1.05 ? resetZoom() : applyZoom(2.5))}
+              className="min-w-[44px] px-1.5 py-0.5 rounded-full hover:bg-white/[0.12] text-center font-medium tabular-nums transition"
+              title="클릭하여 100% ↔ 250% 전환 (Z)"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => applyZoom(zoom + 0.5)}
+              disabled={zoom >= 5}
+              aria-label="확대"
+              title="확대 (+)"
+              className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            {zoom > 1.05 && (
+              <button
+                type="button"
+                onClick={resetZoom}
+                aria-label="화면 맞춤"
+                title="화면 맞춤 (100%)"
+                className="ml-0.5 pl-1.5 pr-2 py-0.5 rounded-full bg-white/[0.1] hover:bg-white/[0.18] inline-flex items-center gap-1 text-[10.5px] transition"
+              >
+                <RotateCcw className="w-3 h-3" />
+                맞춤
+              </button>
+            )}
+          </div>
+        )}
+
+        <button
+          onClick={() => onNavigate(-1)}
+          className="absolute left-4 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-white/90 transition"
+          title="이전 (←)"
+        >
+          <ChevronLeft className="w-5 h-5" />
+        </button>
+
+        <button
+          onClick={() => onNavigate(1)}
+          className="absolute right-4 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-white/90 transition"
+          title="다음 (→)"
+        >
+          <ChevronRight className="w-5 h-5" />
+        </button>
+
+        {loading && !item ? (
+          <div className="text-[#98989D] text-xs">불러오는 중...</div>
+        ) : item ? (
+          item.media_type === 'video' ? (
+            item.is_online ? (
+              <video
+                key={item.id}
+                src={item.original_url}
+                poster={item.thumb_url}
+                controls
+                autoPlay
+                className="max-h-full max-w-full rounded-md bg-black"
+              />
+            ) : (
+              <div className="text-center space-y-3">
+                <img
+                  src={item.thumb_url}
+                  alt={item.filename}
+                  className="max-h-[70vh] rounded-md opacity-70 mx-auto"
+                />
+                <p className="text-xs text-[#98989D]">
+                  DAS가 연결되어 있지 않아 원본 동영상 재생이 불가능합니다.
+                </p>
+              </div>
+            )
+          ) : (
+            <div
+              className={`relative inline-flex max-h-full max-w-full ${
+                zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
+              }`}
+              style={{
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                transition: isDragging ? 'none' : 'transform 160ms ease-out',
+                transformOrigin: 'center center',
+              }}
+              onDoubleClick={() => {
+                if (zoom > 1.05) resetZoom()
+                else applyZoom(2.5)
+              }}
+              onMouseDown={(e) => {
+                if (zoom <= 1 || e.button !== 0) return
+                e.preventDefault()
+                setIsDragging(true)
+                dragStartRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y }
+              }}
+            >
+              <img
+                key={item.id}
+                src={item.is_online ? item.preview_url : item.thumb_url}
+                alt={item.filename}
+                draggable={false}
+                className="max-h-[86vh] max-w-full object-contain rounded-[4px]"
+              />
+              {showFaces &&
+                item.faces &&
+                item.faces.map((f) => {
+                  const borderColor =
+                    f.match_state === 'user_confirmed' || f.match_state === 'auto_confirmed'
+                      ? 'border-white/85'
+                      : f.match_state === 'needs_review'
+                        ? 'border-[#FF9F0A]/90'
+                        : 'border-[#0A84FF]/90'
+                  return (
+                    <button
+                      key={f.id}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setEditingFace(f)
+                        setFaceNameInput(f.person_name || '')
+                      }}
+                      style={{
+                        left: `${f.bbox_x * 100}%`,
+                        top: `${f.bbox_y * 100}%`,
+                        width: `${f.bbox_w * 100}%`,
+                        height: `${f.bbox_h * 100}%`,
+                      }}
+                      className={`absolute border rounded-md transition hover:bg-white/10 ${borderColor}`}
+                      title="클릭하여 인물 이름 지정/수정"
+                    >
+                      <span className="absolute -bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap px-2 py-0.5 rounded bg-black/75 backdrop-blur-md text-[10px] font-medium text-white">
+                        {f.person_name
+                          ? f.match_state === 'needs_review'
+                            ? `${f.person_name}?`
+                            : f.person_name
+                          : '이름 지정'}
+                      </span>
+                    </button>
+                  )
+                })}
+            </div>
+          )
+        ) : null}
+
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-white/[0.06] backdrop-blur-md text-[10px] text-[#98989D] hidden md:flex gap-3">
+          <span>←/→ 이동</span>
+          <span>Z / 더블클릭 확대</span>
+          <span>F 즐겨찾기</span>
+          <span>1–5 별점</span>
+          <span>P 선별 · X 제외</span>
+          <span>O Finder</span>
+        </div>
+      </div>
+
+      {/* Native macOS Photos Inspector */}
+      <aside className="w-80 border-l border-white/[0.08] bg-[#161619] p-4 overflow-y-auto flex flex-col gap-4 text-xs">
+        {item && (
+          <>
+            <div className="space-y-1 pb-3 border-b border-white/[0.07]">
+              <div className="flex items-center gap-1.5 text-[10px] font-medium text-[#98989D] uppercase tracking-wider">
+                <span>
+                  {item.media_type === 'raw'
+                    ? `RAW · ${item.ext.replace('.', '').toUpperCase()}`
+                    : item.media_type === 'video'
+                      ? `VIDEO · ${formatDuration(item.duration_sec)}`
+                      : item.ext.replace('.', '').toUpperCase()}
+                </span>
+                {!item.is_online && <span className="text-[#FF9F0A]">· 오프라인</span>}
+              </div>
+              <h2 className="font-semibold text-[13px] text-[#F5F5F7] break-all">
+                {item.filename}
+              </h2>
+              <p className="text-[11px] text-[#636366] break-all">
+                {item.storage_name} / {item.dir_path || '루트'}
+              </p>
+            </div>
+
+            {isLocalClient && (
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  disabled={!item.is_online}
+                  onClick={() => openFinder('reveal')}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-35 px-2.5 py-1.5 text-[11px] text-white font-medium transition"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Finder에서 보기
+                </button>
+                <button
+                  disabled={!item.is_online}
+                  onClick={() => openFinder('open_dir')}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-35 px-2.5 py-1.5 text-[11px] text-[#E5E5EA] transition"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  폴더 열기
+                </button>
+              </div>
+            )}
+
+            {/* Culling Controls */}
+            <div className="rounded-xl bg-white/[0.04] border border-white/[0.07] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <button
+                  onClick={() => updateField({ favorite: !item.favorite })}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                    item.favorite
+                      ? 'bg-[#FF453A]/15 text-[#FF453A]'
+                      : 'bg-white/[0.06] text-[#98989D] hover:text-white'
+                  }`}
+                >
+                  <Heart className={`w-3.5 h-3.5 ${item.favorite ? 'fill-[#FF453A]' : ''}`} />
+                  즐겨찾기
+                </button>
+                <div className="flex items-center gap-0.5">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      onClick={() => updateField({ rating: item.rating === n ? 0 : n })}
+                      className="p-0.5"
+                    >
+                      <Star
+                        className={`w-3.5 h-3.5 ${
+                          n <= item.rating
+                            ? 'fill-[#FFD60A] text-[#FFD60A]'
+                            : 'text-[#636366] hover:text-[#98989D]'
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={() =>
+                    updateField({ pick_flag: item.pick_flag === 'pick' ? 'none' : 'pick' })
+                  }
+                  className={`inline-flex items-center justify-center gap-1 py-1.5 rounded-md text-[11px] font-medium transition ${
+                    item.pick_flag === 'pick'
+                      ? 'bg-[#30D158]/20 text-[#30D158]'
+                      : 'bg-white/[0.06] text-[#98989D] hover:text-white'
+                  }`}
+                >
+                  <Flag className="w-3 h-3" />
+                  선별 (Pick)
+                </button>
+                <button
+                  onClick={() =>
+                    updateField({ pick_flag: item.pick_flag === 'reject' ? 'none' : 'reject' })
+                  }
+                  className={`inline-flex items-center justify-center gap-1 py-1.5 rounded-md text-[11px] font-medium transition ${
+                    item.pick_flag === 'reject'
+                      ? 'bg-[#FF453A]/20 text-[#FF453A]'
+                      : 'bg-white/[0.06] text-[#98989D] hover:text-white'
+                  }`}
+                >
+                  <X className="w-3 h-3" />
+                  제외 (Reject)
+                </button>
+              </div>
+            </div>
+
+            {/* RAW+JPG Pair */}
+            {item.pair_siblings && item.pair_siblings.length > 0 && (
+              <div className="space-y-1.5 pb-3 border-b border-white/[0.07]">
+                <div className="text-[11px] font-medium text-[#98989D]">RAW+JPG 연결 파일</div>
+                {item.pair_siblings.map((sib) => (
+                  <button
+                    key={sib.id}
+                    onClick={() => onSelectId(sib.id)}
+                    className="w-full flex items-center justify-between text-[11px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-[#E5E5EA] transition"
+                  >
+                    <span className="truncate">{sib.filename}</span>
+                    <span className="text-[#636366] ml-2 shrink-0 tabular-nums">
+                      {formatBytes(sib.file_size)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Inspector Metadata Table */}
+            <div className="divide-y divide-white/[0.06] border-y border-white/[0.07] text-[11px]">
+              <div className="py-2 flex items-center justify-between gap-2">
+                <span className="text-[#98989D]">촬영 일시</span>
+                <span className="text-[#F5F5F7] tabular-nums text-right">
+                  {item.captured_at
+                    ? new Date(item.captured_at).toLocaleString('ko-KR')
+                    : '알 수 없음'}
+                  {item.date_source && item.date_source !== 'exif' && (
+                    <span className="ml-1 text-[10px] text-[#98989D]">(추정)</span>
+                  )}
+                </span>
+              </div>
+
+              {item.place_display && (
+                <div className="py-2 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-[#98989D] shrink-0">장소</span>
+                    <span className="text-[#F5F5F7] text-right flex flex-wrap items-center justify-end gap-1">
+                      <span>{item.place_display}</span>
+                      {item.gps_source === 'inferred_time' && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#0A84FF]/15 text-[10px] text-[#64B5FF]">
+                          시간추정
+                        </span>
+                      )}
+                      {item.gps_source === 'inferred_folder' && (
+                        <span
+                          className="px-1.5 py-0.5 rounded bg-[#30D158]/15 border border-[#30D158]/30 text-[10px] font-medium text-[#30D158]"
+                          title="폴더명 지명 또는 같은 폴더 내 EXIF GPS 다수결로 자동 분류된 위치입니다."
+                        >
+                          폴더추정
+                        </span>
+                      )}
+                      {item.gps_source === 'ai_estimated' && (
+                        <span
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#AF52DE]/20 border border-[#AF52DE]/35 text-[10px] font-medium text-[#DA8FFF]"
+                          title="EXIF GPS가 없어 GeoCLIP 전용 AI 모델이 추정한 위치입니다."
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          AI 추정
+                          {item.gps_confidence != null
+                            ? ` · ${Math.round(item.gps_confidence * 100)}%`
+                            : ''}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+
+                  {item.gps_source && (
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="text-[#636366] inline-flex items-center gap-1">
+                        <MapPin className="w-3 h-3" />
+                        위치 메타
+                      </span>
+                      <span className="text-right text-[#98989D]">
+                        {item.gps_source === 'exif'
+                          ? 'EXIF GPS 원본'
+                          : item.gps_source === 'inferred_time'
+                            ? `시간 근접 보간${item.gps_confidence != null ? ` (${Math.round(item.gps_confidence * 100)}%)` : ''}`
+                            : item.gps_source === 'inferred_folder'
+                              ? `폴더 기반 위치 분류${item.gps_confidence != null ? ` (${Math.round(item.gps_confidence * 100)}%)` : ''}`
+                              : item.gps_source === 'ai_estimated'
+                                ? `GeoCLIP AI 추정${item.gps_confidence != null ? ` (신뢰도 ${Math.round(item.gps_confidence * 100)}%)` : ''}`
+                                : item.gps_source}
+                      </span>
+                    </div>
+                  )}
+
+                  {item.gps_lat != null && item.gps_lon != null && (
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-[#636366] font-mono tabular-nums">
+                      <span>
+                        {item.gps_lat.toFixed(4)}, {item.gps_lon.toFixed(4)}
+                      </span>
+                      {(item.gps_source === 'ai_estimated' || item.gps_source === 'inferred_folder') && (
+                        <button
+                          type="button"
+                          onClick={handleDismissAILocation}
+                          disabled={dismissingGeo}
+                          className="font-sans inline-flex items-center gap-1 text-[10px] text-[#98989D] hover:text-[#FF453A] disabled:opacity-40 transition"
+                          title="추정된 위치를 삭제합니다."
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                          {dismissingGeo
+                            ? '삭제 중…'
+                            : item.gps_source === 'inferred_folder'
+                              ? '폴더 위치 삭제'
+                              : 'AI 위치 삭제'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(item.camera_model || item.lens_model) && (
+                <div className="py-2 space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-[#98989D]">카메라</span>
+                    <span className="text-[#F5F5F7]">{item.camera_model || item.camera_make}</span>
+                  </div>
+                  {item.lens_model && (
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#98989D] shrink-0">렌즈</span>
+                      <span className="text-[#E5E5EA] text-right truncate">{item.lens_model}</span>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2 text-[#98989D] pt-0.5 tabular-nums">
+                    {item.focal_length && <span>{item.focal_length}mm</span>}
+                    {item.aperture && <span>ƒ/{item.aperture}</span>}
+                    {item.shutter_speed && <span>{item.shutter_speed}</span>}
+                    {item.iso && <span>ISO {item.iso}</span>}
+                  </div>
+                </div>
+              )}
+
+              <div className="py-2 flex items-center justify-between text-[#98989D] tabular-nums">
+                <span>
+                  {item.width && item.height ? `${item.width} × ${item.height}` : '-'}
+                </span>
+                <span>{formatBytes(item.file_size)}</span>
+              </div>
+            </div>
+
+            {/* Faces Inspector */}
+            {item.faces && item.faces.length > 0 && (
+              <div className="space-y-2 pb-3 border-b border-white/[0.07]">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-[#98989D] inline-flex items-center gap-1.5">
+                    <ScanFace className="w-3.5 h-3.5" />
+                    인물 ({item.faces.length})
+                  </span>
+                  <button
+                    onClick={() => setShowFaces((v) => !v)}
+                    className="text-[#0A84FF] hover:underline"
+                  >
+                    {showFaces ? '박스 숨기기' : '박스 표시'}
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {item.faces.map((f) => (
+                    <button
+                      key={f.id}
+                      onClick={() => {
+                        setEditingFace(f)
+                        setFaceNameInput(f.person_name || '')
+                      }}
+                      className={`flex items-center gap-1.5 pr-2.5 rounded-full border text-[11px] transition ${
+                        editingFace?.id === f.id
+                          ? 'bg-[#0A84FF]/20 border-[#0A84FF] text-white'
+                          : 'bg-white/[0.05] border-white/[0.08] text-[#E5E5EA] hover:bg-white/[0.1]'
+                      }`}
+                    >
+                      <img
+                        src={f.crop_url}
+                        alt="얼굴"
+                        className="w-6 h-6 rounded-full object-cover bg-[#1C1C20]"
+                      />
+                      <span>
+                        {f.person_name
+                          ? f.match_state === 'needs_review'
+                            ? `${f.person_name}?`
+                            : f.person_name
+                          : '미지정'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {editingFace && (
+                  <div className="flex gap-1.5 pt-1">
+                    <input
+                      value={faceNameInput}
+                      onChange={(e) => setFaceNameInput(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && labelSelectedFace()}
+                      placeholder="인물 이름 입력..."
+                      className="flex-1 rounded-lg bg-[#111113] border border-white/[0.12] px-2.5 py-1 text-xs text-white"
+                    />
+                    <button
+                      onClick={labelSelectedFace}
+                      className="px-2.5 py-1 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs inline-flex items-center gap-1"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      저장
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Albums Membership */}
+            {item.albums && item.albums.length > 0 && (
+              <div className="space-y-2 pb-3 border-b border-white/[0.07]">
+                <div className="text-[11px] font-medium text-[#98989D] inline-flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-[#FF375F]" />
+                  소속 앨범 ({item.albums.length})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {item.albums.map((alb) => (
+                    <span
+                      key={alb.id}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#FF375F]/15 border border-[#FF375F]/30 text-[#FF6482] text-[11px]"
+                    >
+                      <span>{alb.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeFromAlbum(alb.id, alb.name)}
+                        className="hover:text-white transition"
+                        title={`'${alb.name}' 앨범에서 빼기 (원본 유지)`}
+                        aria-label={`${alb.name} 앨범에서 빼기`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Tags */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-[#98989D]">태그</div>
+              <div className="flex flex-wrap gap-1.5">
+                {item.tags?.map((t) => (
+                  <span
+                    key={`${t.id}-${t.source}`}
+                    title={
+                      t.source === 'ai_estimated'
+                        ? `AI 위치 추정 (GeoCLIP · 신뢰도 ${Math.round(t.confidence * 100)}%)`
+                        : t.source === 'inferred_folder'
+                          ? `폴더 기반 위치 분류 (신뢰도 ${Math.round(t.confidence * 100)}%)`
+                          : t.source === 'ai_feature'
+                            ? `AI 피처 태그 (신뢰도 ${Math.round(t.confidence * 100)}%)`
+                            : undefined
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] ${
+                      t.category === 'user'
+                        ? 'bg-[#0A84FF]/15 text-[#64B5FF]'
+                        : t.source === 'ai_estimated'
+                          ? 'bg-[#AF52DE]/15 border border-[#AF52DE]/30 text-[#DA8FFF]'
+                          : t.source === 'inferred_folder'
+                            ? 'bg-[#30D158]/12 border border-[#30D158]/25 text-[#30D158]'
+                            : 'bg-white/[0.06] text-[#E5E5EA]'
+                    }`}
+                  >
+                    {t.source === 'ai_estimated' && <Sparkles className="w-2.5 h-2.5 shrink-0" />}
+                    {t.name}
+                    {t.source === 'ai_estimated' && (
+                      <span className="text-[9px] opacity-80">AI추정</span>
+                    )}
+                    {t.source === 'inferred_folder' && (
+                      <span className="text-[9px] opacity-80">폴더</span>
+                    )}
+                    {t.category === 'user' && (
+                      <button onClick={() => removeTag(t.id)} className="hover:text-white ml-0.5">
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+              <div className="flex gap-1.5">
+                <input
+                  value={newTag}
+                  onChange={(e) => setNewTag(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && addTag()}
+                  placeholder="태그 추가..."
+                  className="flex-1 rounded-lg bg-[#111113] border border-white/[0.1] px-2.5 py-1.5 text-xs text-white placeholder:text-[#636366]"
+                />
+                <button
+                  onClick={addTag}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] text-xs inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </aside>
+    </div>
+  )
+}

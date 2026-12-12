@@ -1,0 +1,470 @@
+export type NavTab =
+  | 'dashboard'
+  | 'timeline'
+  | 'raw'
+  | 'people'
+  | 'directories'
+  | 'explore'
+  | 'albums'
+  | 'audit'
+  | 'settings'
+
+export interface StorageItem {
+  id: number
+  name: string
+  volume_uuid: string | null
+  volume_name: string | null
+  root_rel_path: string
+  last_mount_path: string
+  root_abs_path: string
+  preview_cache_dir: string | null
+  thumb_location: 'local' | 'das'
+  exclude_patterns: string[]
+  status: 'online' | 'offline'
+  auto_sync_enabled: number
+  last_seen_at: string | null
+  last_synced_at: string | null
+  last_backup_at: string | null
+  item_count: number
+  raw_count: number
+  total_bytes: number
+}
+
+export interface IndexerStatus {
+  state:
+    | 'idle'
+    | 'running'
+    | 'pausing'
+    | 'paused'
+    | 'paused_disconnected'
+    | 'safe_to_eject'
+    | 'completed'
+    | 'error'
+  job_id: number | null
+  job_type: string | null
+  storage_id: number | null
+  storage_name: string | null
+  stage_label: string
+  total: number
+  processed: number
+  failed: number
+  percent: number
+  items_per_sec: number
+  eta_seconds: number | null
+  current_file: string | null
+  message: string | null
+  last_completed_at: string | null
+  total_library_items: number
+  total_failed_items: number
+}
+
+export interface MediaItem {
+  id: number
+  storage_id: number
+  storage_name?: string
+  storage_status: 'online' | 'offline'
+  is_online: boolean
+  rel_path: string
+  dir_path: string
+  filename: string
+  stem: string
+  ext: string
+  media_type: 'photo' | 'raw' | 'video'
+  pair_group_id: string | null
+  pair_count?: number
+  file_size: number
+  captured_at: string | null
+  date_source: string | null
+  capture_year: number | null
+  capture_month: number | null
+  capture_day: number | null
+  camera_make: string | null
+  camera_model: string | null
+  lens_model: string | null
+  focal_length: number | null
+  aperture: number | null
+  shutter_speed: string | null
+  iso: number | null
+  width: number | null
+  height: number | null
+  duration_sec: number | null
+  video_codec: string | null
+  gps_lat: number | null
+  gps_lon: number | null
+  gps_source: string | null
+  gps_confidence: number | null
+  place_country: string | null
+  place_admin1: string | null
+  place_admin2: string | null
+  place_display: string | null
+  favorite: number
+  rating: number
+  pick_flag: 'none' | 'pick' | 'reject'
+  hidden: number
+  thumb_url: string
+  preview_url: string
+  original_url: string
+  tags?: Array<{ id: number; name: string; category: string; source: string; confidence: number }>
+  albums?: Array<{ id: number; name: string }>
+  pair_siblings?: Array<{ id: number; filename: string; ext: string; media_type: string; file_size: number }>
+  faces?: FaceDetection[]
+  ai_score?: number
+}
+
+export interface FaceDetection {
+  id: number
+  bbox_x: number
+  bbox_y: number
+  bbox_w: number
+  bbox_h: number
+  det_score: number
+  blur_score: number | null
+  pose_yaw: number | null
+  quality_pass: number
+  person_id: number | null
+  person_name: string | null
+  match_state: 'unassigned' | 'auto_confirmed' | 'needs_review' | 'user_confirmed' | 'ignored'
+  match_score: number | null
+  margin_score: number | null
+  crop_url: string
+}
+
+export interface PersonItem {
+  id: number
+  name: string
+  cover_face_id: number | null
+  crop_url: string | null
+  photo_count: number
+  review_count: number
+  prototype_count: number
+}
+
+export interface FaceProposal {
+  cluster_id: string
+  representative_face_id: number
+  representative_media_id: number
+  crop_url: string
+  count: number
+  face_ids: number[]
+  quality_score: number
+  samples: Array<{ face_id: number; media_id: number; crop_url: string; det_score: number }>
+}
+
+export interface FaceReviewItem {
+  face_id: number
+  media_id: number
+  person_id: number
+  person_name: string
+  match_score: number
+  margin_score: number | null
+  det_score: number
+  quality_pass: number
+  filename: string
+  captured_at: string | null
+  face_crop_url: string
+  person_crop_url: string | null
+}
+
+export interface AIWorkerStatus {
+  state: 'idle' | 'loading_models' | 'running' | 'pausing' | 'paused' | 'completed' | 'error'
+  mode: 'both' | 'face' | 'scene' | 'geo' | 'all'
+  stage_label: string
+  total: number
+  processed: number
+  failed: number
+  faces_found: number
+  tags_added: number
+  places_estimated?: number
+  percent: number
+  items_per_sec: number
+  eta_seconds: number | null
+  current_file: string | null
+  message: string | null
+  total_eligible: number
+  face_done_count: number
+  scene_done_count: number
+  geo_eligible?: number
+  geo_done_count?: number
+  geo_estimated_count?: number
+  total_faces: number
+  named_people_count: number
+  needs_review_count: number
+  hardware?: {
+    face: { available: boolean; accelerator: string; coreml_enabled: boolean }
+    scene: { available: boolean; model_id: string; device: string; accelerator: string }
+    geo?: { available: boolean; model_id: string; device: string; accelerator: string }
+  }
+  readiness?: AIReadiness
+}
+
+export interface AIInstallStep {
+  id: 'prepare' | 'download' | 'load' | 'ready'
+  title: string
+  status: 'pending' | 'running' | 'done' | 'error'
+  detail: string | null
+}
+
+export interface AIInstallLogEntry {
+  ts: string
+  kind: 'face' | 'scene' | 'geo' | 'system'
+  level: 'step' | 'info' | 'success' | 'error'
+  text: string
+}
+
+export interface AIModelReadinessItem {
+  model_id: string
+  installed: boolean
+  disk_bytes: number
+  op_state: 'idle' | 'installing' | 'updating' | 'error'
+  target_model_id: string | null
+  target_model_name?: string | null
+  message: string | null
+  percent?: number
+  downloaded_mb?: number
+  expected_mb?: number
+  current_step?: number
+  steps?: AIInstallStep[]
+  ready: boolean
+}
+
+export interface AIReadiness {
+  face: AIModelReadinessItem
+  scene: AIModelReadinessItem
+  geo?: AIModelReadinessItem
+  any_ready: boolean
+  all_ready: boolean
+  any_busy: boolean
+  has_error?: boolean
+  logs?: AIInstallLogEntry[]
+}
+
+export interface AIModelSpec {
+  id: string
+  kind: 'face' | 'scene' | 'geo'
+  name: string
+  tier_label: string
+  recommended: boolean
+  architecture: string
+  embedding_dim: number
+  download_size_mb: number
+  ram_gb: number
+  accuracy_score: number
+  speed_score: number
+  specialty_score: number
+  specialty_label: string
+  relative_speed_text: string
+  strengths: string[]
+  tradeoffs: string[]
+  recommended_for: string
+  is_active: boolean
+  downloaded: boolean
+  cache_path: string
+  disk_bytes: number
+}
+
+export interface AIModelCatalogPayload {
+  active: { face_model_id: string; scene_model_id: string; geo_model_id?: string }
+  readiness: AIReadiness
+  affected_counts: { face: number; scene: number; geo?: number }
+  face_models: AIModelSpec[]
+  scene_models: AIModelSpec[]
+  geo_models?: AIModelSpec[]
+}
+
+export interface AIModelComparison {
+  kind: 'face' | 'scene' | 'geo'
+  current: AIModelSpec
+  target: AIModelSpec
+  deltas: {
+    accuracy: number
+    speed: number
+    specialty: number
+    download_size_mb: number
+    ram_gb: number
+  }
+  highlights: string[]
+  requires_reembed: boolean
+  affected_items: number
+  preservation_note: string
+}
+
+export interface MediaFilter {
+  q?: string
+  storage_id?: number
+  dir_path?: string
+  media_type?: 'photo' | 'raw' | 'video'
+  raw_ext?: string
+  raw_pair_filter?: 'paired' | 'raw_only'
+  stack_pairs?: boolean
+  tag_ids?: number[]
+  album_id?: number
+  person_id?: number
+  place_country?: string
+  place_admin1?: string
+  place_admin2?: string
+  gps_source?: 'exif' | 'inferred_time' | 'inferred_folder' | 'ai_estimated' | 'none'
+  year?: number
+  month?: number
+  camera_model?: string
+  lens_model?: string
+  favorite?: boolean
+  min_rating?: number
+  pick_flag?: 'pick' | 'reject' | 'none'
+}
+
+export interface Album {
+  id: number
+  name: string
+  description: string
+  cover_media_id: number | null
+  effective_cover_id: number | null
+  item_count: number
+}
+
+export interface SmartCategory {
+  id: number
+  name: string
+  icon: string
+  filter: MediaFilter
+}
+
+export interface DirectoryEntry {
+  storage_id: number
+  storage_name: string
+  storage_status: 'online' | 'offline'
+  dir_path: string
+  item_count: number
+  raw_count: number
+  video_count: number
+  total_bytes: number
+  cover_media_id: number
+}
+
+export interface FolderTagRule {
+  keyword: string
+  tag_name: string
+  match_mode: 'contains' | 'exact'
+  enabled: boolean
+}
+
+export interface SettingsPayload {
+  bootstrap: {
+    db_path: string
+    local_thumb_dir: string
+    local_preview_dir: string
+    host: string
+    port: number
+    auth_mode: 'none' | 'owner_token'
+    app_window_mode: 'browser' | 'webview'
+    auto_open_browser: boolean
+  }
+  runtime: {
+    strict_das_readonly: boolean
+    default_thumb_location: 'local' | 'das'
+    default_preview_location: 'das' | 'local'
+    local_thumb_max_gb: number
+    preview_cache_max_gb: number
+    auto_backup_to_das: boolean
+    backup_keep_count: number
+    on_das_connect: 'auto_sync' | 'notify_only' | 'manual'
+    indexer_workers: number
+    indexer_batch_size: number
+    low_power_mode: boolean
+    date_fallback_filename: boolean
+    gps_time_interpolation_enabled: boolean
+    gps_time_interpolation_hours: number
+    stack_raw_jpg_default: boolean
+    global_exclude_patterns: string[]
+    folder_tag_rules: FolderTagRule[]
+    face_model_id: string
+    scene_model_id: string
+    geo_model_id?: string
+    ai_feature_tags_enabled: boolean
+    ai_feature_confidence_threshold: number
+    ai_geoclip_enabled: boolean
+    ai_geoclip_confidence_threshold: number
+    face_reid_auto_threshold: number
+    face_reid_review_threshold: number
+    face_reid_margin_threshold: number
+    finder_integration_enabled: boolean
+  }
+  is_local_client: boolean
+  stats: {
+    db_size_bytes: number
+    local_thumb_size_bytes: number
+    local_preview_size_bytes: number
+    mounted_volumes: Array<{ mount_point: string; volume_uuid: string | null; volume_name: string }>
+    binaries: { exiftool: string | null; ffmpeg: string | null; ffprobe: string | null }
+  }
+}
+
+export interface AuditReport {
+  summary: {
+    total_indexed: number
+    missing_orphans: number
+    failed_items: number
+    incomplete_items: number
+    missing_thumbs: number
+    unindexed_on_disk: number
+    duplicate_groups: number
+    duplicate_extra_bytes: number
+  }
+  orphans: Array<{ id: number; storage_id: number; storage_name: string; rel_path: string; filename: string; file_size: number }>
+  failed: Array<{ id: number; storage_id: number; storage_name: string; rel_path: string; filename: string; error: string; retry_count: number }>
+  incomplete: Array<{ id: number; storage_id: number; storage_name: string; rel_path: string; filename: string; index_stage: string }>
+  missing_thumbs: Array<{ id: number; storage_id: number; filename: string; rel_path: string }>
+  unindexed_samples: Array<{ storage_id: number; storage_name: string; rel_path: string; filename: string }>
+  duplicates: Array<{
+    fast_hash: string
+    file_size: number
+    count: number
+    items: Array<{ id: number; storage_id: number; storage_name: string; rel_path: string; filename: string }>
+  }>
+}
+
+export interface DashboardPayload {
+  overview: {
+    total_items: number
+    total_bytes: number
+    photo_count: number
+    photo_bytes: number
+    raw_count: number
+    raw_bytes: number
+    video_count: number
+    video_bytes: number
+    indexed_ok: number
+    place_tagged: number
+    gps_exif_count: number
+    gps_inferred_count: number
+    gps_folder_count?: number
+    gps_ai_estimated_count?: number
+    favorite_count: number
+    rated_count: number
+    pick_count: number
+    reject_count: number
+    curated_count: number
+    raw_paired_count: number
+    album_count: number
+    smart_category_count: number
+  }
+  rates: {
+    indexed_rate: number
+    place_rate: number
+    curated_rate: number
+    raw_ratio: number
+  }
+  by_year: Array<{
+    year: number
+    total: number
+    photo_count: number
+    raw_count: number
+    video_count: number
+    total_bytes: number
+  }>
+  by_raw_ext: Array<{ ext: string; count: number; total_bytes: number }>
+  top_places: Array<{ country: string; admin1: string | null; admin2?: string | null; count: number }>
+  top_cameras: Array<{ camera_model: string; count: number }>
+  top_lenses?: Array<{ lens_model: string; count: number }>
+  top_user_tags: Array<{ id: number; name: string; count: number }>
+  featured: MediaItem[]
+}
