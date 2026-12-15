@@ -19,7 +19,14 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .ai_face import build_representative_face_proposals, get_face_engine, run_high_precision_reid
+from .ai_face import (
+    build_representative_face_proposals,
+    deduplicate_same_name_people,
+    find_existing_person_id,
+    get_face_engine,
+    normalize_person_name,
+    run_high_precision_reid,
+)
 from .ai_geo import get_geo_engine
 from .ai_models import (
     AIModelLifecycleManager,
@@ -246,6 +253,12 @@ class FaceLabelReq(BaseModel):
 
 
 class FaceReviewReq(BaseModel):
+    expected_person_id: int | None = None
+    action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
+
+
+class FaceBatchReviewReq(BaseModel):
+    face_ids: list[int] = Field(min_length=1, max_length=500)
     action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
 
 
@@ -463,7 +476,14 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
     @app.patch("/api/settings/runtime", dependencies=[Depends(require_access)])
     def patch_runtime_settings(payload: dict[str, Any]) -> dict[str, Any]:
         updated = state.db.save_runtime_settings(payload)
-        return {"runtime": updated.model_dump()}
+        reid_stats = None
+        if any(k.startswith("face_reid_") for k in payload):
+            reid_stats = state.ai_worker.run_reid_tracked(
+                auto_threshold=updated.face_reid_auto_threshold,
+                review_threshold=updated.face_reid_review_threshold,
+                margin_threshold=updated.face_reid_margin_threshold,
+            )
+        return {"runtime": updated.model_dump(), "reid": reid_stats}
 
     @app.patch("/api/settings/bootstrap", dependencies=[Depends(require_access)])
     def patch_bootstrap_settings(req: BootstrapUpdateReq) -> dict[str, Any]:
@@ -2517,6 +2537,11 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         with state.db.write() as conn:
             if req.kind == "face":
                 conn.execute("UPDATE ai_media_state SET face_stage = 'pending'")
+                reset_media = conn.execute(
+                    """SELECT DISTINCT media_id FROM face_detections
+                       WHERE match_state = 'auto_confirmed'
+                         AND id NOT IN (SELECT face_id FROM face_prototypes)"""
+                ).fetchall()
                 # Clear old-model embeddings for ALL faces, but preserve user_confirmed & prototype labels
                 conn.execute(
                     """
@@ -2534,6 +2559,8 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                       AND id NOT IN (SELECT face_id FROM face_prototypes)
                     """
                 )
+                for media in reset_media:
+                    _sync_person_tags_for_media(conn, int(media["media_id"]))
             elif req.kind == "geo":
                 conn.execute(
                     "UPDATE ai_media_state SET geoclip_stage = 'pending' WHERE geoclip_stage != 'rejected'"
@@ -2650,7 +2677,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return FileResponse(
             p,
             media_type="image/webp",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
     @app.get("/api/ai/faces/proposals", dependencies=[Depends(require_access)])
@@ -2664,34 +2691,49 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return {"proposals": proposals}
 
     @app.get("/api/ai/faces/review-queue", dependencies=[Depends(require_access)])
-    def get_face_review_queue(limit: int = Query(default=60, ge=1, le=200)) -> dict[str, Any]:
+    def get_face_review_queue(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
         with state.db.read() as conn:
             rows = conn.execute(
                 """
                 SELECT f.id AS face_id, f.media_id, f.person_id, f.match_score, f.margin_score,
                        f.det_score, f.quality_pass,
                        p.name AS person_name, p.cover_face_id,
-                       m.filename, m.captured_at
+                       m.filename, m.file_size, m.captured_at
                 FROM face_detections f
                 JOIN people p ON p.id = f.person_id
                 JOIN media_items m ON m.id = f.media_id
-                WHERE f.match_state = 'needs_review' AND m.is_missing = 0 AND m.hidden = 0
-                ORDER BY f.match_score DESC
+                WHERE f.match_state = 'needs_review' AND m.is_missing = 0 AND m.hidden = 0 AND p.hidden = 0
+                ORDER BY f.match_score DESC, f.id ASC
                 LIMIT ?
                 """,
-                (limit,),
+                (min(1500, limit * 4),),
             ).fetchall()
-        items = [
-            {
-                **dict(r),
-                "face_crop_url": f"/api/ai/faces/{r['face_id']}/crop",
-                "person_crop_url": f"/api/ai/faces/{r['cover_face_id']}/crop"
-                if r["cover_face_id"]
+
+        # Group duplicate copies of the same photo (same person + filename + file_size) into one card
+        grouped: dict[tuple[int, str, int], dict[str, Any]] = {}
+        ordered_items: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            key = (int(d["person_id"]), str(d["filename"] or ""), int(d.get("file_size") or 0))
+            existing = grouped.get(key)
+            if existing is not None:
+                existing["duplicate_face_ids"].append(int(d["face_id"]))
+                existing["duplicate_count"] += 1
+                continue
+            if len(ordered_items) >= limit:
+                continue
+            item = {
+                **d,
+                "face_crop_url": f"/api/ai/faces/{d['face_id']}/crop",
+                "person_crop_url": f"/api/ai/faces/{d['cover_face_id']}/crop"
+                if d["cover_face_id"]
                 else None,
+                "duplicate_face_ids": [int(d["face_id"])],
+                "duplicate_count": 1,
             }
-            for r in rows
-        ]
-        return {"items": items}
+            grouped[key] = item
+            ordered_items.append(item)
+        return {"items": ordered_items}
 
     @app.post("/api/ai/faces/label", dependencies=[Depends(require_access)])
     def label_face(req: FaceLabelReq) -> dict[str, Any]:
@@ -2705,14 +2747,12 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
             pid = req.person_id
             if pid is None:
-                clean_name = (req.name or "").strip()
+                clean_name = normalize_person_name(req.name)
                 if not clean_name:
                     raise HTTPException(status_code=400, detail="인물 이름 또는 기존 인물 ID가 필요합니다.")
-                existing = conn.execute(
-                    "SELECT id FROM people WHERE LOWER(name) = LOWER(?)", (clean_name,)
-                ).fetchone()
-                if existing:
-                    pid = int(existing["id"])
+                existing_pid = find_existing_person_id(conn, clean_name)
+                if existing_pid is not None:
+                    pid = existing_pid
                 else:
                     cur = conn.execute(
                         """
@@ -2753,17 +2793,132 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         reid_stats = None
         if req.run_reid_now:
             settings = state.db.get_runtime_settings()
-            reid_stats = run_high_precision_reid(
-                state.db,
+            reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
             )
         return {"ok": True, "person_id": pid, "reid": reid_stats}
 
+    def _apply_face_review_in_conn(
+        conn: Any,
+        face_ids: list[int],
+        action: str,
+        *,
+        expand_duplicates: bool = True,
+    ) -> int:
+        now = utcnow_iso()
+        target_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for raw_fid in face_ids:
+            fid = int(raw_fid)
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
+            target_ids.append(fid)
+
+        if expand_duplicates and target_ids:
+            ph = ",".join("?" for _ in target_ids)
+            seed_rows = conn.execute(
+                f"""
+                SELECT f.id, f.person_id, m.filename, m.file_size
+                FROM face_detections f
+                JOIN media_items m ON m.id = f.media_id
+                WHERE f.id IN ({ph})
+                """,
+                target_ids,
+            ).fetchall()
+            for sr in seed_rows:
+                if sr["person_id"] is None:
+                    continue
+                dup_rows = conn.execute(
+                    """
+                    SELECT f.id
+                    FROM face_detections f
+                    JOIN media_items m ON m.id = f.media_id
+                    WHERE f.match_state = 'needs_review'
+                      AND f.person_id = ?
+                      AND m.filename = ?
+                      AND COALESCE(m.file_size, 0) = ?
+                    """,
+                    (int(sr["person_id"]), sr["filename"], int(sr["file_size"] or 0)),
+                ).fetchall()
+                for dr in dup_rows:
+                    dfid = int(dr["id"])
+                    if dfid not in seen_ids:
+                        seen_ids.add(dfid)
+                        target_ids.append(dfid)
+
+        affected_mids: set[int] = set()
+        processed = 0
+        for fid in target_ids:
+            f = conn.execute(
+                "SELECT id, media_id, person_id FROM face_detections WHERE id = ?", (fid,)
+            ).fetchone()
+            if not f:
+                continue
+            mid = int(f["media_id"])
+            pid = f["person_id"]
+
+            if action in ("confirm", "confirm_as_prototype"):
+                if pid is None:
+                    continue
+                conn.execute(
+                    "UPDATE face_detections SET match_state = 'user_confirmed', match_score = 1.0 WHERE id = ?",
+                    (fid,),
+                )
+                if action == "confirm_as_prototype":
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
+                        VALUES (?, ?, 0, 'user', ?)
+                        """,
+                        (pid, fid, now),
+                    )
+            elif action == "reject":
+                conn.execute(
+                    """
+                    UPDATE face_detections
+                    SET person_id = NULL, match_state = 'unassigned', match_score = NULL, margin_score = NULL
+                    WHERE id = ?
+                    """,
+                    (fid,),
+                )
+                conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (fid,))
+            elif action == "ignore":
+                conn.execute(
+                    """
+                    UPDATE face_detections
+                    SET person_id = NULL, match_state = 'ignored', match_score = NULL, margin_score = NULL
+                    WHERE id = ?
+                    """,
+                    (fid,),
+                )
+                conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (fid,))
+
+            affected_mids.add(mid)
+            processed += 1
+
+        for mid in affected_mids:
+            _sync_person_tags_for_media(conn, mid)
+        return processed
+
+    @app.post("/api/ai/faces/review/batch", dependencies=[Depends(require_access)])
+    def review_faces_batch(req: FaceBatchReviewReq) -> dict[str, Any]:
+        with state.db.write() as conn:
+            processed = _apply_face_review_in_conn(conn, req.face_ids, req.action, expand_duplicates=True)
+        reid_stats = None
+        if req.action == "confirm_as_prototype" and processed > 0:
+            settings = state.db.get_runtime_settings()
+            reid_stats = state.ai_worker.run_reid_tracked(
+                auto_threshold=settings.face_reid_auto_threshold,
+                review_threshold=settings.face_reid_review_threshold,
+                margin_threshold=settings.face_reid_margin_threshold,
+            )
+        return {"ok": True, "processed": processed, "reid": reid_stats}
+
     @app.post("/api/ai/faces/{face_id}/review", dependencies=[Depends(require_access)])
     def review_face(face_id: int, req: FaceReviewReq) -> dict[str, Any]:
-        now = utcnow_iso()
         reid_stats = None
         with state.db.write() as conn:
             f = conn.execute(
@@ -2771,62 +2926,25 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="얼굴을 찾을 수 없습니다.")
-            mid = int(f["media_id"])
-            pid = f["person_id"]
-
-            if req.action in ("confirm", "confirm_as_prototype"):
-                if pid is None:
-                    raise HTTPException(status_code=400, detail="연결된 후보 인물이 없습니다.")
-                conn.execute(
-                    "UPDATE face_detections SET match_state = 'user_confirmed', match_score = 1.0 WHERE id = ?",
-                    (face_id,),
-                )
-                if req.action == "confirm_as_prototype":
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
-                        VALUES (?, ?, 0, 'user', ?)
-                        """,
-                        (pid, face_id, now),
-                    )
-            elif req.action == "reject":
-                conn.execute(
-                    """
-                    UPDATE face_detections
-                    SET person_id = NULL, match_state = 'unassigned', match_score = NULL, margin_score = NULL
-                    WHERE id = ?
-                    """,
-                    (face_id,),
-                )
-                conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (face_id,))
-            elif req.action == "ignore":
-                conn.execute(
-                    """
-                    UPDATE face_detections
-                    SET person_id = NULL, match_state = 'ignored', match_score = NULL, margin_score = NULL
-                    WHERE id = ?
-                    """,
-                    (face_id,),
-                )
-                conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (face_id,))
-
-            _sync_person_tags_for_media(conn, mid)
+            if req.expected_person_id is not None and f["person_id"] != req.expected_person_id:
+                raise HTTPException(409, detail="후보 인물이 바뀌었습니다. 다시 확인해 주세요.")
+            if req.action in ("confirm", "confirm_as_prototype") and f["person_id"] is None:
+                raise HTTPException(status_code=400, detail="연결된 후보 인물이 없습니다.")
+            processed = _apply_face_review_in_conn(conn, [face_id], req.action, expand_duplicates=True)
 
         if req.action == "confirm_as_prototype":
             settings = state.db.get_runtime_settings()
-            reid_stats = run_high_precision_reid(
-                state.db,
+            reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
             )
-        return {"ok": True, "reid": reid_stats}
+        return {"ok": True, "processed": processed, "reid": reid_stats}
 
     @app.post("/api/ai/reid/run", dependencies=[Depends(require_access)])
     def trigger_reid() -> dict[str, Any]:
         settings = state.db.get_runtime_settings()
-        stats = run_high_precision_reid(
-            state.db,
+        stats = state.ai_worker.run_reid_tracked(
             auto_threshold=settings.face_reid_auto_threshold,
             review_threshold=settings.face_reid_review_threshold,
             margin_threshold=settings.face_reid_margin_threshold,
@@ -2863,21 +2981,49 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
     @app.patch("/api/ai/people/{person_id}", dependencies=[Depends(require_access)])
     def update_person(person_id: int, req: PersonUpdateReq) -> dict[str, Any]:
         now = utcnow_iso()
+        merged_into: int | None = None
         with state.db.write() as conn:
             updates: list[str] = []
             params: list[Any] = []
-            if req.name is not None and req.name.strip():
-                updates.append("name = ?")
-                params.append(req.name.strip())
-            if req.cover_face_id is not None:
+            clean_name = normalize_person_name(req.name) if req.name is not None else ""
+            if req.name is not None and clean_name:
+                existing_pid = find_existing_person_id(conn, clean_name)
+                if existing_pid is not None and existing_pid != person_id:
+                    merged_into = existing_pid
+                else:
+                    updates.append("name = ?")
+                    params.append(clean_name)
+            if req.cover_face_id is not None and merged_into is None:
                 updates.append("cover_face_id = ?")
                 params.append(req.cover_face_id)
-            if updates:
+
+            if merged_into is not None:
+                mids = [
+                    int(r["media_id"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT media_id FROM face_detections WHERE person_id IN (?, ?)",
+                        (person_id, merged_into),
+                    ).fetchall()
+                ]
+                conn.execute(
+                    "UPDATE face_detections SET person_id = ? WHERE person_id = ?",
+                    (merged_into, person_id),
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
+                    SELECT ?, face_id, 0, added_by, created_at FROM face_prototypes WHERE person_id = ?
+                    """,
+                    (merged_into, person_id),
+                )
+                conn.execute("DELETE FROM people WHERE id = ?", (person_id,))
+                for mid in mids:
+                    _sync_person_tags_for_media(conn, mid)
+            elif updates:
                 updates.append("updated_at = ?")
                 params.append(now)
                 params.append(person_id)
                 conn.execute(f"UPDATE people SET {', '.join(updates)} WHERE id = ?", params)
-                # Refresh tags if renamed
                 if req.name is not None:
                     mids = [
                         int(r["media_id"])
@@ -2888,6 +3034,15 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                     ]
                     for mid in mids:
                         _sync_person_tags_for_media(conn, mid)
+
+        if merged_into is not None:
+            settings = state.db.get_runtime_settings()
+            state.ai_worker.run_reid_tracked(
+                auto_threshold=settings.face_reid_auto_threshold,
+                review_threshold=settings.face_reid_review_threshold,
+                margin_threshold=settings.face_reid_margin_threshold,
+            )
+            return {"ok": True, "merged_into": merged_into}
         return {"ok": True}
 
     @app.post("/api/ai/people/merge", dependencies=[Depends(require_access)])
@@ -2918,8 +3073,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 _sync_person_tags_for_media(conn, mid)
 
         settings = state.db.get_runtime_settings()
-        reid_stats = run_high_precision_reid(
-            state.db,
+        reid_stats = state.ai_worker.run_reid_tracked(
             auto_threshold=settings.face_reid_auto_threshold,
             review_threshold=settings.face_reid_review_threshold,
             margin_threshold=settings.face_reid_margin_threshold,

@@ -2057,8 +2057,8 @@ export default function App() {
               setSemanticMode(false)
               setTab('timeline')
             }}
-            onOpenPhoto={(mid) => {
-              setDetailNavIds([mid])
+            onOpenPhoto={(mid, poolIds) => {
+              setDetailNavIds(poolIds && poolIds.length > 0 ? poolIds : [mid])
               setDetailId(mid)
             }}
             onNotify={notify}

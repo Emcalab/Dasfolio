@@ -71,7 +71,10 @@ export function formatEta(sec: number | null | undefined): string {
 export const api = {
   getSettings: () => apiFetch<SettingsPayload>('/api/settings'),
   patchRuntimeSettings: (payload: Record<string, unknown>) =>
-    apiFetch<{ runtime: SettingsPayload['runtime'] }>('/api/settings/runtime', {
+    apiFetch<{
+      runtime: SettingsPayload['runtime']
+      reid?: { auto_confirmed: number; needs_review: number; unassigned: number } | null
+    }>('/api/settings/runtime', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
@@ -400,10 +403,23 @@ export const api = {
   reviewFace: (
     face_id: number,
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+    expected_person_id?: number,
   ) =>
-    apiFetch<{ ok: boolean }>(`/api/ai/faces/${face_id}/review`, {
+    apiFetch<{ ok: boolean; processed?: number }>(`/api/ai/faces/${face_id}/review`, {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, expected_person_id }),
+    }),
+  reviewFacesBatch: (
+    face_ids: number[],
+    action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+  ) =>
+    apiFetch<{
+      ok: boolean
+      processed: number
+      reid?: { auto_confirmed: number; needs_review: number; unassigned: number } | null
+    }>('/api/ai/faces/review/batch', {
+      method: 'POST',
+      body: JSON.stringify({ face_ids, action }),
     }),
   runReID: () =>
     apiFetch<{ ok: boolean; reid: { auto_confirmed: number; needs_review: number; unassigned: number } }>(

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -205,6 +206,110 @@ def save_face_crop(
     os.replace(tmp, dest_path)
 
 
+def normalize_person_name(name: str | None) -> str:
+    """Normalize person names with Unicode NFC and trim whitespace to avoid macOS NFD/NFC duplicates."""
+    return unicodedata.normalize("NFC", (name or "")).strip()
+
+
+def find_existing_person_id(conn: Any, name: str) -> int | None:
+    """Case- and NFC-insensitive lookup for an existing visible person by name."""
+    target = normalize_person_name(name).casefold()
+    if not target:
+        return None
+    for row in conn.execute("SELECT id, name FROM people WHERE hidden = 0 ORDER BY id ASC").fetchall():
+        if normalize_person_name(row["name"]).casefold() == target:
+            return int(row["id"])
+    return None
+
+
+def deduplicate_same_name_people(db: Database) -> int:
+    """Merge any duplicate people rows that share the same normalized name (prevents 0% Re-ID margin)."""
+    with db.read() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT p.id, p.name, p.cover_face_id,
+                       (SELECT COUNT(*) FROM face_detections f WHERE f.person_id = p.id) AS face_cnt
+                FROM people p
+                WHERE p.hidden = 0
+                ORDER BY face_cnt DESC, p.id ASC
+                """
+            ).fetchall()
+        ]
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        key = normalize_person_name(r["name"]).casefold()
+        if not key:
+            continue
+        groups.setdefault(key, []).append(r)
+
+    merged_count = 0
+    affected_media_ids: set[int] = set()
+    now = utcnow_iso()
+
+    with db.write() as conn:
+        for grp in groups.values():
+            if len(grp) < 2:
+                continue
+            primary = grp[0]
+            primary_id = int(primary["id"])
+            primary_name = normalize_person_name(primary["name"])
+            if primary["name"] != primary_name:
+                conn.execute(
+                    "UPDATE people SET name = ?, updated_at = ? WHERE id = ?",
+                    (primary_name, now, primary_id),
+                )
+
+            cover_face_id = primary["cover_face_id"]
+            for dup in grp[1:]:
+                dup_id = int(dup["id"])
+                if not cover_face_id and dup["cover_face_id"]:
+                    cover_face_id = dup["cover_face_id"]
+                    conn.execute(
+                        "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
+                        (cover_face_id, now, primary_id),
+                    )
+                for mr in conn.execute(
+                    "SELECT DISTINCT media_id FROM face_detections WHERE person_id = ?",
+                    (dup_id,),
+                ).fetchall():
+                    affected_media_ids.add(int(mr["media_id"]))
+
+                conn.execute(
+                    "UPDATE face_detections SET person_id = ? WHERE person_id = ?",
+                    (primary_id, dup_id),
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
+                    SELECT ?, face_id, 0, added_by, created_at FROM face_prototypes WHERE person_id = ?
+                    """,
+                    (primary_id, dup_id),
+                )
+                conn.execute("DELETE FROM people WHERE id = ?", (dup_id,))
+                merged_count += 1
+
+        for mid in affected_media_ids:
+            conn.execute("DELETE FROM media_tags WHERE media_id = ? AND source = 'person'", (mid,))
+            confirmed = conn.execute(
+                """
+                SELECT DISTINCT p.name, MAX(COALESCE(f.match_score, 1.0)) AS conf
+                FROM face_detections f
+                JOIN people p ON p.id = f.person_id
+                WHERE f.media_id = ? AND f.match_state IN ('auto_confirmed', 'user_confirmed')
+                GROUP BY p.id
+                """,
+                (mid,),
+            ).fetchall()
+            for cp in confirmed:
+                db.attach_tag(conn, mid, cp["name"], "person", "person", float(cp["conf"]))
+            db.refresh_fts_for_media(conn, mid)
+
+    return merged_count
+
+
 def _quality_rank(row: dict[str, Any]) -> float:
     det = float(row.get("det_score") or 0.0)
     blur = min(1.0, float(row.get("blur_score") or 0.0) / 120.0)
@@ -223,13 +328,13 @@ def build_representative_face_proposals(
     and propose the best representative face for each cluster, sorted by cluster size.
     """
     with db.read() as conn:
-        rows = [
+        raw_rows = [
             dict(r)
             for r in conn.execute(
                 """
                 SELECT f.id, f.media_id, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
                        f.det_score, f.blur_score, f.pose_yaw, f.quality_pass, f.embedding_blob,
-                       m.filename, m.captured_at
+                       m.filename, m.file_size, m.captured_at
                 FROM face_detections f
                 JOIN media_items m ON m.id = f.media_id
                 WHERE f.match_state = 'unassigned'
@@ -241,6 +346,24 @@ def build_representative_face_proposals(
                 """
             ).fetchall()
         ]
+
+    if not raw_rows:
+        return []
+
+    # Deduplicate identical photo copies (same filename + file_size + approximate face box)
+    seen_photo_faces: set[tuple[str, int, int, int]] = set()
+    rows: list[dict[str, Any]] = []
+    for r in raw_rows:
+        dedup_key = (
+            str(r.get("filename") or ""),
+            int(r.get("file_size") or 0),
+            int(round(float(r.get("bbox_x") or 0.0) * 10)),
+            int(round(float(r.get("bbox_y") or 0.0) * 10)),
+        )
+        if dedup_key in seen_photo_faces:
+            continue
+        seen_photo_faces.add(dedup_key)
+        rows.append(r)
 
     if not rows:
         return []
@@ -255,16 +378,15 @@ def build_representative_face_proposals(
     # Seed order: highest quality faces first
     order = sorted(range(n), key=lambda i: (rows[i]["quality_pass"], _quality_rank(rows[i])), reverse=True)
 
-    clusters: list[dict[str, Any]] = []
+    raw_clusters: list[dict[str, Any]] = []
     assigned = np.zeros(n, dtype=bool)
 
     for seed_idx in order:
         if assigned[seed_idx]:
             continue
-        # Only allow quality_pass faces to form multi-face seed clusters (fallback if all low-quality)
         seed_vec = embs[seed_idx]
         sims = embs @ seed_vec
-        members = [i for i in range(n) if not assigned[i] and float(sims[i]) >= sim_threshold]
+        members = np.flatnonzero((~assigned) & (sims.astype(np.float64) >= sim_threshold)).tolist()
         if not members:
             members = [seed_idx]
 
@@ -280,8 +402,43 @@ def build_representative_face_proposals(
         for m_idx in refined:
             assigned[m_idx] = True
 
-        # Pick best representative face inside the cluster
-        refined_sorted = sorted(refined, key=lambda i: _quality_rank(rows[i]), reverse=True)
+        refined_centroid = np.mean(embs[refined], axis=0)
+        rcnorm = float(np.linalg.norm(refined_centroid))
+        if rcnorm > 1e-8:
+            refined_centroid = refined_centroid / rcnorm
+
+        raw_clusters.append({"indices": refined, "centroid": refined_centroid})
+
+    # Merge closely-related sub-clusters of the same person (prevents repetitive duplicate proposals)
+    merge_thresh = max(0.48, sim_threshold - 0.05)
+    merged_groups: list[dict[str, Any]] = []
+    # Compare all current leaders in one operation; keep greedy order and first-tie wins.
+    leaders = np.empty_like(embs)
+    for rc in raw_clusters:
+        size = len(merged_groups)
+        best_target = None
+        if size:
+            scores = leaders[:size] @ rc["centroid"]
+            best = int(np.argmax(scores))
+            # Recheck close scores with the original dot product at the decision boundary.
+            if float(scores[best]) >= merge_thresh - 1e-5:
+                near = np.flatnonzero(scores >= scores[best] - 1e-5)
+                best = max(near.tolist(), key=lambda j: float(rc["centroid"] @ leaders[j]))
+                if float(rc["centroid"] @ leaders[best]) >= merge_thresh:
+                    best_target = merged_groups[best]
+        if best_target is not None:
+            best_target["indices"].extend(rc["indices"])
+            c = np.mean(embs[best_target["indices"]], axis=0)
+            cn = float(np.linalg.norm(c))
+            best_target["centroid"] = c / cn if cn > 1e-8 else c
+            leaders[best] = best_target["centroid"]
+        else:
+            leaders[size] = rc["centroid"]
+            merged_groups.append({"indices": list(rc["indices"]), "centroid": rc["centroid"]})
+
+    clusters: list[dict[str, Any]] = []
+    for mg in merged_groups:
+        refined_sorted = sorted(mg["indices"], key=lambda i: _quality_rank(rows[i]), reverse=True)
         rep = rows[refined_sorted[0]]
         samples = [
             {
@@ -290,8 +447,17 @@ def build_representative_face_proposals(
                 "crop_url": f"/api/ai/faces/{rows[i]['id']}/crop",
                 "det_score": rows[i]["det_score"],
             }
-            for i in refined_sorted[:6]
+            for i in refined_sorted[:12]
         ]
+        unique_media_ids: list[int] = []
+        seen_mids: set[int] = set()
+        for i in refined_sorted:
+            mid = int(rows[i]["media_id"])
+            if mid not in seen_mids:
+                seen_mids.add(mid)
+                unique_media_ids.append(mid)
+                if len(unique_media_ids) >= 60:
+                    break
 
         clusters.append(
             {
@@ -301,6 +467,7 @@ def build_representative_face_proposals(
                 "crop_url": f"/api/ai/faces/{rep['id']}/crop",
                 "count": len(refined_sorted),
                 "face_ids": [rows[i]["id"] for i in refined_sorted],
+                "media_ids": unique_media_ids,
                 "quality_score": round(_quality_rank(rep), 3),
                 "samples": samples,
             }
@@ -315,6 +482,7 @@ def run_high_precision_reid(
     auto_threshold: float = 0.65,
     review_threshold: float = 0.45,
     margin_threshold: float = 0.08,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, int]:
     """
     High-precision Multi-Prototype Face Re-ID:
@@ -323,6 +491,10 @@ def run_high_precision_reid(
     3) Enforces same-photo mutual exclusion (one person cannot match two faces in the same photo)
     4) Splits matches into 3 bands: auto_confirmed / needs_review / unassigned
     """
+    # Always merge duplicate same-name people first so identical people never cancel out Top-1/Top-2 margin!
+    deduplicate_same_name_people(db)
+    effective_review_threshold = min(review_threshold, max(0.35, auto_threshold - 0.08))
+
     with db.read() as conn:
         people_rows = [dict(r) for r in conn.execute("SELECT id, name FROM people WHERE hidden = 0").fetchall()]
         if not people_rows:
@@ -350,7 +522,7 @@ def run_high_precision_reid(
             dict(r)
             for r in conn.execute(
                 """
-                SELECT id, media_id, quality_pass, person_id, match_state, embedding_blob
+                SELECT id, media_id, quality_pass, person_id, match_state, match_score, margin_score, embedding_blob
                 FROM face_detections
                 WHERE match_state IN ('unassigned', 'auto_confirmed', 'needs_review')
                   AND embedding_blob IS NOT NULL
@@ -399,8 +571,14 @@ def run_high_precision_reid(
 
     # Score every target face against all active people
     # Structure: face_id -> {media_id, quality_pass, best_pid, best_score, margin}
+    total_faces = len(target_faces)
+    if on_progress is not None:
+        on_progress(0, total_faces, "인물 Re-ID 유사도 계산 중...")
+
     scored: list[dict[str, Any]] = []
-    for f in target_faces:
+    for idx, f in enumerate(target_faces, start=1):
+        if on_progress is not None and (idx % 2000 == 0 or idx == total_faces):
+            on_progress(idx, total_faces, "인물 Re-ID 유사도 계산 중...")
         e = blob_to_embedding(f["embedding_blob"])
         en = float(np.linalg.norm(e))
         if en > 1e-8:
@@ -422,6 +600,7 @@ def run_high_precision_reid(
             {
                 "face_id": int(f["id"]),
                 "media_id": int(f["media_id"]),
+                "prior": (f["person_id"], f["match_state"], f["match_score"], f["margin_score"]),
                 "quality_pass": bool(f["quality_pass"]),
                 "top1_pid": top1_pid,
                 "top1_score": round(top1_score, 4),
@@ -448,18 +627,20 @@ def run_high_precision_reid(
         sc = item["top1_score"]
         mg = item["margin"]
         already_in_photo = pid in claimed_in_media.get(mid, set())
+        # Low-quality faces (blur/angle/small) require a modest +0.07 buffer instead of
+        # being permanently trapped in needs_review even at 80-98% similarity.
+        required_auto = auto_threshold if item["quality_pass"] else min(0.95, auto_threshold + 0.07)
 
         if (
             not already_in_photo
-            and item["quality_pass"]
-            and sc >= auto_threshold
+            and sc >= required_auto
             and (len(active_pids) == 1 or mg >= margin_threshold)
         ):
             item["final_state"] = "auto_confirmed"
             item["final_pid"] = pid
             claimed_in_media.setdefault(mid, set()).add(pid)
             auto_cnt += 1
-        elif not already_in_photo and sc >= review_threshold:
+        elif not already_in_photo and sc >= effective_review_threshold:
             item["final_state"] = "needs_review"
             item["final_pid"] = pid
             review_cnt += 1
@@ -469,13 +650,25 @@ def run_high_precision_reid(
             unassigned_cnt += 1
 
     # Commit updates and sync person tags on affected media_items
-    affected_media_ids = {item["media_id"] for item in scored}
+    # Only confirmed assignments contribute person tags. A review score change
+    # still updates the face but should not rebuild the photo's search index.
+    changed = [
+        it for it in scored
+        if it["prior"] != (it["final_pid"], it["final_state"], it["top1_score"], it["margin"])
+    ]
+    affected_media_ids = {
+        it["media_id"] for it in changed
+        if "auto_confirmed" in (it["prior"][1], it["final_state"])
+    }
+    if on_progress is not None:
+        on_progress(total_faces, total_faces, "인물 Re-ID 결과 DB 반영 중...")
     with db.write() as conn:
         conn.executemany(
             """
             UPDATE face_detections
             SET person_id = ?, match_state = ?, match_score = ?, margin_score = ?
-            WHERE id = ?
+            WHERE id = ? AND person_id IS ? AND match_state = ?
+              AND match_score IS ? AND margin_score IS ?
             """,
             [
                 (
@@ -484,8 +677,9 @@ def run_high_precision_reid(
                     it["top1_score"],
                     it["margin"],
                     it["face_id"],
+                    *it["prior"],
                 )
-                for it in scored
+                for it in changed
             ],
         )
 

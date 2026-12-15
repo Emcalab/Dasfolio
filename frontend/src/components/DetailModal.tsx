@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Check,
   ChevronLeft,
@@ -7,6 +7,7 @@ import {
   FolderOpen,
   Heart,
   Layers,
+  Loader2,
   MapPin,
   Plus,
   RotateCcw,
@@ -18,6 +19,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
+import { faceQueue } from '../../../packages/shared/faceQueue'
 import { api, formatBytes, formatDuration } from '../api'
 import type { FaceDetection, MediaItem } from '../types'
 
@@ -44,8 +46,12 @@ export function DetailModal({
   const [newTag, setNewTag] = useState('')
   const [loading, setLoading] = useState(true)
   const [showFaces, setShowFaces] = useState(true)
+  const jobs = useSyncExternalStore(faceQueue.subscribe, faceQueue.getSnapshot)
   const [editingFace, setEditingFace] = useState<FaceDetection | null>(null)
   const [faceNameInput, setFaceNameInput] = useState('')
+  const faceJob = jobs.find((job) => job.id === editingFace?.id)
+  const savingFace = !!faceJob
+  const currentMedia = useRef(mediaId)
   const [dismissingGeo, setDismissingGeo] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
@@ -84,6 +90,7 @@ export function DetailModal({
   }
 
   useEffect(() => {
+    currentMedia.current = mediaId
     setEditingFace(null)
     setFaceNameInput('')
     setZoom(1)
@@ -131,24 +138,25 @@ export function DetailModal({
     }
   }
 
-  async function labelSelectedFace() {
-    if (!editingFace || !faceNameInput.trim() || !item || item.id !== mediaId) return
-    const targetId = item.id
-    try {
-      await api.labelFace({
-        face_id: editingFace.id,
-        name: faceNameInput.trim(),
-        add_as_prototype: true,
-        run_reid_now: true,
-      })
-      setEditingFace(null)
-      setFaceNameInput('')
-      onNotify('얼굴 이름을 저장하고 Re-ID를 실행했습니다.')
-      await loadDetail(targetId)
-      onUpdated()
-    } catch (e) {
-      onNotify(e instanceof Error ? e.message : '얼굴 이름 지정 실패')
-    }
+  function labelSelectedFace() {
+    if (savingFace || !editingFace || !faceNameInput.trim() || item?.id !== mediaId) return
+    const faceId = editingFace.id
+    faceQueue.enqueue({
+      id: faceId,
+      action: 'label',
+      run: async () => {
+        await api.labelFace({
+          face_id: faceId, name: faceNameInput.trim(), add_as_prototype: true, run_reid_now: true,
+        })
+        onNotify('얼굴 이름 저장 및 Re-ID가 완료됐습니다.')
+        if (currentMedia.current === mediaId) {
+          setEditingFace((prev) => prev?.id === faceId ? null : prev)
+          await loadDetail(mediaId)
+        }
+        onUpdated()
+      },
+      fail: (e) => onNotify(e instanceof Error ? e.message : '얼굴 이름 지정 실패'),
+    })
   }
 
   async function openFinder(mode: 'reveal' | 'open_dir') {
@@ -397,6 +405,7 @@ export function DetailModal({
                   return (
                     <button
                       key={f.id}
+                      disabled={jobs.some((job) => job.id === f.id)}
                       onClick={(e) => {
                         e.stopPropagation()
                         setEditingFace(f)
@@ -702,6 +711,7 @@ export function DetailModal({
                   {item.faces.map((f) => (
                     <button
                       key={f.id}
+                      disabled={jobs.some((job) => job.id === f.id)}
                       onClick={() => {
                         setEditingFace(f)
                         setFaceNameInput(f.person_name || '')
@@ -712,6 +722,7 @@ export function DetailModal({
                           : 'bg-white/[0.05] border-white/[0.08] text-[#E5E5EA] hover:bg-white/[0.1]'
                       }`}
                     >
+                      {jobs.some((job) => job.id === f.id) && <Loader2 className="ml-1 w-3 h-3 animate-spin" />}
                       <img
                         src={f.crop_url}
                         alt="얼굴"
@@ -730,18 +741,21 @@ export function DetailModal({
                 {editingFace && (
                   <div className="flex gap-1.5 pt-1">
                     <input
+                      disabled={savingFace}
                       value={faceNameInput}
                       onChange={(e) => setFaceNameInput(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && labelSelectedFace()}
+                      onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && labelSelectedFace()}
                       placeholder="인물 이름 입력..."
-                      className="flex-1 rounded-lg bg-[#111113] border border-white/[0.12] px-2.5 py-1 text-xs text-white"
+                      className="min-w-0 flex-1 rounded-lg bg-[#111113] border border-white/[0.12] px-2.5 py-1 text-xs text-white"
                     />
                     <button
+                      disabled={savingFace || !faceNameInput.trim()}
+                      aria-busy={savingFace}
                       onClick={labelSelectedFace}
-                      className="px-2.5 py-1 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs inline-flex items-center gap-1"
+                      className="shrink-0 px-2.5 py-1 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs inline-flex items-center gap-1"
                     >
-                      <Check className="w-3.5 h-3.5" />
-                      저장
+                      {savingFace ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      {faceJob && faceJob !== jobs[0] ? '대기 중' : savingFace ? '저장 중…' : '저장'}
                     </button>
                   </div>
                 )}

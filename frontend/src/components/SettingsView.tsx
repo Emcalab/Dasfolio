@@ -136,13 +136,17 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
         folder_tag_rules: runtime.folder_tag_rules || [],
         global_exclude_patterns: patterns,
       }
-      await api.patchRuntimeSettings(payload)
+      const res = await api.patchRuntimeSettings(payload)
       setRuntime(payload)
       setBaselineRuntime(payload)
       setExcludeText(patterns.join(', '))
       dirtyRuntimeRef.current = false
       if (!silent) {
-        onNotify('설정을 저장했습니다.')
+        onNotify(
+          res.reid
+            ? `설정을 저장하고 Face Re-ID를 재적용했습니다 (자동 확정 ${res.reid.auto_confirmed}건 · 확인 필요 ${res.reid.needs_review}건)`
+            : '설정을 저장했습니다.',
+        )
         onReloadAll()
       }
       return true
