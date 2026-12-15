@@ -55,8 +55,10 @@ from .media_utils import (
     find_binary,
     generate_webp_image,
 )
+from .mobile_security import ALL_SCOPES, PRESET_SCOPES, MobileSecurityStore
 from .mount_watcher import DasMountWatcher
 from .search_expand import build_smart_search_sql
+from .storage_coord import StorageOperationCoordinator, parse_http_range
 from .volumes import (
     compute_root_rel_path,
     eject_external_volume,
@@ -93,6 +95,8 @@ class AppState:
         self.mount_watcher: DasMountWatcher = DasMountWatcher(
             self.db, self.indexer, self.broadcaster
         )
+        self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
+        self.mobile_security: MobileSecurityStore = MobileSecurityStore()
 
     def switch_database(self, new_db_path: str, mode: Literal["create", "connect", "migrate"]) -> None:
         if not self.ai_worker.stop_and_wait(timeout=10.0):
@@ -100,7 +104,11 @@ class AppState:
         idx_res = self.indexer.request_safe_eject(wait_timeout=10.0)
         if not idx_res.get("quiesced", False):
             raise RuntimeError("인덱서 작업이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
+        if not self.storage_coord.quiesce_and_wait(timeout=8.0):
+            self.storage_coord.resume()
+            raise RuntimeError("모바일 미디어 스트림이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
         if not self.db.photo_stacks.stop():
+            self.storage_coord.resume()
             raise RuntimeError("사진 묶음 작업이 종료 대기 중입니다.")
         try:
             target = Path(new_db_path).expanduser().resolve()
@@ -117,7 +125,9 @@ class AppState:
             self.indexer.update_dependencies(self.db, self.bootstrap)
             self.ai_worker.update_dependencies(self.db, self.bootstrap)
             self.mount_watcher.update_db(self.db)
+            self.mobile_security.bump_catalog_epoch()
         finally:
+            self.storage_coord.resume()
             self.db.photo_stacks.start(self)
 
 
@@ -166,6 +176,32 @@ class BootstrapUpdateReq(BaseModel):
     owner_password: str | None = None
     app_window_mode: Literal["browser", "webview"] | None = None
     auto_open_browser: bool | None = None
+    mobile_enabled: bool | None = None
+    mobile_port: int | None = None
+    mobile_tailscale_origin: str | None = None
+
+
+class MobilePassphraseReq(BaseModel):
+    passphrase: str
+    hint: str = ""
+
+
+class MobilePairingCreateReq(BaseModel):
+    preset: Literal["owner", "friend_curate", "friend_readonly"] = "friend_readonly"
+    extra_scopes: list[str] = Field(default_factory=list)
+    label: str = ""
+    ttl_seconds: int = Field(default=120, ge=30, le=600)
+
+
+class MobilePairingApproveReq(BaseModel):
+    preset: Literal["owner", "friend_curate", "friend_readonly"] | None = None
+    extra_scopes: list[str] | None = None
+    display_name: str | None = None
+
+
+class MobileDeviceUpdateReq(BaseModel):
+    preset: Literal["owner", "friend_curate", "friend_readonly"] | None = None
+    scopes: list[str] | None = None
 
 
 class IndexStartReq(BaseModel):
@@ -288,8 +324,11 @@ class ModelInstallReq(BaseModel):
     kind: Literal["both", "face", "scene", "geo", "all"] = "both"
 
 
-def create_app(enable_mount_watcher: bool = True) -> FastAPI:
-    state = AppState()
+def create_app(
+    enable_mount_watcher: bool = True,
+    shared_state: AppState | None = None,
+) -> FastAPI:
+    state = shared_state if shared_state is not None else AppState()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -301,6 +340,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             yield
         finally:
             state.db.photo_stacks.stop()
+            state.storage_coord.quiesce_and_wait(timeout=3.0)
             state.broadcaster.close_all()
             if enable_mount_watcher:
                 state.mount_watcher.stop()
@@ -346,9 +386,31 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         if digest != state.bootstrap.owner_token_hash:
             raise HTTPException(status_code=401, detail="유효하지 않은 인증 토큰입니다.")
 
+    _REMOTE_PROXY_HEADERS = (
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "cf-connecting-ip",
+        "tailscale-user-login",
+        "tailscale-user-name",
+    )
+
     def _is_local_request(request: Request) -> bool:
         host = request.client.host if request.client else ""
-        return host in ("127.0.0.1", "::1", "localhost", "testclient")
+        if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+            return False
+        for header_name in _REMOTE_PROXY_HEADERS:
+            if request.headers.get(header_name):
+                return False
+        return True
+
+    def _require_local_admin(request: Request) -> None:
+        if not _is_local_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail="이 관리 기능은 로컬 Mac 접속에서만 허용됩니다.",
+            )
 
     def _enrich_media_row(row: dict[str, Any], storage_status_map: dict[int, str]) -> dict[str, Any]:
         item = dict(row)
@@ -493,19 +555,160 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return {"runtime": updated.model_dump(), "reid": reid_stats}
 
     @app.patch("/api/settings/bootstrap", dependencies=[Depends(require_access)])
-    def patch_bootstrap_settings(req: BootstrapUpdateReq) -> dict[str, Any]:
+    def patch_bootstrap_settings(req: BootstrapUpdateReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
         data = req.model_dump(exclude_none=True)
         owner_pw = data.pop("owner_password", None)
         if owner_pw:
             state.bootstrap.owner_token_hash = hashlib.sha256(owner_pw.encode("utf-8")).hexdigest()
+        if "mobile_port" in data:
+            mp = int(data["mobile_port"])
+            if mp < 1024 or mp > 65535 or mp == state.bootstrap.port:
+                raise HTTPException(status_code=400, detail="모바일 포트는 데스크톱 포트와 다른 1024~65535 값이어야 합니다.")
+        if "mobile_tailscale_origin" in data:
+            origin = str(data["mobile_tailscale_origin"]).strip().rstrip("/")
+            if origin and not origin.startswith("https://"):
+                raise HTTPException(status_code=400, detail="Tailscale 주소는 https:// 형식이어야 합니다.")
+            data["mobile_tailscale_origin"] = origin or None
         for k, v in data.items():
             setattr(state.bootstrap, k, v)
         save_bootstrap_config(state.bootstrap)
         state.indexer.update_dependencies(state.db, state.bootstrap)
         return {
             "bootstrap": state.bootstrap.model_dump(exclude={"owner_token_hash"}),
-            "restart_required": any(k in data for k in ("host", "port")),
+            "restart_required": any(k in data for k in ("host", "port", "mobile_enabled", "mobile_port")),
         }
+
+    # -------------------- MOBILE ADMIN (MAC LOCAL ONLY) --------------------
+    def _detect_tailscale_info() -> dict[str, Any]:
+        ts_bin = shutil.which("tailscale") or (
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+            if Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").is_file()
+            else None
+        )
+        info: dict[str, Any] = {
+            "installed": bool(ts_bin),
+            "connected": False,
+            "dns_name": None,
+            "recommended_origin": state.bootstrap.mobile_tailscale_origin,
+            "serve_command": f"tailscale serve --bg --https=443 http://127.0.0.1:{state.bootstrap.mobile_port}",
+            "stop_command": "tailscale serve --https=443 off",
+        }
+        if not ts_bin:
+            return info
+        try:
+            proc = subprocess.run(
+                [ts_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                self_node = parsed.get("Self") or {}
+                dns = (self_node.get("DNSName") or "").rstrip(".")
+                online = bool(self_node.get("Online")) or parsed.get("BackendState") == "Running"
+                info["connected"] = online
+                if dns:
+                    info["dns_name"] = dns
+                    if not info["recommended_origin"]:
+                        info["recommended_origin"] = f"https://{dns}"
+        except Exception:
+            pass
+        return info
+
+    @app.get("/api/mobile-admin/status", dependencies=[Depends(require_access)])
+    def mobile_admin_status(request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        meta = state.mobile_security.get_server_meta()
+        return {
+            "mobile_enabled": state.bootstrap.mobile_enabled,
+            "mobile_host": state.bootstrap.mobile_host,
+            "mobile_port": state.bootstrap.mobile_port,
+            "mobile_tailscale_origin": state.bootstrap.mobile_tailscale_origin,
+            "server_id": meta["server_id"],
+            "catalog_epoch": meta["catalog_epoch"],
+            "passphrase_configured": meta["passphrase_configured"],
+            "passphrase_hint": meta["passphrase_hint"],
+            "tailscale": _detect_tailscale_info(),
+            "presets": {k: list(v) for k, v in PRESET_SCOPES.items()},
+            "all_scopes": list(ALL_SCOPES),
+            "pairings": state.mobile_security.list_pairings(),
+            "devices": state.mobile_security.list_devices(include_revoked=True),
+            "events": state.mobile_security.list_security_events(limit=30),
+            "active_mobile_reads": state.storage_coord.active_count(),
+        }
+
+    @app.post("/api/mobile-admin/passphrase", dependencies=[Depends(require_access)])
+    def mobile_admin_set_passphrase(req: MobilePassphraseReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        try:
+            state.mobile_security.set_personal_passphrase(req.passphrase, req.hint)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "passphrase_configured": True, "passphrase_hint": req.hint.strip()[:120]}
+
+    @app.post("/api/mobile-admin/pairings", dependencies=[Depends(require_access)])
+    def mobile_admin_create_pairing(req: MobilePairingCreateReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        ts_info = _detect_tailscale_info()
+        origin = state.bootstrap.mobile_tailscale_origin or ts_info.get("recommended_origin")
+        try:
+            created = state.mobile_security.create_pairing(
+                preset=req.preset,
+                extra_scopes=req.extra_scopes,
+                label=req.label,
+                ttl_seconds=req.ttl_seconds,
+                origin=origin,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return created
+
+    @app.post("/api/mobile-admin/pairings/{pair_id}/approve", dependencies=[Depends(require_access)])
+    def mobile_admin_approve_pairing(
+        pair_id: str, request: Request, req: MobilePairingApproveReq | None = None
+    ) -> dict[str, Any]:
+        _require_local_admin(request)
+        try:
+            return state.mobile_security.approve_pairing(
+                pair_id,
+                preset_override=req.preset if req else None,
+                extra_scopes=req.extra_scopes if req else None,
+                display_name_override=req.display_name if req else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mobile-admin/pairings/{pair_id}/reject", dependencies=[Depends(require_access)])
+    def mobile_admin_reject_pairing(pair_id: str, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        ok = state.mobile_security.reject_pairing(pair_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="진행 중인 페어링 요청이 없습니다.")
+        return {"ok": True}
+
+    @app.patch("/api/mobile-admin/devices/{device_id}", dependencies=[Depends(require_access)])
+    def mobile_admin_update_device(
+        device_id: str, req: MobileDeviceUpdateReq, request: Request
+    ) -> dict[str, Any]:
+        _require_local_admin(request)
+        try:
+            return state.mobile_security.update_device_scopes(
+                device_id, preset=req.preset, scopes=req.scopes
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/mobile-admin/devices/{device_id}", dependencies=[Depends(require_access)])
+    def mobile_admin_revoke_device(device_id: str, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        revoked = state.mobile_security.revoke_device(device_id, reason="owner_revoked")
+        terminated = state.storage_coord.revoke_device_streams(device_id)
+        if not revoked:
+            raise HTTPException(status_code=404, detail="활성 기기를 찾을 수 없습니다.")
+        return {"ok": True, "device_id": device_id, "terminated_streams": terminated}
 
     @app.post("/api/settings/db-path", dependencies=[Depends(require_access)])
     def switch_db_path(req: DbPathSwitchReq) -> dict[str, Any]:
@@ -587,8 +790,15 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 status_code=409,
                 detail="인덱서 작업이 완전히 종료되지 않아 복원을 보류했습니다.",
             )
+        if not state.storage_coord.quiesce_and_wait(timeout=8.0):
+            state.storage_coord.resume()
+            raise HTTPException(
+                status_code=409,
+                detail="모바일 미디어 스트림이 아직 종료되지 않아 복원을 보류했습니다.",
+            )
 
         if not state.db.photo_stacks.stop():
+            state.storage_coord.resume()
             raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
         dest = Path(state.bootstrap.db_path).expanduser().resolve()
         tmp_restore = dest.with_suffix(".db.restore_tmp")
@@ -624,6 +834,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                     state.db = Database(dest)
                 except Exception:
                     pass
+            state.storage_coord.resume()
             state.db.photo_stacks.start(state)
             raise HTTPException(status_code=500, detail=f"DB 복원 중 오류(원본 자동 복구됨): {exc}") from exc
 
@@ -631,6 +842,8 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         state.indexer.update_dependencies(state.db, state.bootstrap)
         state.ai_worker.update_dependencies(state.db, state.bootstrap)
         state.mount_watcher.update_db(state.db)
+        state.mobile_security.bump_catalog_epoch()
+        state.storage_coord.resume()
         state.db.photo_stacks.start(state)
         return {"ok": True, "restored_from": str(src), "rollback_backup": str(rollback_bak)}
 
@@ -827,6 +1040,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/storages/refresh", dependencies=[Depends(require_access)])
     def refresh_storages() -> dict[str, Any]:
+        state.storage_coord.resume()
         state.db.photo_stacks.start(state)
         transitions = state.mount_watcher.check_once()
         return {"transitions": transitions}
@@ -838,6 +1052,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/indexer/start", dependencies=[Depends(require_access)])
     def start_indexer(req: IndexStartReq) -> dict[str, Any]:
+        state.storage_coord.resume(storage_id=req.storage_id)
         state.db.photo_stacks.start(state)
         return state.indexer.start_scan(
             storage_id=req.storage_id,
@@ -891,19 +1106,25 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
         idx_status = state.indexer.request_safe_eject(wait_timeout=12.0)
         quiesced = bool(idx_status.get("quiesced"))
+        mobile_drained = state.storage_coord.quiesce_and_wait(
+            storage_id=target_storage_id, timeout=8.0
+        )
 
-        if not quiesced:
+        if not quiesced or not mobile_drained:
             state.db.photo_stacks.start(state)
+            state.storage_coord.resume(storage_id=target_storage_id)
             return {
                 **idx_status,
+                "quiesced": False,
                 "eject_requested": eject_volumes,
                 "ejected": [],
                 "skipped_internal": [],
                 "failed": [],
                 "safe_to_unplug": False,
                 "ai_stopped": True,
+                "mobile_drained": mobile_drained,
                 "message": (
-                    "⚠ 진행 중인 디스크 작업이 아직 종료되지 않아 안전 분리를 보류했습니다. "
+                    "⚠ 진행 중인 디스크 또는 모바일 스트림 작업이 아직 종료되지 않아 안전 분리를 보류했습니다. "
                     "잠시 후 다시 시도해 주세요."
                 ),
             }
@@ -1024,14 +1245,16 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/system/prepare-shutdown", dependencies=[Depends(require_access)])
     def prepare_shutdown() -> dict[str, Any]:
-        """Gracefully quiesce workers, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
+        """Gracefully quiesce workers, mobile reads, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
+        mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0)
         stacks_stopped = state.db.photo_stacks.stop()
         closed_streams = state.broadcaster.close_all()
         ai_stopped = state.ai_worker.stop_and_wait(timeout=5.0)
         idx_res = state.indexer.request_safe_eject(wait_timeout=6.0)
         return {
-            "ok": bool(stacks_stopped and ai_stopped and idx_res.get("quiesced", False)),
+            "ok": bool(stacks_stopped and mobile_drained and ai_stopped and idx_res.get("quiesced", False)),
             "closed_sse_streams": closed_streams,
+            "mobile_drained": mobile_drained,
             "ai_stopped": ai_stopped,
             "indexer_quiesced": bool(idx_res.get("quiesced", False)),
         }
@@ -3271,7 +3494,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return FileResponse(
             p,
             media_type="image/webp",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
     @app.get("/api/media/{media_id}/preview", dependencies=[Depends(require_access)])
@@ -3311,7 +3534,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             return FileResponse(
                 preview_path,
                 media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=86400"},
+                headers={"Cache-Control": "private, max-age=86400"},
             )
 
         if not is_online:
@@ -3345,7 +3568,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return FileResponse(
             preview_path,
             media_type="image/webp",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
     @app.get("/api/media/{media_id}/original", dependencies=[Depends(require_access)])
@@ -3383,19 +3606,15 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 headers={"Accept-Ranges": "bytes"},
             )
 
-        # HTTP Range streaming for video scrubbing
+        # HTTP Range streaming for video scrubbing (RFC 9110 including suffix ranges like bytes=-500)
         try:
-            unit, rng = range_header.split("=", 1)
-            if unit.strip().lower() != "bytes":
-                raise ValueError
-            start_s, end_s = rng.split("-", 1)
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else min(file_size - 1, start + 2 * 1024 * 1024 - 1)
-            end = min(end, file_size - 1)
-            if start > end or start >= file_size:
-                raise ValueError
+            start, end = parse_http_range(range_header, file_size)
         except ValueError:
-            raise HTTPException(status_code=416, detail="Invalid Range")
+            raise HTTPException(
+                status_code=416,
+                detail="Invalid Range",
+                headers={"Content-Range": f"bytes */{file_size}"},
+            )
 
         length = end - start + 1
 

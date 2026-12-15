@@ -12,6 +12,9 @@ import type {
   IndexerStatus,
   MediaFilter,
   MediaItem,
+  MobileAdminStatus,
+  MobilePairingCreated,
+  MobilePreset,
   PersonItem,
   SettingsPayload,
   SmartCategory,
@@ -467,5 +470,48 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ kind, target_model_id, reembed_now, download_now }),
       },
+    ),
+
+  // Mobile Gateway Admin (Mac Local Only)
+  getMobileAdminStatus: () => apiFetch<MobileAdminStatus>('/api/mobile-admin/status'),
+  setMobilePassphrase: (passphrase: string, hint = '') =>
+    apiFetch<{ ok: boolean; passphrase_configured: boolean; passphrase_hint: string }>(
+      '/api/mobile-admin/passphrase',
+      { method: 'POST', body: JSON.stringify({ passphrase, hint }) },
+    ),
+  createMobilePairing: (payload: {
+    preset: MobilePreset
+    extra_scopes?: string[]
+    label?: string
+    ttl_seconds?: number
+  }) =>
+    apiFetch<MobilePairingCreated>('/api/mobile-admin/pairings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  approveMobilePairing: (
+    pair_id: string,
+    payload?: { preset?: MobilePreset; display_name?: string },
+  ) =>
+    apiFetch<{ ok: boolean; device_id: string; display_name: string }>(
+      `/api/mobile-admin/pairings/${pair_id}/approve`,
+      { method: 'POST', body: JSON.stringify(payload || {}) },
+    ),
+  rejectMobilePairing: (pair_id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/mobile-admin/pairings/${pair_id}/reject`, {
+      method: 'POST',
+    }),
+  updateMobileDevice: (
+    device_id: string,
+    payload: { preset?: MobilePreset; scopes?: string[] },
+  ) =>
+    apiFetch<{ ok: boolean }>(`/api/mobile-admin/devices/${device_id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  revokeMobileDevice: (device_id: string) =>
+    apiFetch<{ ok: boolean; terminated_streams: number }>(
+      `/api/mobile-admin/devices/${device_id}`,
+      { method: 'DELETE' },
     ),
 }

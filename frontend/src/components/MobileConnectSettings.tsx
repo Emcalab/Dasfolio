@@ -1,0 +1,578 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  Check,
+  Copy,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { api } from '../api'
+import type { MobileAdminStatus, MobilePairingCreated, MobilePreset } from '../types'
+
+interface Props {
+  isLocalClient: boolean
+  onNotify: (msg: string) => void
+  onReloadSettings: () => void
+}
+
+const PRESET_LABEL: Record<MobilePreset, string> = {
+  owner: '소유자 (내 폰 · 전체 기능)',
+  friend_curate: '지인 (열람 + 앨범·선별)',
+  friend_readonly: '지인 (열람 전용)',
+}
+
+export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSettings }: Props) {
+  const [status, setStatus] = useState<MobileAdminStatus | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const [originInput, setOriginInput] = useState('')
+  const [portInput, setPortInput] = useState('8766')
+  const [savingGateway, setSavingGateway] = useState(false)
+
+  const [passphrase, setPassphrase] = useState('')
+  const [passHint, setPassHint] = useState('')
+  const [savingPass, setSavingPass] = useState(false)
+
+  const [pairPreset, setPairPreset] = useState<MobilePreset>('owner')
+  const [pairLabel, setPairLabel] = useState('')
+  const [allowOriginal, setAllowOriginal] = useState(false)
+  const [creatingPair, setCreatingPair] = useState(false)
+  const [activeInvite, setActiveInvite] = useState<MobilePairingCreated | null>(null)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
+
+  const loadStatus = useCallback(async (syncInputs = false) => {
+    if (!isLocalClient) return
+    setLoading(true)
+    try {
+      const data = await api.getMobileAdminStatus()
+      setStatus(data)
+      setLoadError(null)
+      if (syncInputs) {
+        setPortInput(String(data.mobile_port || 8766))
+        setOriginInput(data.mobile_tailscale_origin || data.tailscale.recommended_origin || '')
+      } else {
+        setPortInput((prev) => prev || String(data.mobile_port || 8766))
+        setOriginInput((prev) => prev || data.mobile_tailscale_origin || data.tailscale.recommended_origin || '')
+      }
+      if (data.passphrase_hint) {
+        setPassHint((prev) => prev || data.passphrase_hint)
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '상태를 불러올 수 없습니다.'
+      setLoadError(msg)
+    } finally {
+      setLoading(false)
+    }
+  }, [isLocalClient])
+
+  useEffect(() => {
+    loadStatus(true)
+  }, [loadStatus])
+
+  // Auto-refresh every 4s while there is an open invite or pending approval
+  useEffect(() => {
+    if (!isLocalClient) return
+    const hasLivePairing =
+      Boolean(activeInvite) ||
+      Boolean(status?.pairings.some((p) => p.status === 'open' || p.status === 'pending_approval'))
+    if (!hasLivePairing) return
+    const timer = window.setInterval(() => {
+      loadStatus(false)
+    }, 4000)
+    return () => window.clearInterval(timer)
+  }, [isLocalClient, activeInvite, status?.pairings, loadStatus])
+
+  if (!isLocalClient) {
+    return null
+  }
+
+  async function copyText(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedKey(key)
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800)
+    } catch {
+      onNotify('클립보드 복사에 실패했습니다.')
+    }
+  }
+
+  async function saveGateway(nextEnabled: boolean) {
+    setSavingGateway(true)
+    try {
+      const port = Number(portInput) || 8766
+      const res = await api.patchBootstrapSettings({
+        mobile_enabled: nextEnabled,
+        mobile_port: port,
+        mobile_tailscale_origin: originInput.trim(),
+      })
+      onNotify(
+        res.restart_required
+          ? '모바일 게이트웨이 설정을 저장했습니다. 메뉴바에서 서버를 재시작하면 적용됩니다.'
+          : '모바일 게이트웨이 설정을 저장했습니다.',
+      )
+      await loadStatus(true)
+      onReloadSettings()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '모바일 게이트웨이 설정 실패')
+    } finally {
+      setSavingGateway(false)
+    }
+  }
+
+  async function handleSavePassphrase() {
+    if (passphrase.trim().length < 4) {
+      onNotify('개인 비밀 암호문은 최소 4자 이상 입력해 주세요.')
+      return
+    }
+    setSavingPass(true)
+    try {
+      await api.setMobilePassphrase(passphrase.trim(), passHint.trim())
+      setPassphrase('')
+      onNotify('전화 확인용 개인 비밀 암호문을 안전하게 저장했습니다.')
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '암호문 저장 실패')
+    } finally {
+      setSavingPass(false)
+    }
+  }
+
+  async function handleCreatePairing() {
+    setCreatingPair(true)
+    try {
+      const extra_scopes = allowOriginal && pairPreset === 'owner' ? ['original:read'] : []
+      const created = await api.createMobilePairing({
+        preset: pairPreset,
+        extra_scopes,
+        label: pairLabel.trim(),
+        ttl_seconds: 120,
+      })
+      setActiveInvite(created)
+      setPairLabel('')
+      onNotify('120초 유효 1회용 페어링 코드를 발급했습니다.')
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '페어링 코드 발급 실패')
+    } finally {
+      setCreatingPair(false)
+    }
+  }
+
+  async function handleApprove(pairId: string) {
+    try {
+      const res = await api.approveMobilePairing(pairId)
+      onNotify(`'${res.display_name}' 기기를 승인했습니다.`)
+      setActiveInvite((prev) => (prev?.pair_id === pairId ? null : prev))
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '기기 승인 실패')
+    }
+  }
+
+  async function handleReject(pairId: string) {
+    try {
+      await api.rejectMobilePairing(pairId)
+      onNotify('페어링 요청을 거절했습니다.')
+      setActiveInvite((prev) => (prev?.pair_id === pairId ? null : prev))
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '페어링 거절 실패')
+    }
+  }
+
+  async function handlePresetChange(deviceId: string, preset: MobilePreset) {
+    try {
+      await api.updateMobileDevice(deviceId, { preset })
+      onNotify('기기 권한 프리셋을 변경했습니다.')
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '권한 변경 실패')
+    }
+  }
+
+  async function handleRevoke(deviceId: string, name: string) {
+    if (!window.confirm(`'${name}' 기기의 연결을 즉시 해제하고 토큰을 폐기할까요?`)) return
+    try {
+      await api.revokeMobileDevice(deviceId)
+      onNotify(`'${name}' 기기 연결을 즉시 차단했습니다.`)
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '기기 해제 실패')
+    }
+  }
+
+  const pendingApprovals = (status?.pairings || []).filter((p) => p.status === 'pending_approval')
+  const activeDevices = (status?.devices || []).filter((d) => !d.revoked_at)
+
+  return (
+    <section className="rounded-xl border border-white/[0.08] bg-[#1C1C1E]/70 p-4 space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Smartphone className="w-4 h-4 text-[#0A84FF]" />
+          <div>
+            <h2 className="text-sm font-semibold text-[#F5F5F7]">
+              모바일 앱 원격 연결 (Tailscale · 3요소 보안)
+            </h2>
+            <p className="text-[11px] text-[#8E8E93] mt-0.5">
+              공유기 포트포워딩 없이 전용 포트({status?.mobile_port ?? 8766})와 Tailscale 사설망으로만 연결합니다.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => loadStatus(true)}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-[#D1D1D6] transition"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          새로고침
+        </button>
+      </div>
+
+      {loadError && (
+        <div className="rounded-lg border border-[#FF9F0A]/40 bg-[#FF9F0A]/[0.08] px-3.5 py-2.5 text-xs text-[#FFD60A] space-y-1">
+          <div className="font-semibold">
+            모바일 관리 API에 연결할 수 없습니다 ({loadError})
+          </div>
+          <p className="text-[11px] text-[#FFE599]/90">
+            실행 중인 Dasfolio 서버가 이전 버전일 수 있습니다. Mac 메뉴바의 Dasfolio 아이콘에서 서버를 재시작(또는 앱을 종료 후 다시 실행)한 뒤 새로고침해 주세요.
+          </p>
+        </div>
+      )}
+
+      {/* 1. Gateway Toggle & Tailscale Serve */}
+      <div className="rounded-lg border border-white/[0.07] bg-[#111113]/80 p-3.5 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                status?.mobile_enabled ? 'bg-[#30D158]' : 'bg-[#636366]'
+              }`}
+            />
+            <span className="font-medium text-[#F5F5F7]">
+              전용 모바일 게이트웨이 ({status?.mobile_host ?? '127.0.0.1'}:{status?.mobile_port ?? 8766})
+            </span>
+            <span className="text-[11px] text-[#8E8E93]">
+              {status?.mobile_enabled ? '활성화됨' : '비활성 (기본값)'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={savingGateway || !status}
+            onClick={() => saveGateway(!status?.mobile_enabled)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+              status?.mobile_enabled
+                ? 'bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7]'
+                : 'bg-[#0A84FF] hover:bg-[#0071E3] text-white'
+            }`}
+          >
+            {status?.mobile_enabled ? '모바일 게이트웨이 끄기' : '모바일 게이트웨이 켜기'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          <label className="space-y-1">
+            <span className="text-[11px] text-[#8E8E93]">모바일 전용 포트 (로컬 전용)</span>
+            <input
+              type="number"
+              value={portInput}
+              onChange={(e) => setPortInput(e.target.value)}
+              className="w-full rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7] tabular-nums"
+            />
+          </label>
+          <label className="space-y-1 md:col-span-2">
+            <span className="text-[11px] text-[#8E8E93]">Tailscale HTTPS 주소 (`*.ts.net`)</span>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={originInput}
+                onChange={(e) => setOriginInput(e.target.value)}
+                placeholder="https://my-mac.tailnet.ts.net"
+                className="flex-1 rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+              />
+              <button
+                type="button"
+                disabled={savingGateway || !status}
+                onClick={() => saveGateway(Boolean(status?.mobile_enabled))}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] shrink-0"
+              >
+                주소 저장
+              </button>
+            </div>
+          </label>
+        </div>
+
+        {status?.tailscale && (
+          <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-[#AEAEB2]">
+                Tailscale 상태:{' '}
+                <strong className={status.tailscale.connected ? 'text-[#30D158]' : 'text-[#FF9F0A]'}>
+                  {status.tailscale.connected
+                    ? `연결됨 (${status.tailscale.dns_name || 'tailnet'})`
+                    : status.tailscale.installed
+                      ? '설치됨 (로그인/연결 필요)'
+                      : '미설치'}
+                </strong>
+              </span>
+              <span className="text-[#8E8E93]">공개 Funnel 금지 · 사설 Tailnet/Node Sharing 전용</span>
+            </div>
+            <div className="flex items-center gap-2 rounded-lg bg-black/40 border border-white/[0.07] px-2.5 py-1.5 font-mono text-[11px] text-[#D1D1D6]">
+              <code className="flex-1 truncate">{status.tailscale.serve_command}</code>
+              <button
+                type="button"
+                onClick={() => copyText('ts_cmd', status.tailscale.serve_command)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.07] hover:bg-white/[0.13] text-[#F5F5F7] shrink-0"
+              >
+                {copiedKey === 'ts_cmd' ? <Check className="w-3 h-3 text-[#30D158]" /> : <Copy className="w-3 h-3" />}
+                복사
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 2. Personal Out-of-Band Passphrase */}
+      <div className="rounded-lg border border-white/[0.07] bg-[#111113]/80 p-3.5 space-y-2.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-medium text-[#F5F5F7]">
+            <KeyRound className="w-3.5 h-3.5 text-[#FF9F0A]" />
+            <span>전화 확인용 개인 비밀 암호문 (필수 2차 인증)</span>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+              status?.passphrase_configured
+                ? 'bg-[#30D158]/15 text-[#30D158]'
+                : 'bg-[#FF9F0A]/15 text-[#FF9F0A]'
+            }`}
+          >
+            {status?.passphrase_configured ? '설정 완료' : '미설정 (초대 불가)'}
+          </span>
+        </div>
+        <p className="text-[11px] text-[#8E8E93]">
+          새 기기를 연결할 때 일회용 코드 외에 소유자에게 직접 전화해서 물어봐야만 알 수 있는 암호문을 함께 검증합니다.
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+          <input
+            type="password"
+            value={passphrase}
+            onChange={(e) => setPassphrase(e.target.value)}
+            placeholder={status?.passphrase_configured ? '새 개인 암호문으로 변경…' : '개인 비밀 암호문 (4자 이상)'}
+            className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+          />
+          <input
+            type="text"
+            value={passHint}
+            onChange={(e) => setPassHint(e.target.value)}
+            placeholder="질문 힌트 (예: 우리 강아지 이름 · 답 적지 마세요)"
+            className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+          />
+          <button
+            type="button"
+            disabled={savingPass || passphrase.trim().length < 4}
+            onClick={handleSavePassphrase}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-40 text-white font-medium transition"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            {savingPass ? '저장 중…' : status?.passphrase_configured ? '암호문 변경' : '암호문 저장'}
+          </button>
+        </div>
+      </div>
+
+      {/* 3. Pending Approvals (6-digit SAS verification) */}
+      {pendingApprovals.length > 0 && (
+        <div className="rounded-lg border border-[#FF9F0A]/40 bg-[#FF9F0A]/[0.08] p-3.5 space-y-3 text-xs">
+          <div className="flex items-center gap-2 text-[#FFD60A] font-semibold">
+            <ShieldAlert className="w-4 h-4" />
+            <span>승인 대기 중인 새 기기 ({pendingApprovals.length}) — 전화로 6자리 번호를 대조하세요</span>
+          </div>
+          <div className="space-y-2">
+            {pendingApprovals.map((p) => (
+              <div
+                key={p.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#111113]/90 border border-white/[0.09] p-3"
+              >
+                <div className="space-y-0.5">
+                  <div className="font-medium text-[#F5F5F7]">
+                    {p.device_name || p.label || '새 모바일 기기'}{' '}
+                    <span className="text-[11px] text-[#8E8E93]">({p.platform || 'unknown'})</span>
+                  </div>
+                  <div className="text-[11px] text-[#AEAEB2]">
+                    권한: {PRESET_LABEL[p.preset]}
+                  </div>
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="px-3 py-1 rounded-lg bg-[#0A84FF]/15 border border-[#0A84FF]/40 font-mono text-base font-bold tracking-widest text-[#64D2FF] tabular-nums">
+                    {p.sas_code}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleApprove(p.id)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#30D158] hover:bg-[#28B84C] text-black font-semibold transition"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    승인
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleReject(p.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-red-500/20 text-[#D1D1D6] hover:text-red-300 transition"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    거절
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 4. Create One-Time Pairing Invite */}
+      <div className="rounded-lg border border-white/[0.07] bg-[#111113]/80 p-3.5 space-y-3 text-xs">
+        <div className="font-medium text-[#F5F5F7]">새 기기 초대 발급 (120초 만료 · 1회용)</div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+          <select
+            value={pairPreset}
+            onChange={(e) => setPairPreset(e.target.value as MobilePreset)}
+            className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+          >
+            <option value="owner">{PRESET_LABEL.owner}</option>
+            <option value="friend_curate">{PRESET_LABEL.friend_curate}</option>
+            <option value="friend_readonly">{PRESET_LABEL.friend_readonly}</option>
+          </select>
+          <input
+            type="text"
+            value={pairLabel}
+            onChange={(e) => setPairLabel(e.target.value)}
+            placeholder="기기 별칭 (예: 내 iPhone, 가족 iPad)"
+            className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+          />
+          <button
+            type="button"
+            disabled={creatingPair || !status?.passphrase_configured}
+            onClick={handleCreatePairing}
+            className="px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-40 text-white font-medium transition"
+          >
+            {creatingPair ? '발급 중…' : '일회용 초대 코드 발급'}
+          </button>
+        </div>
+
+        {status && !status.passphrase_configured && (
+          <p className="text-[11px] text-[#FF9F0A]">
+            먼저 위의 &lsquo;전화 확인용 개인 비밀 암호문&rsquo;을 저장해야 일회용 초대 코드를 발급할 수 있습니다.
+          </p>
+        )}
+
+        {pairPreset === 'owner' && (
+          <label className="inline-flex items-center gap-2 text-[11px] text-[#AEAEB2] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={allowOriginal}
+              onChange={(e) => setAllowOriginal(e.target.checked)}
+              className="accent-[#0A84FF]"
+            />
+            원본 RAW/JPG 다운로드 권한(`original:read`) 함께 허용
+          </label>
+        )}
+
+        {activeInvite && (
+          <div className="rounded-lg border border-[#0A84FF]/35 bg-[#0A84FF]/[0.07] p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[11px] text-[#8E8E93]">전화 전달용 일회용 코드 (120초 유효)</div>
+                <div className="font-mono text-lg font-bold tracking-[0.2em] text-[#F5F5F7] mt-0.5 tabular-nums">
+                  {activeInvite.code}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => copyText('pair_code', activeInvite.code)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7]"
+                >
+                  {copiedKey === 'pair_code' ? <Check className="w-3.5 h-3.5 text-[#30D158]" /> : <Copy className="w-3.5 h-3.5" />}
+                  코드 복사
+                </button>
+                <button
+                  type="button"
+                  onClick={() => copyText('pair_json', JSON.stringify(activeInvite.qr_payload))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7]"
+                >
+                  {copiedKey === 'pair_json' ? <Check className="w-3.5 h-3.5 text-[#30D158]" /> : <Copy className="w-3.5 h-3.5" />}
+                  전체 초대 페이로드 복사
+                </button>
+              </div>
+            </div>
+            <div className="text-[11px] text-[#AEAEB2]">
+              상대방이 모바일 앱에 이 코드와 개인 비밀 암호문을 입력하면 위 <strong>승인 대기</strong> 영역에 6자리 확인 번호가 나타납니다.
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 5. Connected Devices */}
+      <div className="space-y-2 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="font-medium text-[#F5F5F7] inline-flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#30D158]" />
+            연결된 모바일 기기 ({activeDevices.length})
+          </span>
+          <span className="text-[11px] text-[#636366] tabular-nums">
+            카탈로그 에포크 #{status?.catalog_epoch ?? 1} · 활성 스트림 {status?.active_mobile_reads ?? 0}
+          </span>
+        </div>
+
+        {activeDevices.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-white/[0.08] p-4 text-center text-[11px] text-[#636366]">
+            아직 승인된 모바일 기기가 없습니다.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {activeDevices.map((dev) => (
+              <div
+                key={dev.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#111113]/80 px-3 py-2.5"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-medium text-[#F5F5F7] truncate">
+                    {dev.display_name}{' '}
+                    <span className="text-[11px] text-[#8E8E93] font-normal">({dev.platform})</span>
+                  </div>
+                  <div className="text-[11px] text-[#636366] tabular-nums">
+                    마지막 접속: {dev.last_seen_at ? new Date(dev.last_seen_at).toLocaleString('ko-KR') : '-'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={dev.preset}
+                    onChange={(e) => handlePresetChange(dev.id, e.target.value as MobilePreset)}
+                    className="rounded-md bg-[#1C1C1E] border border-white/[0.09] px-2 py-1 text-[11px] text-[#F5F5F7]"
+                  >
+                    <option value="owner">소유자</option>
+                    <option value="friend_curate">지인 (편집)</option>
+                    <option value="friend_readonly">지인 (열람)</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleRevoke(dev.id, dev.display_name)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-500/15 hover:bg-red-500/25 text-red-300 text-[11px] transition"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    연결 해제
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
