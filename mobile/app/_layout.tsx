@@ -1,0 +1,247 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { AppState, AppStateStatus, Pressable, StyleSheet, Text, View } from 'react-native'
+import { Stack, useRouter, useSegments } from 'expo-router'
+import { StatusBar } from 'expo-status-bar'
+import { GestureHandlerRootView } from 'react-native-gesture-handler'
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import * as ScreenCapture from 'expo-screen-capture'
+import { Lock, ShieldCheck } from 'lucide-react-native'
+import { ThemeProvider, useTheme } from '@/theme/ThemeProvider'
+import { useSessionStore } from '@/store/sessionStore'
+import { authenticateDeviceOwner, getBiometricCapability } from '@/security/biometricGate'
+import { RADII, SPACING } from '@/theme/tokens'
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 30_000,
+      retry: 1,
+    },
+  },
+})
+
+function BiometricLockOverlay() {
+  const { colors } = useTheme()
+  const prefs = useSessionStore((s) => s.prefs)
+  const setUnlocked = useSessionStore((s) => s.setUnlocked)
+  const [label, setLabel] = useState('생체 인증')
+  const [failed, setFailed] = useState(false)
+
+  const triggerUnlock = async () => {
+    setFailed(false)
+    const ok = await authenticateDeviceOwner(prefs.strictBiometricOnly)
+    if (ok) {
+      setUnlocked()
+    } else {
+      setFailed(true)
+    }
+  }
+
+  useEffect(() => {
+    void getBiometricCapability().then((cap) => setLabel(cap.label))
+    void triggerUnlock()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  return (
+    <SafeAreaView style={[styles.lockRoot, { backgroundColor: colors.bg }]}>
+      <View style={styles.lockInner}>
+        <View style={[styles.lockIcon, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderStrong }]}>
+          <Lock size={24} color={colors.text} />
+        </View>
+        <Text style={[styles.lockTitle, { color: colors.text }]}>Dasfolio 잠김</Text>
+        <Text style={[styles.lockSub, { color: colors.textSecondary }]}>
+          보관함을 열려면 {label}으로 본인 확인을 진행하세요.
+        </Text>
+        {failed ? (
+          <Text style={[styles.lockError, { color: colors.danger }]}>
+            인증이 취소되었거나 실패했습니다.
+          </Text>
+        ) : null}
+        <Pressable
+          onPress={triggerUnlock}
+          style={[styles.unlockBtn, { backgroundColor: colors.text }]}
+        >
+          <ShieldCheck size={16} color={colors.bg} />
+          <Text style={[styles.unlockBtnText, { color: colors.bg }]}>{label}으로 잠금 해제</Text>
+        </Pressable>
+      </View>
+    </SafeAreaView>
+  )
+}
+
+function RootNavigator() {
+  const { colors } = useTheme()
+  const router = useRouter()
+  const segments = useSegments()
+  const phase = useSessionStore((s) => s.phase)
+  const hydrate = useSessionStore((s) => s.hydrate)
+  const lockNow = useSessionStore((s) => s.lockNow)
+  const refreshSessionMeta = useSessionStore((s) => s.refreshSessionMeta)
+  const [privacyShield, setPrivacyShield] = useState(false)
+  const appStateRef = useRef<AppStateStatus>((AppState.currentState || 'active') as AppStateStatus)
+
+  useEffect(() => {
+    void hydrate()
+  }, [hydrate])
+
+  useEffect(() => {
+    void ScreenCapture.preventScreenCaptureAsync().catch(() => undefined)
+    return () => {
+      void ScreenCapture.allowScreenCaptureAsync().catch(() => undefined)
+    }
+  }, [])
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      if (nextState === 'inactive' || nextState === 'background') {
+        setPrivacyShield(true)
+        if (nextState === 'background') {
+          lockNow()
+        }
+      } else if (nextState === 'active') {
+        setPrivacyShield(false)
+        if (appStateRef.current !== 'active') {
+          void refreshSessionMeta()
+        }
+      }
+      appStateRef.current = nextState
+    })
+    return () => sub.remove()
+  }, [lockNow, refreshSessionMeta])
+
+  useEffect(() => {
+    if (phase === 'booting') return
+    const inPair = segments[0] === 'pair'
+    if (phase === 'unpaired' && !inPair) {
+      router.replace('/pair')
+    } else if (phase === 'ready' && inPair) {
+      router.replace('/(tabs)')
+    }
+  }, [phase, segments, router])
+
+  useEffect(() => {
+    if (phase === 'ready') {
+      void refreshSessionMeta()
+    }
+  }, [phase, refreshSessionMeta])
+
+  return (
+    <View style={[styles.root, { backgroundColor: colors.bg }]}>
+      <StatusBar style={colors.mode === 'dark' ? 'light' : 'dark'} />
+      {phase === 'booting' ? (
+        <View style={[styles.booting, { backgroundColor: colors.bg }]} />
+      ) : phase === 'locked' ? (
+        <BiometricLockOverlay />
+      ) : (
+        <Stack
+          screenOptions={{
+            headerShown: false,
+            gestureEnabled: true,
+            animation: 'default',
+            contentStyle: { backgroundColor: colors.bg },
+          }}
+        >
+          <Stack.Screen name="(tabs)" options={{ gestureEnabled: false }} />
+          <Stack.Screen name="pair" options={{ gestureEnabled: false }} />
+          <Stack.Screen name="collection" options={{ gestureEnabled: true }} />
+          <Stack.Screen name="viewer/[id]" options={{ gestureEnabled: true }} />
+        </Stack>
+      )}
+      {privacyShield ? (
+        <View style={[styles.privacyCover, { backgroundColor: colors.bg }]}>
+          <Lock size={28} color={colors.textMuted} />
+        </View>
+      ) : null}
+    </View>
+  )
+}
+
+export default function RootLayout() {
+  const prefs = useSessionStore((s) => s.prefs)
+  const updatePrefs = useSessionStore((s) => s.updatePrefs)
+
+  return (
+    <GestureHandlerRootView style={styles.root}>
+      <SafeAreaProvider>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider
+            preference={prefs.themePreference}
+            onChangePreference={(themePreference) => {
+              void updatePrefs({ themePreference })
+            }}
+          >
+            <RootNavigator />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
+  )
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
+  booting: {
+    flex: 1,
+  },
+  lockRoot: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: SPACING.xl,
+  },
+  lockInner: {
+    width: '100%',
+    maxWidth: 320,
+    alignItems: 'center',
+    gap: SPACING.md,
+  },
+  lockIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SPACING.xs,
+  },
+  lockTitle: {
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+  },
+  lockSub: {
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 19,
+  },
+  lockError: {
+    fontSize: 12,
+  },
+  unlockBtn: {
+    marginTop: SPACING.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 18,
+    paddingVertical: 12,
+    borderRadius: RADII.pill,
+  },
+  unlockBtnText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  privacyCover: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 999,
+  },
+})

@@ -1,0 +1,589 @@
+import React, { useMemo, useState } from 'react'
+import {
+  ActivityIndicator,
+  Alert,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  useWindowDimensions,
+  View,
+} from 'react-native'
+import { SafeAreaView } from 'react-native-safe-area-context'
+import { useRouter } from 'expo-router'
+import { FlashList } from '@shopify/flash-list'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import * as Haptics from 'expo-haptics'
+import {
+  Calendar,
+  CheckSquare,
+  Flag,
+  FolderPlus,
+  Heart,
+  Layers,
+  X,
+} from 'lucide-react-native'
+import type { MobileFilter, MobileMediaItem } from '@contracts/types'
+import { mobileApi } from '@/api/client'
+import { MediaTile } from '@/components/MediaTile'
+import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
+import { useSessionStore } from '@/store/sessionStore'
+import { useViewerStore } from '@/store/viewerStore'
+import { useTheme } from '@/theme/ThemeProvider'
+import { RADII, SPACING, TABULAR_NUMS } from '@/theme/tokens'
+
+const PAGE_SIZE = 90
+
+export default function TimelineScreen() {
+  const { colors } = useTheme()
+  const { width } = useWindowDimensions()
+  const router = useRouter()
+  const queryClient = useQueryClient()
+
+  const prefs = useSessionStore((s) => s.prefs)
+  const updatePrefs = useSessionStore((s) => s.updatePrefs)
+  const hasScope = useSessionStore((s) => s.hasScope)
+  const setViewerIds = useViewerStore((s) => s.setIds)
+
+  const [selectedYear, setSelectedYear] = useState<number | undefined>(undefined)
+  const [selectedMonth, setSelectedMonth] = useState<number | undefined>(undefined)
+  const [mediaType, setMediaType] = useState<'photo' | 'raw' | 'video' | undefined>(undefined)
+  const [stackSimilar, setStackSimilar] = useState(true)
+  const [onlyFavorite, setOnlyFavorite] = useState(false)
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest')
+  const [yearModalOpen, setYearModalOpen] = useState(false)
+
+  const [selectionMode, setSelectionMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const [albumModalOpen, setAlbumModalOpen] = useState(false)
+  const [newAlbumName, setNewAlbumName] = useState('')
+  const [smartModalOpen, setSmartModalOpen] = useState(false)
+  const [smartName, setSmartName] = useState('')
+
+  const canCurate = hasScope('curate:write')
+  const columns = prefs.gridColumns
+  const tileSize = Math.floor((width - SPACING.gridGap * (columns - 1)) / columns)
+
+  const activeFilter = useMemo<MobileFilter>(() => {
+    const f: MobileFilter = { stack_pairs: prefs.stackRawJpg, sort: sortOrder }
+    if (selectedYear) f.year = selectedYear
+    if (selectedMonth) f.month = selectedMonth
+    if (mediaType) f.media_type = mediaType
+    if (onlyFavorite) f.favorite = true
+    return f
+  }, [prefs.stackRawJpg, sortOrder, selectedYear, selectedMonth, mediaType, onlyFavorite])
+
+  const bucketsQuery = useQuery({
+    queryKey: ['mobile-buckets'],
+    queryFn: () => mobileApi.getTimelineBuckets(),
+  })
+
+  const albumsQuery = useQuery({
+    queryKey: ['mobile-albums'],
+    queryFn: () => mobileApi.listAlbums(),
+    enabled: albumModalOpen,
+  })
+
+  const mediaQuery = useInfiniteQuery({
+    queryKey: ['mobile-timeline', activeFilter, stackSimilar],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => mobileApi.queryMedia(activeFilter, PAGE_SIZE, pageParam, stackSimilar),
+    getNextPageParam: (lastPage, allPages) => {
+      const loaded = allPages.reduce((sum, p) => sum + p.items.length, 0)
+      return loaded < lastPage.total ? loaded : undefined
+    },
+  })
+
+  const items = useMemo<MobileMediaItem[]>(
+    () => mediaQuery.data?.pages.flatMap((p) => p.items) ?? [],
+    [mediaQuery.data],
+  )
+  const totalCount = mediaQuery.data?.pages[0]?.total ?? 0
+
+  const years = useMemo(() => {
+    const map = new Map<number, number>()
+    for (const b of bucketsQuery.data?.buckets ?? []) {
+      map.set(b.year, (map.get(b.year) ?? 0) + b.count)
+    }
+    return Array.from(map.entries()).sort((a, b) => b[0] - a[0])
+  }, [bucketsQuery.data])
+
+  function toggleSelect(id: number) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      if (next.size === 0) setSelectionMode(false)
+      return next
+    })
+  }
+
+  function handleTilePress(item: MobileMediaItem) {
+    if (selectionMode) {
+      toggleSelect(item.id)
+      return
+    }
+    setViewerIds(items.map((x) => x.id))
+    router.push(`/viewer/${item.id}`)
+  }
+
+  function handleTileLongPress(item: MobileMediaItem) {
+    if (!canCurate) return
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+    setSelectionMode(true)
+    setSelectedIds((prev) => new Set(prev).add(item.id))
+  }
+
+  async function runBatch(payload: Parameters<typeof mobileApi.batchMedia>[0], label: string) {
+    try {
+      await mobileApi.batchMedia(payload)
+      setSelectionMode(false)
+      setSelectedIds(new Set())
+      await queryClient.invalidateQueries({ queryKey: ['mobile-timeline'] })
+      Alert.alert('완료', label)
+    } catch (e) {
+      Alert.alert('실패', e instanceof Error ? e.message : '일괄 작업에 실패했습니다.')
+    }
+  }
+
+  async function handleSaveToNewAlbum() {
+    const clean = newAlbumName.trim()
+    if (!clean) return
+    try {
+      await mobileApi.saveAlbumFromFilter({
+        mode: 'create',
+        name: clean,
+        media_ids: selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : null,
+        filter: selectionMode && selectedIds.size > 0 ? undefined : activeFilter,
+      })
+      setNewAlbumName('')
+      setAlbumModalOpen(false)
+      setSelectionMode(false)
+      setSelectedIds(new Set())
+      await queryClient.invalidateQueries({ queryKey: ['mobile-albums'] })
+      Alert.alert('저장 완료', `'${clean}' 앨범에 저장했습니다.`)
+    } catch (e) {
+      Alert.alert('실패', e instanceof Error ? e.message : '앨범 저장에 실패했습니다.')
+    }
+  }
+
+  async function handleAppendToAlbum(albumId: number, albumName: string) {
+    try {
+      await mobileApi.saveAlbumFromFilter({
+        mode: 'append',
+        album_id: albumId,
+        media_ids: selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : null,
+        filter: selectionMode && selectedIds.size > 0 ? undefined : activeFilter,
+      })
+      setAlbumModalOpen(false)
+      setSelectionMode(false)
+      setSelectedIds(new Set())
+      await queryClient.invalidateQueries({ queryKey: ['mobile-albums'] })
+      Alert.alert('추가 완료', `'${albumName}' 앨범에 추가했습니다.`)
+    } catch (e) {
+      Alert.alert('실패', e instanceof Error ? e.message : '앨범 추가에 실패했습니다.')
+    }
+  }
+
+  async function handleSaveSmartCategory() {
+    const clean = smartName.trim()
+    if (!clean) return
+    try {
+      await mobileApi.createSmartCategory(clean, activeFilter)
+      setSmartName('')
+      setSmartModalOpen(false)
+      await queryClient.invalidateQueries({ queryKey: ['mobile-smart-categories'] })
+      Alert.alert('저장 완료', `'${clean}' 스마트 필터를 저장했습니다.`)
+    } catch (e) {
+      Alert.alert('실패', e instanceof Error ? e.message : '스마트 필터 저장 실패')
+    }
+  }
+
+  return (
+    <SafeAreaView style={[styles.root, { backgroundColor: colors.bg }]} edges={['top']}>
+      <ScreenHeader
+        title={selectionMode ? `${selectedIds.size}장 선택됨` : '사진'}
+        subtitle={
+          selectionMode
+            ? '하단 바에서 일괄 작업 적용'
+            : `${totalCount.toLocaleString('ko-KR')}개 항목${selectedYear ? ` · ${selectedYear}년` : ''}`
+        }
+        right={
+          selectionMode ? (
+            <Pressable
+              onPress={() => {
+                setSelectionMode(false)
+                setSelectedIds(new Set())
+              }}
+              style={[styles.iconBtn, { backgroundColor: colors.surfaceElevated }]}
+            >
+              <X size={16} color={colors.text} />
+            </Pressable>
+          ) : (
+            <>
+              <Pressable
+                onPress={() => setYearModalOpen(true)}
+                style={[
+                  styles.iconBtn,
+                  { backgroundColor: selectedYear ? colors.text : colors.surfaceElevated },
+                ]}
+              >
+                <Calendar size={16} color={selectedYear ? colors.bg : colors.text} />
+              </Pressable>
+              {canCurate ? (
+                <Pressable
+                  onPress={() => setSelectionMode(true)}
+                  style={[styles.iconBtn, { backgroundColor: colors.surfaceElevated }]}
+                >
+                  <CheckSquare size={16} color={colors.text} />
+                </Pressable>
+              ) : null}
+            </>
+          )
+        }
+      />
+
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterBar}
+        style={[styles.filterBarWrap, { borderBottomColor: colors.border }]}
+      >
+        <FilterPill
+          label={sortOrder === 'oldest' ? '오래된순 ↑' : '최신순 ↓'}
+          active={sortOrder === 'oldest'}
+          onPress={() => setSortOrder((prev) => (prev === 'newest' ? 'oldest' : 'newest'))}
+        />
+        <FilterPill label="비슷한 사진 묶기" active={stackSimilar}
+          onPress={() => {
+            setSelectedIds(new Set())
+            setStackSimilar((value) => !value)
+          }} />
+        <FilterPill label="전체" active={!mediaType} onPress={() => setMediaType(undefined)} />
+        <FilterPill label="사진" active={mediaType === 'photo'} onPress={() => setMediaType('photo')} />
+        <FilterPill label="RAW" active={mediaType === 'raw'} onPress={() => setMediaType('raw')} />
+        <FilterPill label="동영상" active={mediaType === 'video'} onPress={() => setMediaType('video')} />
+        <FilterPill
+          label="즐겨찾기"
+          active={onlyFavorite}
+          onPress={() => setOnlyFavorite((v) => !v)}
+        />
+        <FilterPill
+          label="RAW+JPG 묶기"
+          active={prefs.stackRawJpg}
+          onPress={() => void updatePrefs({ stackRawJpg: !prefs.stackRawJpg })}
+        />
+        {canCurate && (selectedYear || mediaType || onlyFavorite) ? (
+          <>
+            <FilterPill label="앨범 저장" onPress={() => setAlbumModalOpen(true)} />
+            <FilterPill label="스마트 필터 저장" onPress={() => setSmartModalOpen(true)} />
+          </>
+        ) : null}
+      </ScrollView>
+
+      {mediaQuery.isLoading ? (
+        <View style={styles.center}>
+          <ActivityIndicator color={colors.textMuted} />
+        </View>
+      ) : items.length === 0 ? (
+        <EmptyState
+          title="표시할 사진이 없습니다"
+          subtitle="필터를 초기화하거나 Mac에서 DAS 연결 상태를 확인해 주세요."
+          actionLabel={selectedYear || mediaType || onlyFavorite ? '필터 초기화' : '새로고침'}
+          onAction={() => {
+            setSelectedYear(undefined)
+            setSelectedMonth(undefined)
+            setMediaType(undefined)
+            setOnlyFavorite(false)
+            void mediaQuery.refetch()
+          }}
+        />
+      ) : (
+        <FlashList
+          data={items}
+          numColumns={columns}
+          key={columns}
+          keyExtractor={(item) => String(item.id)}
+          refreshing={mediaQuery.isRefetching && !mediaQuery.isFetchingNextPage}
+          onRefresh={() => void mediaQuery.refetch()}
+          onEndReached={() => {
+            if (mediaQuery.hasNextPage && !mediaQuery.isFetchingNextPage) {
+              void mediaQuery.fetchNextPage()
+            }
+          }}
+          onEndReachedThreshold={0.5}
+          ItemSeparatorComponent={() => <View style={{ height: SPACING.gridGap }} />}
+          renderItem={({ item, index }) => (
+            <View style={{ marginRight: (index + 1) % columns === 0 ? 0 : SPACING.gridGap }}>
+              <MediaTile
+                item={item}
+                size={tileSize}
+                selectionMode={selectionMode}
+                selected={selectedIds.has(item.id)}
+                onPress={() => handleTilePress(item)}
+                onLongPress={() => handleTileLongPress(item)}
+              />
+            </View>
+          )}
+          ListFooterComponent={
+            mediaQuery.isFetchingNextPage ? (
+              <View style={styles.footerLoader}>
+                <ActivityIndicator size="small" color={colors.textMuted} />
+              </View>
+            ) : (
+              <View style={{ height: selectionMode ? 84 : 24 }} />
+            )
+          }
+        />
+      )}
+
+      {selectionMode && selectedIds.size > 0 && canCurate ? (
+        <View
+          style={[
+            styles.batchBar,
+            { backgroundColor: colors.surfaceElevated, borderColor: colors.borderStrong },
+          ]}
+        >
+          <Pressable
+            onPress={() =>
+              void runBatch(
+                { media_ids: Array.from(selectedIds), favorite: true },
+                `${selectedIds.size}장을 즐겨찾기에 추가했습니다.`,
+              )
+            }
+            style={styles.batchBtn}
+          >
+            <Heart size={16} color={colors.text} />
+            <Text style={[styles.batchLabel, { color: colors.text }]}>즐겨찾기</Text>
+          </Pressable>
+          <Pressable
+            onPress={() =>
+              void runBatch(
+                { media_ids: Array.from(selectedIds), pick_flag: 'pick' },
+                `${selectedIds.size}장을 선별(Pick) 표시했습니다.`,
+              )
+            }
+            style={styles.batchBtn}
+          >
+            <Flag size={16} color={colors.positive} />
+            <Text style={[styles.batchLabel, { color: colors.text }]}>선별</Text>
+          </Pressable>
+          <Pressable onPress={() => setAlbumModalOpen(true)} style={styles.batchBtn}>
+            <FolderPlus size={16} color={colors.text} />
+            <Text style={[styles.batchLabel, { color: colors.text }]}>앨범</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Year Quick Jump Modal */}
+      <Modal visible={yearModalOpen} transparent animationType="fade" onRequestClose={() => setYearModalOpen(false)}>
+        <Pressable style={[styles.modalScrim, { backgroundColor: colors.scrim }]} onPress={() => setYearModalOpen(false)}>
+          <View style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}>
+            <Text style={[styles.modalTitle, { color: colors.text }]}>연도별 바로가기</Text>
+            <ScrollView style={{ maxHeight: 320 }}>
+              <Pressable
+                onPress={() => {
+                  setSelectedYear(undefined)
+                  setSelectedMonth(undefined)
+                  setYearModalOpen(false)
+                }}
+                style={[styles.yearRow, { borderBottomColor: colors.border }]}
+              >
+                <Text style={[styles.yearLabel, { color: !selectedYear ? colors.accent : colors.text }]}>전체 연도</Text>
+                <Text style={[styles.yearCount, TABULAR_NUMS, { color: colors.textMuted }]}>{totalCount}</Text>
+              </Pressable>
+              {years.map(([yr, cnt]) => (
+                <Pressable
+                  key={yr}
+                  onPress={() => {
+                    setSelectedYear(yr)
+                    setSelectedMonth(undefined)
+                    setYearModalOpen(false)
+                  }}
+                  style={[styles.yearRow, { borderBottomColor: colors.border }]}
+                >
+                  <Text style={[styles.yearLabel, TABULAR_NUMS, { color: selectedYear === yr ? colors.accent : colors.text }]}>
+                    {yr}년
+                  </Text>
+                  <Text style={[styles.yearCount, TABULAR_NUMS, { color: colors.textMuted }]}>
+                    {cnt.toLocaleString('ko-KR')}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          </View>
+        </Pressable>
+      </Modal>
+
+      {/* Save to Album Modal */}
+      <Modal visible={albumModalOpen} transparent animationType="fade" onRequestClose={() => setAlbumModalOpen(false)}>
+        <Pressable style={[styles.modalScrim, { backgroundColor: colors.scrim }]} onPress={() => setAlbumModalOpen(false)}>
+          <Pressable style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}>
+            <Text style={[styles.modalTitle, { color: colors.text }]}>앨범에 저장</Text>
+            <View style={styles.inlineRow}>
+              <TextInput
+                value={newAlbumName}
+                onChangeText={setNewAlbumName}
+                placeholder="새 앨범 이름"
+                placeholderTextColor={colors.textMuted}
+                style={[
+                  styles.modalInput,
+                  { backgroundColor: colors.surfaceElevated, borderColor: colors.border, color: colors.text },
+                ]}
+              />
+              <Pressable onPress={handleSaveToNewAlbum} style={[styles.modalBtn, { backgroundColor: colors.text }]}>
+                <Text style={[styles.modalBtnText, { color: colors.bg }]}>생성</Text>
+              </Pressable>
+            </View>
+            <ScrollView style={{ maxHeight: 220 }}>
+              {(albumsQuery.data?.albums ?? []).map((alb) => (
+                <Pressable
+                  key={alb.id}
+                  onPress={() => void handleAppendToAlbum(alb.id, alb.name)}
+                  style={[styles.yearRow, { borderBottomColor: colors.border }]}
+                >
+                  <Text style={[styles.yearLabel, { color: colors.text }]}>{alb.name}</Text>
+                  <Text style={[styles.yearCount, TABULAR_NUMS, { color: colors.textMuted }]}>
+                    {alb.media_count}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* Save Smart Category Modal */}
+      <Modal visible={smartModalOpen} transparent animationType="fade" onRequestClose={() => setSmartModalOpen(false)}>
+        <Pressable style={[styles.modalScrim, { backgroundColor: colors.scrim }]} onPress={() => setSmartModalOpen(false)}>
+          <Pressable style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}>
+            <View style={styles.inlineRow}>
+              <Layers size={16} color={colors.text} />
+              <Text style={[styles.modalTitle, { color: colors.text }]}>스마트 필터 저장</Text>
+            </View>
+            <TextInput
+              value={smartName}
+              onChangeText={setSmartName}
+              placeholder="예: 2025년 즐겨찾기 RAW"
+              placeholderTextColor={colors.textMuted}
+              style={[
+                styles.modalInput,
+                { backgroundColor: colors.surfaceElevated, borderColor: colors.border, color: colors.text },
+              ]}
+            />
+            <Pressable onPress={handleSaveSmartCategory} style={[styles.modalBtn, { backgroundColor: colors.text }]}>
+              <Text style={[styles.modalBtnText, { color: colors.bg }]}>저장</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </SafeAreaView>
+  )
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1 },
+  iconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterBarWrap: {
+    flexGrow: 0,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  filterBar: {
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.sm,
+    gap: SPACING.sm,
+    alignItems: 'center',
+  },
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  footerLoader: {
+    paddingVertical: 20,
+    alignItems: 'center',
+  },
+  batchBar: {
+    position: 'absolute',
+    bottom: 14,
+    left: 16,
+    right: 16,
+    borderRadius: RADII.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  batchBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  batchLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  modalScrim: {
+    flex: 1,
+    justifyContent: 'center',
+    padding: SPACING.xl,
+  },
+  modalCard: {
+    borderRadius: RADII.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: SPACING.lg,
+    gap: SPACING.md,
+  },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  yearRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  yearLabel: {
+    fontSize: 14,
+    fontWeight: '500',
+  },
+  yearCount: {
+    fontSize: 13,
+  },
+  inlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  modalInput: {
+    flex: 1,
+    borderRadius: RADII.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+  },
+  modalBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+  },
+  modalBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+})
