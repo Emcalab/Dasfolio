@@ -517,9 +517,13 @@ export function PeopleAIView({
                         </button>
                         <button
                           disabled={pending}
-                          onClick={() => handleReviewAction(fid, 'ignore')}
+                          onClick={() => queueFace(fid, 'ignore', async () => {
+                            const { processed, skipped } = await api.ignoreFaceProposal(prop.face_ids)
+                            onNotify(`유사 얼굴 ${processed}건 무시 완료` +
+                              (skipped ? ` · 상태가 바뀐 ${skipped}건 제외` : ''))
+                          })}
                           className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[#98989D] hover:text-white text-xs"
-                          title="무시"
+                          title={`유사 얼굴 ${prop.count}건 전체 무시`}
                         >
                           {job?.action === 'ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
                         </button>
