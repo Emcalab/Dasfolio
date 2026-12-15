@@ -62,6 +62,11 @@ class BootstrapConfig(BaseModel):
     owner_token_hash: str | None = None
     app_window_mode: Literal["browser", "webview"] = "browser"
     auto_open_browser: bool = True
+    # Dedicated loopback-only mobile API listener (exposed strictly via Tailscale Serve)
+    mobile_enabled: bool = False
+    mobile_host: str = "127.0.0.1"
+    mobile_port: int = 8766
+    mobile_tailscale_origin: str | None = None
 
 
 class FolderTagRule(BaseModel):
