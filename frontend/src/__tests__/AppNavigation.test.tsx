@@ -309,6 +309,7 @@ describe('App Sidebar Actions', () => {
       expect.any(Object),
       { captured_at: '2025-05-01T10:00:00', id: 10 },
       120,
+      true,
     )
   })
 
@@ -334,9 +335,16 @@ describe('App Sidebar Actions', () => {
         expect.objectContaining({ year: 2025, month: 11, stack_pairs: true }),
         null,
         120,
+        true,
       ),
     )
     expect(screen.getByText('2025년 11월')).toBeInTheDocument()
+    const toggle = screen.getByLabelText('비슷한 사진 묶기')
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    await waitFor(() => expect(querySpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ year: 2025, month: 11 }), null, 120, false,
+    ))
   })
 
   it('opens Create Album modal when clicking 생성 with empty input and creates album cleanly', async () => {
@@ -399,6 +407,7 @@ describe('App Sidebar Actions', () => {
         expect.objectContaining({ year: 2025 }),
         null,
         120,
+        true,
       ),
     )
 
@@ -409,6 +418,7 @@ describe('App Sidebar Actions', () => {
         expect.objectContaining({ media_type: 'raw', stack_pairs: false }),
         null,
         120,
+        true,
       ),
     )
     const lastFilter = querySpy.mock.calls[querySpy.mock.calls.length - 1][0]

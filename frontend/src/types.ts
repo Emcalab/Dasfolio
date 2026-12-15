@@ -59,6 +59,7 @@ export interface IndexerStatus {
 }
 
 export interface MediaItem {
+  stack_count?: number
   id: number
   storage_id: number
   storage_name?: string
@@ -313,6 +314,7 @@ export interface MediaFilter {
   favorite?: boolean
   min_rating?: number
   pick_flag?: 'pick' | 'reject' | 'none'
+  sort?: 'newest' | 'oldest'
 }
 
 export interface Album {

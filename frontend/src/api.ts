@@ -193,8 +193,10 @@ export const api = {
     filter: MediaFilter,
     cursor?: { captured_at: string; id: number } | null,
     limit = 120,
+    stackSimilar = true,
   ) => {
     const p = new URLSearchParams()
+    if (stackSimilar) p.set('stack_similar', 'true')
     p.set('limit', String(limit))
     if (filter.q) p.set('q', filter.q)
     if (filter.storage_id != null) p.set('storage_id', String(filter.storage_id))
@@ -217,6 +219,7 @@ export const api = {
     if (filter.favorite) p.set('favorite', 'true')
     if (filter.min_rating) p.set('min_rating', String(filter.min_rating))
     if (filter.pick_flag) p.set('pick_flag', filter.pick_flag)
+    if (filter.sort) p.set('sort', filter.sort)
     if (cursor) {
       p.set('cursor_captured_at', cursor.captured_at)
       p.set('cursor_id', String(cursor.id))
@@ -225,10 +228,15 @@ export const api = {
       items: MediaItem[]
       total: number
       has_more: boolean
+      stacks_pending?: boolean
       next_cursor: { captured_at: string; id: number } | null
     }>(`/api/media?${p.toString()}`)
   },
 
+  getPhotoStack: (id: number) =>
+    apiFetch<Array<{ id: number; filename: string; kind: 'original' | 'exact' | 'similar' }>>(
+      `/api/media/${id}/similar`,
+    ),
   getMediaDetail: (id: number) => apiFetch<MediaItem>(`/api/media/${id}`),
   patchMedia: (id: number, payload: Record<string, unknown>) =>
     apiFetch<{ ok: boolean }>(`/api/media/${id}`, {
@@ -427,9 +435,9 @@ export const api = {
       { method: 'POST' },
     ),
 
-  semanticSearch: (q: string, limit = 80) =>
+  semanticSearch: (q: string, limit = 80, stackSimilar = true) =>
     apiFetch<{ items: MediaItem[]; total: number }>(
-      `/api/ai/semantic-search?q=${encodeURIComponent(q)}&limit=${limit}`,
+      `/api/ai/semantic-search?q=${encodeURIComponent(q)}&limit=${limit}&stack_similar=${stackSimilar}`,
     ),
 
   listAIModels: () => apiFetch<AIModelCatalogPayload>('/api/ai/models'),

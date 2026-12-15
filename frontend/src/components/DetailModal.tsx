@@ -26,7 +26,7 @@ import type { FaceDetection, MediaItem } from '../types'
 interface Props {
   mediaId: number
   onClose: () => void
-  onNavigate: (dir: -1 | 1) => void
+  onNavigate: (dir: -1 | 1, anchor?: number) => void
   onSelectId: (id: number) => void
   onUpdated: () => void
   onNotify: (msg: string) => void
@@ -43,6 +43,19 @@ export function DetailModal({
   isLocalClient,
 }: Props) {
   const [item, setItem] = useState<MediaItem | null>(null)
+  const [stack, setStack] = useState<Awaited<ReturnType<typeof api.getPhotoStack>>>([])
+  const inStack = stack.some((photo) => photo.id === mediaId)
+  useEffect(() => {
+    if (inStack || item?.id !== mediaId || item.media_type === 'video') return
+    let active = true
+    const timer = setTimeout(() => {
+      api.getPhotoStack(mediaId)
+        .then((photos) => { if (active) setStack(photos) })
+        .catch(() => { if (active) setStack([]) })
+    }, 250)
+    return () => { active = false; clearTimeout(timer) }
+  }, [mediaId, item?.id, item?.media_type, inStack])
+  const navAnchor = inStack ? stack[0].id : mediaId
   const [newTag, setNewTag] = useState('')
   const [loading, setLoading] = useState(true)
   const [showFaces, setShowFaces] = useState(true)
@@ -204,8 +217,8 @@ export function DetailModal({
         return
       }
       if (e.key === 'Escape') onClose()
-      else if (e.key === 'ArrowLeft') onNavigate(-1)
-      else if (e.key === 'ArrowRight') onNavigate(1)
+      else if (e.key === 'ArrowLeft') onNavigate(-1, navAnchor)
+      else if (e.key === 'ArrowRight') onNavigate(1, navAnchor)
       else if (e.key.toLowerCase() === 'f' && item) updateField({ favorite: !item.favorite })
       else if (e.key.toLowerCase() === 'p' && item)
         updateField({ pick_flag: item.pick_flag === 'pick' ? 'none' : 'pick' })
@@ -325,7 +338,7 @@ export function DetailModal({
         )}
 
         <button
-          onClick={() => onNavigate(-1)}
+          onClick={() => onNavigate(-1, navAnchor)}
           className="absolute left-4 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-white/90 transition"
           title="이전 (←)"
         >
@@ -333,7 +346,7 @@ export function DetailModal({
         </button>
 
         <button
-          onClick={() => onNavigate(1)}
+          onClick={() => onNavigate(1, navAnchor)}
           className="absolute right-4 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-white/90 transition"
           title="다음 (→)"
         >
@@ -448,6 +461,27 @@ export function DetailModal({
       <aside className="w-80 border-l border-white/[0.08] bg-[#161619] p-4 overflow-y-auto flex flex-col gap-4 text-xs">
         {item && (
           <>
+            {inStack && (
+              <section aria-label="비슷한 사진 묶음" className="space-y-2">
+                <div className="flex items-center gap-1.5 text-[#D1D1D6]">
+                  <Layers size={14} /> 비슷한 사진 · {stack.length}장
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 max-h-56 overflow-y-auto">
+                  {stack.map((photo) => (
+                    <button key={photo.id} type="button" title={photo.filename}
+                      aria-pressed={photo.id === mediaId}
+                      onClick={() => onSelectId(photo.id)}
+                      className="relative aspect-square overflow-hidden rounded-lg border-2 border-transparent aria-pressed:border-[#0A84FF]">
+                      <img loading="lazy" className="w-full h-full object-cover"
+                        src={`/api/media/${photo.id}/thumb`} alt={photo.filename} />
+                      <span className="absolute inset-x-0 bottom-0 bg-black/65 px-1 py-0.5 text-[10px] text-white">
+                        {photo.kind === 'original' ? '기준' : photo.kind === 'exact' ? '동일' : '유사'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
             <div className="space-y-1 pb-3 border-b border-white/[0.07]">
               <div className="flex items-center gap-1.5 text-[10px] font-medium text-[#98989D] uppercase tracking-wider">
                 <span>
