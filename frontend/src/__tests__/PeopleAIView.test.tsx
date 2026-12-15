@@ -41,3 +41,24 @@ it('queues distinct cards, ignores duplicates and continues after a failure', as
   await waitFor(() => expect(api.getFaceProposals).toHaveBeenCalledTimes(2))
   vi.restoreAllMocks()
 })
+
+it('ignores the entire proposal, including faces outside the preview', async () => {
+  const ids = Array.from({ length: 11 }, (_, i) => i + 1)
+  vi.spyOn(api, 'listPeople').mockResolvedValue({ people: [] })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValueOnce({ proposals: [{
+    cluster_id: 'c_1', representative_face_id: 1, representative_media_id: 1,
+    crop_url: '/crop', count: 11, face_ids: ids, quality_score: 1, samples: [],
+  }] }).mockResolvedValue({ proposals: [] })
+  const ignore = vi.spyOn(api, 'ignoreFaceProposal').mockResolvedValue({ ok: true, processed: 11, skipped: 0 })
+  const notify = vi.fn()
+  render(<PeopleAIView aiStatus={{ state: 'idle' } as AIWorkerStatus}
+    aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+    storages={[]} onRefreshAI={vi.fn()} onOpenInstallProgress={vi.fn()}
+    onJumpToPerson={vi.fn()} onOpenPhoto={vi.fn()} onNotify={notify} />)
+  fireEvent.click(await screen.findByTitle('유사 얼굴 11건 전체 무시'))
+  expect(ignore).toHaveBeenCalledWith(ids)
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('유사 얼굴 11건 무시 완료'))
+  expect(screen.queryByText('유사 얼굴 11건')).toBeNull()
+  vi.restoreAllMocks()
+})

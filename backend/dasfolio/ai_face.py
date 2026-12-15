@@ -350,19 +350,20 @@ def build_representative_face_proposals(
     if not raw_rows:
         return []
 
-    # Deduplicate identical photo copies (same filename + file_size + approximate face box)
-    seen_photo_faces: set[tuple[str, int, int, int]] = set()
+    # Keep exact copies for group actions without counting them as separate samples.
+    copy_ids: dict[tuple, list[int]] = {}
     rows: list[dict[str, Any]] = []
     for r in raw_rows:
         dedup_key = (
             str(r.get("filename") or ""),
             int(r.get("file_size") or 0),
-            int(round(float(r.get("bbox_x") or 0.0) * 10)),
-            int(round(float(r.get("bbox_y") or 0.0) * 10)),
+            r["bbox_x"], r["bbox_y"], r["bbox_w"], r["bbox_h"], r["embedding_blob"],
         )
-        if dedup_key in seen_photo_faces:
+        ids = copy_ids.setdefault(dedup_key, [])
+        ids.append(r["id"])
+        if len(ids) > 1:
             continue
-        seen_photo_faces.add(dedup_key)
+        r["copy_ids"] = ids
         rows.append(r)
 
     if not rows:
@@ -466,7 +467,7 @@ def build_representative_face_proposals(
                 "representative_media_id": rep["media_id"],
                 "crop_url": f"/api/ai/faces/{rep['id']}/crop",
                 "count": len(refined_sorted),
-                "face_ids": [rows[i]["id"] for i in refined_sorted],
+                "face_ids": [fid for i in refined_sorted for fid in rows[i]["copy_ids"]],
                 "media_ids": unique_media_ids,
                 "quality_score": round(_quality_rank(rep), 3),
                 "samples": samples,

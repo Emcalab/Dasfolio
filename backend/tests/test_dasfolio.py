@@ -668,3 +668,43 @@ def test_codex_audit_safety_regressions(
         assert proto_cnt == 1
 
 
+
+
+def test_ignore_face_proposal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from dasfolio.ai_face import embedding_to_blob
+
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = tmp_path / "photos"
+    for folder in ("a", "b"):
+        (root / folder).mkdir(parents=True)
+        _make_jpeg(root / folder / "portrait.jpg", (100, 120, 140))
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        client.post("/api/storages", json={"name": "test", "root_abs_path": str(root), "start_scan_now": True})
+        _wait_indexer_done(client)
+        db = app.state.dasfolio.db
+        with db.write() as conn:
+            a, b = [r[0] for r in conn.execute("SELECT id FROM media_items")]
+            ids = []
+            for mid, x, index in [(a, .1, 0), (b, .1, 0), (a, .5, 0), (b, .7, 0), (a, .11, 1)]:
+                vector = np.zeros(512, dtype=np.float32)
+                vector[index] = 1
+                ids.append(conn.execute("""
+                    INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score,
+                        blur_score, pose_yaw, quality_pass, match_state, embedding_blob, created_at)
+                    VALUES (?, ?, .2, .2, .2, .95, 100, 0, 1, 'unassigned', ?, '2026-01-01T00:00:00Z')
+                """, (mid, x, embedding_to_blob(vector))).lastrowid)
+        url = "/api/ai/faces/proposals"
+        group = client.get(url).json()["proposals"][0]
+        assert group["count"] == 3
+        assert set(group["face_ids"]) == set(ids[:4])
+        assert client.post("/api/ai/faces/label", json={
+            "face_id": ids[3], "name": "Test", "run_reid_now": False,
+        }).is_success
+        result = client.post(url + "/ignore", json={"face_ids": group["face_ids"] + [ids[0]]})
+        assert result.json() == {"ok": True, "processed": 3, "skipped": 1}
+        assert [p["face_ids"] for p in client.get(url).json()["proposals"]] == [[ids[4]]]
+        with db.read() as conn:
+            assert conn.execute("SELECT person_id FROM face_detections WHERE id=?", (ids[3],)).fetchone()[0]

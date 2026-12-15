@@ -262,6 +262,10 @@ class FaceReviewReq(BaseModel):
     action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
 
 
+class IgnoreProposalReq(BaseModel):
+    face_ids: list[int] = Field(min_length=1, max_length=4000)
+
+
 class FaceBatchReviewReq(BaseModel):
     face_ids: list[int] = Field(min_length=1, max_length=500)
     action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
@@ -2944,6 +2948,21 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         for mid in affected_mids:
             _sync_person_tags_for_media(conn, mid)
         return processed
+
+    @app.post("/api/ai/faces/proposals/ignore", dependencies=[Depends(require_access)])
+    def ignore_face_proposal(req: IgnoreProposalReq) -> dict[str, Any]:
+        # A queued Re-ID may have assigned some members since the card was shown.
+        ids = set(req.face_ids)
+        with state.db.write() as conn:
+            processed = conn.executemany(
+                """
+                UPDATE face_detections
+                SET match_state = 'ignored', match_score = NULL, margin_score = NULL
+                WHERE id = ? AND match_state = 'unassigned' AND person_id IS NULL
+                """,
+                [(fid,) for fid in ids],
+            ).rowcount
+        return {"ok": True, "processed": processed, "skipped": len(ids) - processed}
 
     @app.post("/api/ai/faces/review/batch", dependencies=[Depends(require_access)])
     def review_faces_batch(req: FaceBatchReviewReq) -> dict[str, Any]:
