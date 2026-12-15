@@ -420,6 +420,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, expected_person_id }),
     }),
+  ignoreFaceProposal: (face_ids: number[]) =>
+    apiFetch<{ ok: boolean; processed: number; skipped: number }>('/api/ai/faces/proposals/ignore', {
+      method: 'POST',
+      body: JSON.stringify({ face_ids }),
+    }),
   reviewFacesBatch: (
     face_ids: number[],
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
