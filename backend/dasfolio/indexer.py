@@ -812,7 +812,7 @@ class ResumableIndexer:
                 conn.executemany(
                     """
                     UPDATE media_items
-                    SET file_size = ?, mtime_ns = ?, fast_hash = NULL,
+                    SET file_size = ?, mtime_ns = ?, fast_hash = NULL, full_sha256 = NULL,
                         preview_rel_path = NULL, preview_location = NULL,
                         is_missing = 0, index_stage = 'discovered', index_error = NULL, updated_at = ?
                     WHERE id = ?

@@ -100,20 +100,25 @@ class AppState:
         idx_res = self.indexer.request_safe_eject(wait_timeout=10.0)
         if not idx_res.get("quiesced", False):
             raise RuntimeError("인덱서 작업이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
-        target = Path(new_db_path).expanduser().resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "migrate":
-            self.db.backup_to(target)
-        elif mode == "connect":
-            if not target.exists():
-                raise FileNotFoundError(f"지정한 DB 파일이 존재하지 않습니다: {target}")
-            Database.validate_backup_file(target)
-        self.bootstrap.db_path = str(target)
-        save_bootstrap_config(self.bootstrap)
-        self.db = Database(self.bootstrap.db_path)
-        self.indexer.update_dependencies(self.db, self.bootstrap)
-        self.ai_worker.update_dependencies(self.db, self.bootstrap)
-        self.mount_watcher.update_db(self.db)
+        if not self.db.photo_stacks.stop():
+            raise RuntimeError("사진 묶음 작업이 종료 대기 중입니다.")
+        try:
+            target = Path(new_db_path).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if mode == "migrate":
+                self.db.backup_to(target)
+            elif mode == "connect":
+                if not target.exists():
+                    raise FileNotFoundError(f"지정한 DB 파일이 존재하지 않습니다: {target}")
+                Database.validate_backup_file(target)
+            self.bootstrap.db_path = str(target)
+            save_bootstrap_config(self.bootstrap)
+            self.db = Database(self.bootstrap.db_path)
+            self.indexer.update_dependencies(self.db, self.bootstrap)
+            self.ai_worker.update_dependencies(self.db, self.bootstrap)
+            self.mount_watcher.update_db(self.db)
+        finally:
+            self.db.photo_stacks.start(self)
 
 
 def _find_frontend_dist() -> Path | None:
@@ -291,9 +296,11 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         if enable_mount_watcher:
             state.mount_watcher.check_once()
             state.mount_watcher.start()
+        state.db.photo_stacks.start(state)
         try:
             yield
         finally:
+            state.db.photo_stacks.stop()
             state.broadcaster.close_all()
             if enable_mount_watcher:
                 state.mount_watcher.stop()
@@ -581,16 +588,21 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 detail="인덱서 작업이 완전히 종료되지 않아 복원을 보류했습니다.",
             )
 
+        if not state.db.photo_stacks.stop():
+            raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
         dest = Path(state.bootstrap.db_path).expanduser().resolve()
         tmp_restore = dest.with_suffix(".db.restore_tmp")
         rollback_bak = dest.with_suffix(".db.pre_restore.bak")
+        backed_up = replaced = False
 
         try:
             shutil.copy2(src, tmp_restore)
             Database.validate_backup_file(tmp_restore)
             if dest.exists():
                 state.db.backup_to(rollback_bak)
+                backed_up = True
             os.replace(tmp_restore, dest)
+            replaced = True
             for suffix in ("-wal", "-shm"):
                 p = Path(str(dest) + suffix)
                 if p.exists():
@@ -606,18 +618,20 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 except OSError:
                     pass
             # C4 automatic rollback if new DB failed to initialize after swap
-            if rollback_bak.exists():
+            if replaced and backed_up and rollback_bak.exists():
                 try:
                     shutil.copy2(rollback_bak, dest)
                     state.db = Database(dest)
                 except Exception:
                     pass
+            state.db.photo_stacks.start(state)
             raise HTTPException(status_code=500, detail=f"DB 복원 중 오류(원본 자동 복구됨): {exc}") from exc
 
         state.db = new_db
         state.indexer.update_dependencies(state.db, state.bootstrap)
         state.ai_worker.update_dependencies(state.db, state.bootstrap)
         state.mount_watcher.update_db(state.db)
+        state.db.photo_stacks.start(state)
         return {"ok": True, "restored_from": str(src), "rollback_backup": str(rollback_bak)}
 
     @app.post("/api/settings/clear-cache", dependencies=[Depends(require_access)])
@@ -813,6 +827,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/storages/refresh", dependencies=[Depends(require_access)])
     def refresh_storages() -> dict[str, Any]:
+        state.db.photo_stacks.start(state)
         transitions = state.mount_watcher.check_once()
         return {"transitions": transitions}
 
@@ -823,6 +838,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/indexer/start", dependencies=[Depends(require_access)])
     def start_indexer(req: IndexStartReq) -> dict[str, Any]:
+        state.db.photo_stacks.start(state)
         return state.indexer.start_scan(
             storage_id=req.storage_id,
             job_type=req.job_type,
@@ -835,6 +851,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/indexer/resume", dependencies=[Depends(require_access)])
     def resume_indexer() -> dict[str, Any]:
+        state.db.photo_stacks.start(state)
         return state.indexer.resume()
 
     @app.post("/api/indexer/safe-eject", dependencies=[Depends(require_access)])
@@ -870,10 +887,13 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 ),
             }
 
+        if not state.db.photo_stacks.stop():
+            raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
         idx_status = state.indexer.request_safe_eject(wait_timeout=12.0)
         quiesced = bool(idx_status.get("quiesced"))
 
         if not quiesced:
+            state.db.photo_stacks.start(state)
             return {
                 **idx_status,
                 "eject_requested": eject_volumes,
@@ -1005,11 +1025,12 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
     @app.post("/api/system/prepare-shutdown", dependencies=[Depends(require_access)])
     def prepare_shutdown() -> dict[str, Any]:
         """Gracefully quiesce workers, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
+        stacks_stopped = state.db.photo_stacks.stop()
         closed_streams = state.broadcaster.close_all()
         ai_stopped = state.ai_worker.stop_and_wait(timeout=5.0)
         idx_res = state.indexer.request_safe_eject(wait_timeout=6.0)
         return {
-            "ok": bool(ai_stopped and idx_res.get("quiesced", False)),
+            "ok": bool(stacks_stopped and ai_stopped and idx_res.get("quiesced", False)),
             "closed_sse_streams": closed_streams,
             "ai_stopped": ai_stopped,
             "indexer_quiesced": bool(idx_res.get("quiesced", False)),
@@ -1190,6 +1211,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         raw_ext: str | None = None,
         raw_pair_filter: str | None = None,  # paired | raw_only
         stack_pairs: bool = True,
+        stack_similar: bool = False,
         tag_ids: str | None = None,  # comma-separated tag IDs (AND filter)
         album_id: int | None = None,
         person_id: int | None = None,
@@ -1205,6 +1227,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         min_rating: int | None = None,
         pick_flag: str | None = None,
         include_hidden: bool = False,
+        sort: Literal["newest", "oldest"] = "newest",
         cursor_captured_at: str | None = None,
         cursor_id: int | None = None,
         limit: int = Query(default=120, ge=1, le=500),
@@ -1240,36 +1263,47 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         # Keyset pagination
         page_where = list(where)
         page_params = list(params)
+        is_oldest = sort == "oldest"
         if cursor_captured_at is not None and cursor_id is not None:
+            cmp = ">" if is_oldest else "<"
             page_where.append(
-                "(COALESCE(m.captured_at, '') < ? OR (COALESCE(m.captured_at, '') = ? AND m.id < ?))"
+                f"(COALESCE(m.captured_at, '') {cmp} ? OR (COALESCE(m.captured_at, '') = ? AND m.id {cmp} ?))"
             )
             page_params.extend([cursor_captured_at, cursor_captured_at, cursor_id])
 
         page_where_sql = " AND ".join(page_where)
+        order_dir = "ASC" if is_oldest else "DESC"
 
         with state.db.read() as conn:
             st_rows = conn.execute("SELECT id, status FROM storages").fetchall()
             st_map = {int(r["id"]): r["status"] for r in st_rows}
 
-            total_count = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM media_items m WHERE {where_base_sql}",
-                    base_params,
-                ).fetchone()[0]
-            )
+            if stack_similar:
+                cursor = (cursor_captured_at, cursor_id) if cursor_captured_at is not None and cursor_id is not None else None
+                rows, total_count = state.db.photo_stacks.page(
+                    conn, where_base_sql, base_params, order_dir, limit + 1, cursor=cursor
+                )
+            else:
+                total_count = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM media_items m WHERE {where_base_sql}",
+                        base_params,
+                    ).fetchone()[0]
+                )
 
-            rows = conn.execute(
-                f"""
-                SELECT m.*,
-                       (SELECT COUNT(*) FROM media_items p WHERE p.pair_group_id = m.pair_group_id AND p.is_missing = 0) AS pair_count
-                FROM media_items m
-                WHERE {page_where_sql}
-                ORDER BY COALESCE(m.captured_at, '') DESC, m.id DESC
-                LIMIT ?
-                """,
-                (*page_params, limit + 1),
-            ).fetchall()
+                rows = conn.execute(
+                    f"""
+                    SELECT m.*,
+                           (SELECT COUNT(*) FROM media_items p WHERE p.pair_group_id = m.pair_group_id AND p.is_missing = 0) AS pair_count
+                    FROM media_items m
+                    WHERE {page_where_sql}
+                    ORDER BY COALESCE(m.captured_at, '') {order_dir}, m.id {order_dir}
+                    LIMIT ?
+                    """,
+                    (*page_params, limit + 1),
+                ).fetchall()
+
+            stacks_pending = stack_similar and state.db.photo_stacks.pending(conn)
 
         has_more = len(rows) > limit
         page_rows = rows[:limit]
@@ -1286,6 +1320,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return {
             "items": items,
             "total": total_count,
+            "stacks_pending": stacks_pending,
             "has_more": has_more,
             "next_cursor": next_cursor,
         }
@@ -1304,6 +1339,11 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 """
             ).fetchall()
         return {"buckets": [dict(r) for r in rows]}
+
+    @app.get("/api/media/{media_id}/similar", dependencies=[Depends(require_access)])
+    def similar_photos(media_id: int) -> list[dict]:
+        with state.db.read() as conn:
+            return state.db.photo_stacks.details(conn, media_id)
 
     @app.get("/api/media/{media_id}", dependencies=[Depends(require_access)])
     def get_media_detail(media_id: int) -> dict[str, Any]:
@@ -2652,6 +2692,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 status_code=409,
                 detail="GeoCLIP 위치 추정 모델이 설치되지 않았거나 업데이트 중입니다. 설정에서 위치 추정 모델을 먼저 설치해 주세요.",
             )
+        state.db.photo_stacks.start(state)
         return state.ai_worker.start(
             mode=req.mode,
             storage_id=req.storage_id,
@@ -2667,6 +2708,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/ai/resume", dependencies=[Depends(require_access)])
     def resume_ai_worker() -> dict[str, Any]:
+        state.db.photo_stacks.start(state)
         return state.ai_worker.resume()
 
     @app.get("/api/ai/faces/{face_id}/crop", dependencies=[Depends(require_access)])
@@ -3105,6 +3147,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.get("/api/ai/semantic-search", dependencies=[Depends(require_access)])
     def ai_semantic_search(
+        stack_similar: bool = False,
         q: str = Query(..., min_length=1),
         limit: int = Query(default=60, ge=1, le=200),
     ) -> dict[str, Any]:
@@ -3114,7 +3157,9 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 status_code=409,
                 detail="SigLIP 2 장면 모델이 설치되지 않았거나 업데이트 중입니다.",
             )
-        scored = semantic_search_db(state.db, q.strip(), top_k=limit)
+        with state.db.read() as conn:
+            groups = state.db.photo_stacks.index(conn) if stack_similar else {}
+        scored = semantic_search_db(state.db, q.strip(), top_k=limit, groups=groups)
         if not scored:
             return {"items": [], "total": 0}
         score_map = {mid: sc for mid, sc in scored}
@@ -3129,9 +3174,11 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         row_by_id = {int(r["id"]): dict(r) for r in rows}
         items = []
         for mid in mids:
+            group = groups.get(mid, [mid])
             r = row_by_id.get(mid)
             if r:
                 enriched = _enrich_media_row(r, st_map)
+                enriched["stack_count"] = len(group)
                 enriched["ai_score"] = score_map[mid]
                 items.append(enriched)
         return {"items": items, "total": len(items)}
