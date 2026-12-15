@@ -309,11 +309,14 @@ class PhotoStacks:
             conn.execute("BEGIN")
         # Select one matching tile per stack before pagination. Only duplicate
         # members take part in ranking; pending photos remain individually visible.
+        # Unary + keeps SQLite from probing (leader_id, media_id) for every
+        # combination of a stack leader and a filtered photo ID (e.g. person).
+        # Both IDs are integer primary keys. Probe by leader, then filter.
         duplicate_sql = f"""SELECT id FROM (
             SELECT m.id, row_number() OVER (
                 PARTITION BY s.leader_id ORDER BY COALESCE(m.captured_at,'') {order},m.id {order}
             ) AS pos
-            FROM photo_stack_members s INDEXED BY idx_stack_leader CROSS JOIN media_items m ON m.id=s.media_id
+            FROM photo_stack_members s INDEXED BY idx_stack_leader CROSS JOIN media_items m ON m.id=+s.media_id
             WHERE s.leader_id IN (SELECT leader_id FROM photo_stack_members
                                    WHERE media_id!=leader_id) AND {where}
         ) WHERE pos>1"""
