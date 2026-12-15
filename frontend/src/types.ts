@@ -59,6 +59,7 @@ export interface IndexerStatus {
 }
 
 export interface MediaItem {
+  stack_count?: number
   id: number
   storage_id: number
   storage_name?: string
@@ -146,6 +147,7 @@ export interface FaceProposal {
   crop_url: string
   count: number
   face_ids: number[]
+  media_ids?: number[]
   quality_score: number
   samples: Array<{ face_id: number; media_id: number; crop_url: string; det_score: number }>
 }
@@ -163,6 +165,8 @@ export interface FaceReviewItem {
   captured_at: string | null
   face_crop_url: string
   person_crop_url: string | null
+  duplicate_face_ids?: number[]
+  duplicate_count?: number
 }
 
 export interface AIWorkerStatus {
@@ -310,6 +314,7 @@ export interface MediaFilter {
   favorite?: boolean
   min_rating?: number
   pick_flag?: 'pick' | 'reject' | 'none'
+  sort?: 'newest' | 'oldest'
 }
 
 export interface Album {

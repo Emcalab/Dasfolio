@@ -395,6 +395,12 @@ def test_phase2_high_precision_face_reid_and_people_workflow(
         assert lbl["reid"]["auto_confirmed"] == 1  # ONLY f_alice_match (mutual exclusion blocked f_alice_dup_same_photo!)
         assert lbl["reid"]["needs_review"] == 1  # f_alice_review queued for review!
 
+        # Repeating the same match must not rewrite unchanged photo search indexes.
+        from unittest.mock import patch
+        with patch.object(state.db, "refresh_fts_for_media", wraps=state.db.refresh_fts_for_media) as refresh:
+            assert client.post("/api/ai/reid/run").json()["reid"] == lbl["reid"]
+            refresh.assert_not_called()
+
         # 3) Search by person name in main gallery & person_id filter
         by_name = client.get("/api/media", params={"q": "김민지"}).json()
         assert by_name["total"] == 2

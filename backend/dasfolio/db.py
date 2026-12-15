@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .similar import PhotoStacks, SCHEMA as STACK_SCHEMA
 from .config import RuntimeSettings, merge_settings_dict
 from .search_expand import dasfolio_contains_any
 
@@ -117,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_media_full_sha ON media_items(full_sha256);
 CREATE INDEX IF NOT EXISTS idx_media_type ON media_items(media_type, captured_at DESC);
 CREATE INDEX IF NOT EXISTS idx_media_stage ON media_items(index_stage, is_missing);
 CREATE INDEX IF NOT EXISTS idx_media_place ON media_items(place_country, place_admin1, place_admin2);
+CREATE INDEX IF NOT EXISTS idx_media_gps ON media_items(gps_lat, gps_lon) WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_media_culling ON media_items(favorite, rating, pick_flag, hidden);
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -276,6 +278,7 @@ class Database:
         self.db_path = Path(db_path).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
+        self.photo_stacks = PhotoStacks(self)
         self._init_schema()
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
@@ -297,7 +300,7 @@ class Database:
         with self._write_lock:
             conn = self._connect(readonly=False)
             try:
-                conn.executescript(SCHEMA_SQL)
+                conn.executescript(SCHEMA_SQL + STACK_SCHEMA)
                 # H2 migration: ensure media_fts rowid always equals media_id for O(log N) updates
                 bad_fts = conn.execute(
                     "SELECT 1 FROM media_fts WHERE rowid != media_id LIMIT 1"

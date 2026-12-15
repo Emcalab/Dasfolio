@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Check,
   Download,
@@ -14,6 +14,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
+import { faceQueue } from '../../../packages/shared/faceQueue'
 import { api, formatEta } from '../api'
 import type {
   AIReadiness,
@@ -32,7 +33,7 @@ interface Props {
   onRefreshAI: () => void
   onOpenInstallProgress: () => void
   onJumpToPerson: (filter: MediaFilter, personName?: string) => void
-  onOpenPhoto: (mediaId: number) => void
+  onOpenPhoto: (mediaId: number, poolIds?: number[]) => void
   onNotify: (msg: string) => void
 }
 
@@ -54,18 +55,40 @@ export function PeopleAIView({
   const [reviewItems, setReviewItems] = useState<FaceReviewItem[]>([])
   const [loading, setLoading] = useState(false)
 
+  const labelLock = useRef(false)
+  const jobs = useSyncExternalStore(faceQueue.subscribe, faceQueue.getSnapshot)
+  const queued = jobs.length > 0
+  const loadVersion = useRef(0)
+  const [operation, setOperation] = useState<string | null>(null)
+  const labeling = queued || operation !== null
+  async function runOperation(key: string, work: () => Promise<void>) {
+    if (labelLock.current || faceQueue.getSnapshot().length) return
+    labelLock.current = true
+    setOperation(key)
+    try {
+      await work()
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '인물 작업 실패')
+    } finally {
+      labelLock.current = false
+      setOperation(null)
+    }
+  }
   const [nameInputs, setNameInputs] = useState<Record<number, string>>({})
   const [linkPersonIds, setLinkPersonIds] = useState<Record<number, string>>({})
   const [editingPersonId, setEditingPersonId] = useState<number | null>(null)
   const [editingPersonName, setEditingPersonName] = useState('')
   const [mergeSource, setMergeSource] = useState('')
   const [mergeTarget, setMergeTarget] = useState('')
+  const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
+  const batchReviewing = operation?.startsWith('batch:') ?? false
 
   const [runMode, setRunMode] = useState<'both' | 'face' | 'scene'>('both')
   const [scopeStorageId, setScopeStorageId] = useState<string>('')
   const [scopeYear, setScopeYear] = useState<string>('')
 
   async function loadAll() {
+    const version = ++loadVersion.current
     setLoading(true)
     try {
       const [pRes, propRes, revRes] = await Promise.all([
@@ -73,26 +96,35 @@ export function PeopleAIView({
         api.getFaceProposals(0.56),
         api.getFaceReviewQueue(),
       ])
+      if (version !== loadVersion.current || faceQueue.getSnapshot().length) return
       setPeople(pRes.people)
       setProposals(propRes.proposals)
       setReviewItems(revRes.items)
+      setSelectedReviewIds((prev) => {
+        const valid = new Set(revRes.items.map((r) => r.face_id))
+        const next = new Set<number>()
+        prev.forEach((id) => {
+          if (valid.has(id)) next.add(id)
+        })
+        return next
+      })
       if (pRes.people.length > 0 && propRes.proposals.length === 0 && subTab === 'proposals') {
         setSubTab('people')
       }
     } catch {
-      // ignore
+      onNotify('인물 목록을 새로 불러오지 못했습니다.')
     } finally {
-      setLoading(false)
+      if (version === loadVersion.current) setLoading(false)
     }
   }
 
   // M3: Avoid re-running heavy 4,000-face clustering on every face count tick during active AI runs
   useEffect(() => {
-    if (aiStatus.state === 'running' || aiStatus.state === 'loading_models') {
+    if (queued || labelLock.current || aiStatus.state === 'running' || aiStatus.state === 'loading_models') {
       return
     }
     loadAll()
-  }, [aiStatus.state, aiStatus.named_people_count])
+  }, [queued, aiStatus.state, aiStatus.named_people_count])
 
   const isRunning =
     aiStatus.state === 'running' ||
@@ -107,7 +139,29 @@ export function PeopleAIView({
         ? aiReadiness.face.ready
         : aiReadiness.scene.ready)
 
-  async function handleLabelProposal(prop: FaceProposal) {
+  function queueFace(id: number, action: string, work: () => Promise<void>) {
+    if (labelLock.current) return
+    faceQueue.enqueue({
+      id, action,
+      run: async () => {
+        await work()
+        setProposals((prev) => prev.filter((p) => p.representative_face_id !== id))
+        setReviewItems((prev) => prev.filter((r) => r.face_id !== id))
+        setSelectedReviewIds((prev) => {
+          const next = new Set(prev)
+          next.delete(id)
+          return next
+        })
+        if (faceQueue.getSnapshot().length === 1) onRefreshAI()
+      },
+      fail: (error) => {
+        if (faceQueue.getSnapshot().length === 1) onRefreshAI()
+        onNotify(error instanceof Error ? error.message : '인물 처리 실패')
+      },
+    })
+  }
+
+  function handleLabelProposal(prop: FaceProposal) {
     const faceId = prop.representative_face_id
     const selectedPid = linkPersonIds[faceId]
     const typedName = (nameInputs[faceId] || '').trim()
@@ -115,7 +169,7 @@ export function PeopleAIView({
       onNotify('새 인물 이름을 입력하거나 기존 인물을 선택해 주세요.')
       return
     }
-    try {
+    queueFace(faceId, 'label', async () => {
       const res = await api.labelFace({
         face_id: faceId,
         name: selectedPid ? undefined : typedName,
@@ -123,46 +177,66 @@ export function PeopleAIView({
         add_as_prototype: true,
         run_reid_now: true,
       })
+      onNotify(`대표 얼굴 등록 및 Re-ID 완료 (자동 확정 ${res.reid?.auto_confirmed ?? 0} · 확인 필요 ${res.reid?.needs_review ?? 0})`)
+      setNameInputs((m) => ({ ...m, [faceId]: '' }))
+      setLinkPersonIds((m) => ({ ...m, [faceId]: '' }))
+    })
+  }
+
+  function handleReviewAction(
+    faceId: number,
+    action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+    expectedPerson?: number,
+  ) {
+    queueFace(faceId, action, async () => {
+      await api.reviewFace(faceId, action, expectedPerson)
+      onNotify({
+        confirm_as_prototype: '대표 얼굴로 추가하고 Re-ID를 보강했습니다.',
+        confirm: '인물 태그를 확정했습니다.',
+        reject: '매칭을 해제했습니다.',
+        ignore: '해당 얼굴을 무시 처리했습니다.',
+      }[action])
+    })
+  }
+
+  async function handleBatchReviewAction(
+    action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+  ) {
+    if (selectedReviewIds.size === 0 || batchReviewing) return
+    if (labelLock.current || faceQueue.getSnapshot().length) return
+    labelLock.current = true
+    setOperation(`batch:${action}`)
+    try {
+      const ids = Array.from(selectedReviewIds)
+      const res = await api.reviewFacesBatch(ids, action)
+      setSelectedReviewIds(new Set())
       onNotify(
-        `대표 얼굴 등록 및 Re-ID 완료 (자동 확정 ${res.reid?.auto_confirmed ?? 0} · 확인 필요 ${res.reid?.needs_review ?? 0})`,
+        action === 'confirm'
+          ? `선택한 ${res.processed}건의 인물 태그를 일괄 확정했습니다.`
+          : action === 'confirm_as_prototype'
+            ? `${res.processed}건을 대표 얼굴로 일괄 추가하고 Re-ID를 보강했습니다.`
+            : action === 'reject'
+              ? `${res.processed}건의 매칭을 일괄 해제했습니다.`
+              : `${res.processed}건을 일괄 무시 처리했습니다.`,
       )
-      setNameInputs((m) => {
-        const next = { ...m }
-        delete next[faceId]
-        return next
-      })
-      setLinkPersonIds((m) => {
-        const next = { ...m }
-        delete next[faceId]
-        return next
-      })
       await loadAll()
       onRefreshAI()
     } catch (e) {
-      onNotify(e instanceof Error ? e.message : '라벨 지정 실패')
+      onNotify(e instanceof Error ? e.message : '일괄 검토 처리 실패')
+    } finally {
+      labelLock.current = false
+      setOperation(null)
     }
   }
 
-  async function handleReviewAction(
-    faceId: number,
-    action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
-  ) {
-    try {
-      await api.reviewFace(faceId, action)
-      onNotify(
-        action === 'confirm_as_prototype'
-          ? '대표 얼굴로 추가하고 Re-ID를 보강했습니다.'
-          : action === 'confirm'
-            ? '인물 태그를 확정했습니다.'
-            : action === 'reject'
-              ? '매칭을 해제했습니다.'
-              : '해당 얼굴을 무시 처리했습니다.',
-      )
+  function savePersonName(id: number) {
+    const name = editingPersonName.trim()
+    if (!name) return
+    return runOperation(`rename:${id}`, async () => {
+      await api.updatePerson(id, { name })
+      setEditingPersonId(null)
       await loadAll()
-      onRefreshAI()
-    } catch (e) {
-      onNotify(e instanceof Error ? e.message : '검토 처리 실패')
-    }
+    })
   }
 
   async function handleMerge() {
@@ -252,19 +326,19 @@ export function PeopleAIView({
             </>
           )}
           <button
-            disabled={!aiReadiness.face.ready || aiReadiness.any_busy}
-            onClick={async () => {
+            disabled={labeling || !aiReadiness.face.ready || aiReadiness.any_busy}
+            onClick={() => runOperation('reid', async () => {
               const res = await api.runReID()
               onNotify(
                 `Re-ID 재매칭 완료 (확정 ${res.reid.auto_confirmed} · 확인 필요 ${res.reid.needs_review})`,
               )
               await loadAll()
               onRefreshAI()
-            }}
+            })}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-35 disabled:cursor-not-allowed text-[#E5E5EA] text-xs transition"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Re-ID 재매칭
+            <RefreshCw className={operation === 'reid' ? 'w-3.5 h-3.5 animate-spin' : 'w-3.5 h-3.5'} />
+            {operation === 'reid' ? '재매칭 중…' : 'Re-ID 재매칭'}
           </button>
 
           {!aiReadiness.all_ready && (
@@ -354,6 +428,15 @@ export function PeopleAIView({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {proposals.map((prop) => {
                 const fid = prop.representative_face_id
+                const job = jobs.find((j) => j.id === fid)
+                const pending = !!job || operation !== null
+                const waiting = job && jobs[0] !== job
+                const proposalPoolIds =
+                  prop.media_ids && prop.media_ids.length > 0
+                    ? prop.media_ids
+                    : Array.from(
+                        new Set([prop.representative_media_id, ...prop.samples.map((s) => s.media_id)]),
+                      )
                 return (
                   <div
                     key={prop.cluster_id}
@@ -363,7 +446,7 @@ export function PeopleAIView({
                       <img
                         src={prop.crop_url}
                         alt="대표 얼굴"
-                        onClick={() => onOpenPhoto(prop.representative_media_id)}
+                        onClick={() => onOpenPhoto(prop.representative_media_id, proposalPoolIds)}
                         className="w-16 h-16 rounded-full object-cover bg-[#111113] border border-white/[0.12] cursor-pointer hover:opacity-90 transition shrink-0"
                       />
                       <div className="min-w-0 flex-1 space-y-1.5">
@@ -381,7 +464,7 @@ export function PeopleAIView({
                               key={s.face_id}
                               src={s.crop_url}
                               alt="샘플"
-                              onClick={() => onOpenPhoto(s.media_id)}
+                              onClick={() => onOpenPhoto(s.media_id, proposalPoolIds)}
                               className="w-7 h-7 rounded-full object-cover bg-[#111113] cursor-pointer opacity-80 hover:opacity-100"
                             />
                           ))}
@@ -391,17 +474,19 @@ export function PeopleAIView({
 
                     <div className="space-y-2">
                       <input
+                        disabled={pending}
                         value={nameInputs[fid] || ''}
                         onChange={(e) => {
                           setNameInputs((m) => ({ ...m, [fid]: e.target.value }))
                           if (e.target.value) setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
                         }}
-                        onKeyDown={(e) => e.key === 'Enter' && handleLabelProposal(prop)}
+                        onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && handleLabelProposal(prop)}
                         placeholder="인물 이름 입력"
                         className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366]"
                       />
                       {people.length > 0 && (
                         <select
+                          disabled={pending}
                           value={linkPersonIds[fid] || ''}
                           onChange={(e) => {
                             setLinkPersonIds((m) => ({ ...m, [fid]: e.target.value }))
@@ -419,18 +504,24 @@ export function PeopleAIView({
                       )}
                       <div className="flex gap-1.5">
                         <button
+                          disabled={pending}
+                          aria-busy={job?.action === 'label'}
                           onClick={() => handleLabelProposal(prop)}
-                          className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium"
+                          className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs font-medium"
                         >
-                          <Check className="w-3.5 h-3.5" />
-                          지정 & Re-ID
+                          {job?.action === 'label' ? (
+                            <><Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> {waiting ? '대기 중' : '처리 중…'}</>
+                          ) : (
+                            <><Check className="w-3.5 h-3.5" /> 지정 & Re-ID</>
+                          )}
                         </button>
                         <button
+                          disabled={pending}
                           onClick={() => handleReviewAction(fid, 'ignore')}
                           className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[#98989D] hover:text-white text-xs"
                           title="무시"
                         >
-                          <EyeOff className="w-3.5 h-3.5" />
+                          {job?.action === 'ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
                         </button>
                       </div>
                     </div>
@@ -475,10 +566,11 @@ export function PeopleAIView({
                 ))}
               </select>
               <button
-                onClick={handleMerge}
+                disabled={labeling}
+                onClick={() => runOperation('merge', handleMerge)}
                 className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium"
               >
-                병합
+                {operation === 'merge' ? '병합 중…' : '병합'}
               </button>
             </div>
           )}
@@ -510,29 +602,22 @@ export function PeopleAIView({
                           autoFocus
                           value={editingPersonName}
                           onChange={(e) => setEditingPersonName(e.target.value)}
-                          onKeyDown={async (e) => {
-                            if (e.key === 'Enter' && editingPersonName.trim()) {
-                              await api.updatePerson(p.id, { name: editingPersonName.trim() })
-                              setEditingPersonId(null)
-                              loadAll()
-                            } else if (e.key === 'Escape') {
-                              setEditingPersonId(null)
-                            }
+                          disabled={labeling}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing) return
+                            if (e.key === 'Enter') void savePersonName(p.id)
+                            else if (e.key === 'Escape') setEditingPersonId(null)
                           }}
                           className="w-full rounded bg-[#111113] border border-[#0A84FF] px-1.5 py-0.5 text-xs text-white text-center"
                         />
                         <button
                           type="button"
-                          onClick={async () => {
-                            if (!editingPersonName.trim()) return
-                            await api.updatePerson(p.id, { name: editingPersonName.trim() })
-                            setEditingPersonId(null)
-                            loadAll()
-                          }}
-                          className="p-1 rounded bg-[#0A84FF] text-white shrink-0"
+                          disabled={labeling || !editingPersonName.trim()}
+                          onClick={() => savePersonName(p.id)}
+                          className="p-1 rounded bg-[#0A84FF] disabled:bg-[#56565B] text-white shrink-0"
                           title="저장"
                         >
-                          <Check className="w-3 h-3" />
+                          {operation === `rename:${p.id}` ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
                         </button>
                       </div>
                     ) : (
@@ -580,77 +665,170 @@ export function PeopleAIView({
 
       {/* Needs Review Queue */}
       {subTab === 'review' && (
-        <section>
+        <section className="space-y-3">
           {reviewItems.length === 0 ? (
             <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-xs text-[#98989D]">
               확인 대기 중인 애매한 매칭이 없습니다.
             </div>
           ) : (
-            <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#1B1B1F] overflow-hidden">
-              {reviewItems.map((it) => (
-                <div
-                  key={it.face_id}
-                  className="px-4 py-3.5 flex items-center justify-between gap-4 hover:bg-white/[0.02]"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <img
-                      src={it.face_crop_url}
-                      alt="후보 얼굴"
-                      onClick={() => onOpenPhoto(it.media_id)}
-                      className="w-14 h-14 rounded-full object-cover bg-[#111113] cursor-pointer border border-white/[0.14] shrink-0"
-                    />
-                    <span className="text-[#636366] text-xs">≈</span>
-                    {it.person_crop_url && (
-                      <img
-                        src={it.person_crop_url}
-                        alt={it.person_name}
-                        className="w-12 h-12 rounded-full object-cover bg-[#111113] border border-white/[0.08] shrink-0"
-                      />
-                    )}
-                    <div className="min-w-0">
-                      <div className="font-semibold text-[13px] text-[#F5F5F7] truncate">
-                        {it.person_name}?
-                      </div>
-                      <div className="text-[11px] text-[#98989D] tabular-nums">
-                        유사도 {(it.match_score * 100).toFixed(1)}%
-                        {it.margin_score != null ? ` · 마진 ${(it.margin_score * 100).toFixed(1)}%` : ''}
-                      </div>
-                      <div className="text-[10px] text-[#636366] truncate">{it.filename}</div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      onClick={() => handleReviewAction(it.face_id, 'confirm')}
-                      className="px-2.5 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium inline-flex items-center gap-1"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      맞음
-                    </button>
-                    <button
-                      onClick={() => handleReviewAction(it.face_id, 'confirm_as_prototype')}
-                      className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] text-xs inline-flex items-center gap-1"
-                      title="확정 + 대표 얼굴로 추가"
-                    >
-                      <Star className="w-3.5 h-3.5" />
-                      대표추가
-                    </button>
-                    <button
-                      onClick={() => handleReviewAction(it.face_id, 'reject')}
-                      className="px-2 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#98989D] hover:text-white text-xs"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => handleReviewAction(it.face_id, 'ignore')}
-                      className="px-2 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#636366] hover:text-white text-xs"
-                      title="무시"
-                    >
-                      <EyeOff className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-4 py-2.5 text-xs">
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none text-[#E5E5EA]">
+                  <input
+                    type="checkbox"
+                    checked={selectedReviewIds.size > 0 && selectedReviewIds.size === reviewItems.length}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setSelectedReviewIds(new Set(reviewItems.map((r) => r.face_id)))
+                      } else {
+                        setSelectedReviewIds(new Set())
+                      }
+                    }}
+                    className="accent-[#0A84FF] w-3.5 h-3.5"
+                  />
+                  <span>
+                    전체 선택 ({selectedReviewIds.size}/{reviewItems.length})
+                  </span>
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={selectedReviewIds.size === 0 || labeling}
+                    onClick={() => handleBatchReviewAction('confirm')}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-35 text-white text-xs font-medium inline-flex items-center gap-1 transition"
+                  >
+                    {operation === 'batch:confirm' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                    선택 일괄 맞음 ({selectedReviewIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedReviewIds.size === 0 || labeling}
+                    onClick={() => handleBatchReviewAction('confirm_as_prototype')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-35 text-[#F5F5F7] text-xs inline-flex items-center gap-1 transition"
+                  >
+                    {operation === 'batch:confirm_as_prototype' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Star className="w-3.5 h-3.5" />}
+                    일괄 대표추가
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedReviewIds.size === 0 || labeling}
+                    onClick={() => handleBatchReviewAction('reject')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-35 text-[#98989D] hover:text-white text-xs inline-flex items-center gap-1 transition"
+                  >
+                    {operation === 'batch:reject' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
+                    일괄 아님
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedReviewIds.size === 0 || labeling}
+                    onClick={() => handleBatchReviewAction('ignore')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-35 text-[#636366] hover:text-white text-xs inline-flex items-center gap-1 transition"
+                  >
+                    {operation === 'batch:ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    일괄 무시
+                  </button>
                 </div>
-              ))}
-            </div>
+              </div>
+
+              <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#1B1B1F] overflow-hidden">
+                {reviewItems.map((it) => {
+                  const job = jobs.find((j) => j.id === it.face_id)
+                  const isChecked = selectedReviewIds.has(it.face_id)
+                  const reviewPoolIds = Array.from(new Set(reviewItems.map((r) => r.media_id)))
+                  return (
+                    <div
+                      key={it.face_id}
+                      className={`px-4 py-3.5 flex items-center justify-between gap-4 transition ${
+                        isChecked ? 'bg-[#0A84FF]/[0.07]' : 'hover:bg-white/[0.02]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <input
+                          type="checkbox"
+                          disabled={!!job}
+                          checked={isChecked}
+                          onChange={(e) => {
+                            setSelectedReviewIds((prev) => {
+                              const next = new Set(prev)
+                              if (e.target.checked) next.add(it.face_id)
+                              else next.delete(it.face_id)
+                              return next
+                            })
+                          }}
+                          className="accent-[#0A84FF] w-4 h-4 shrink-0 cursor-pointer"
+                        />
+                        <img
+                          src={it.face_crop_url}
+                          alt="후보 얼굴"
+                          onClick={() => onOpenPhoto(it.media_id, reviewPoolIds)}
+                          className="w-14 h-14 rounded-full object-cover bg-[#111113] cursor-pointer border border-white/[0.14] shrink-0"
+                        />
+                        <span className="text-[#636366] text-xs">≈</span>
+                        {it.person_crop_url && (
+                          <img
+                            src={it.person_crop_url}
+                            alt={it.person_name}
+                            className="w-12 h-12 rounded-full object-cover bg-[#111113] border border-white/[0.08] shrink-0"
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-[13px] text-[#F5F5F7] truncate">
+                              {it.person_name}?
+                            </span>
+                            {(it.duplicate_count ?? 1) > 1 && (
+                              <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[10px] text-[#AEAEB2] shrink-0 tabular-nums">
+                                동일 사진 {it.duplicate_count}건 묶음
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[#98989D] tabular-nums">
+                            유사도 {(it.match_score * 100).toFixed(1)}%
+                            {it.margin_score != null ? ` · 마진 ${(it.margin_score * 100).toFixed(1)}%` : ''}
+                          </div>
+                          <div className="text-[10px] text-[#636366] truncate">{it.filename}</div>
+                          {job && <span role="status">{job === jobs[0] ? '처리 중…' : '대기 중'}</span>}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          disabled={!!job || operation !== null}
+                          onClick={() => handleReviewAction(it.face_id, 'confirm', it.person_id)}
+                          className="disabled:opacity-50 disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium inline-flex items-center gap-1"
+                        >
+                          {job?.action === 'confirm' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                          맞음
+                        </button>
+                        <button
+                          disabled={!!job || operation !== null}
+                          onClick={() => handleReviewAction(it.face_id, 'confirm_as_prototype', it.person_id)}
+                          className="disabled:opacity-50 disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] text-xs inline-flex items-center gap-1"
+                          title="확정 + 대표 얼굴로 추가"
+                        >
+                          {job?.action === 'confirm_as_prototype' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Star className="w-3.5 h-3.5" />}
+                          대표추가
+                        </button>
+                        <button
+                          disabled={!!job || operation !== null}
+                          onClick={() => handleReviewAction(it.face_id, 'reject', it.person_id)}
+                          className="disabled:opacity-50 disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#98989D] hover:text-white text-xs"
+                        >
+                          {job?.action === 'reject' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          disabled={!!job || operation !== null}
+                          onClick={() => handleReviewAction(it.face_id, 'ignore', it.person_id)}
+                          className="disabled:opacity-50 disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#636366] hover:text-white text-xs"
+                          title="무시"
+                        >
+                          {job?.action === 'ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </>
           )}
         </section>
       )}

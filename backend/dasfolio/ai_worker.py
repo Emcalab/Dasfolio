@@ -127,7 +127,71 @@ class ResumableAIWorker:
 
     def is_running(self) -> bool:
         with self._lock:
-            return self._thread is not None and self._thread.is_alive()
+            return (self._thread is not None and self._thread.is_alive()) or self._status.state in (
+                "running",
+                "loading_models",
+                "pausing",
+            )
+
+    def run_reid_tracked(
+        self,
+        auto_threshold: float = 0.65,
+        review_threshold: float = 0.45,
+        margin_threshold: float = 0.08,
+    ) -> dict[str, int]:
+        """Run Face Re-ID while streaming live progress to the SSE monitor & status bar."""
+        started_at = time.monotonic()
+        with self._lock:
+            self._status.state = "running"
+            self._status.mode = "face"
+            self._status.stage_label = "인물 Re-ID 재매칭 준비 중..."
+            self._status.processed = 0
+            self._status.total = 0
+            self._status.percent = 0.0
+            self._status.eta_seconds = None
+            self._status.message = None
+            self._emit()
+
+        def _on_progress(done: int, total: int, label: str) -> None:
+            elapsed = max(0.1, time.monotonic() - started_at)
+            pct = round((done / total) * 100.0, 1) if total > 0 else 0.0
+            rate = done / elapsed if done > 0 else 0.0
+            eta = (total - done) / rate if rate > 0 and total > done else None
+            with self._lock:
+                self._status.state = "running"
+                self._status.stage_label = label
+                self._status.processed = done
+                self._status.total = total
+                self._status.percent = min(99.0, pct)
+                self._status.items_per_sec = round(rate, 1)
+                self._status.eta_seconds = round(eta, 1) if eta is not None else None
+                self._emit()
+
+        try:
+            stats = run_high_precision_reid(
+                self.db,
+                auto_threshold=auto_threshold,
+                review_threshold=review_threshold,
+                margin_threshold=margin_threshold,
+                on_progress=_on_progress,
+            )
+            with self._lock:
+                self._status.state = "completed"
+                self._status.stage_label = (
+                    f"인물 Re-ID 완료 (확정 {stats['auto_confirmed']:,} · 확인 필요 {stats['needs_review']:,})"
+                )
+                self._status.percent = 100.0
+                self._status.eta_seconds = 0.0
+                self._refresh_totals()
+                self._emit()
+            return stats
+        except Exception as exc:
+            with self._lock:
+                self._status.state = "error"
+                self._status.stage_label = "인물 Re-ID 오류"
+                self._status.message = str(exc)
+                self._emit()
+            raise
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:

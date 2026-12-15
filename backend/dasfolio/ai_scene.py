@@ -229,6 +229,8 @@ def semantic_search_db(
     min_score: float = 0.04,
     model_id: str | None = None,
     chunk_size: int = 2048,
+    groups: dict[int, list[int]] | None = None,
+    allowed_ids: set[int] | None = None,
 ) -> list[tuple[int, float]]:
     """Run local chunked vectorized cosine similarity search against stored SigLIP 2 embeddings.
 
@@ -243,6 +245,7 @@ def semantic_search_db(
     q_dim = q_vec.shape[0]
     expected_bytes = q_dim * 4
 
+    stack_best: dict[int, tuple[float, int]] = {}
     top_heap: list[tuple[float, int]] = []  # min-heap of (score, media_id)
 
     with db.read() as conn:
@@ -278,11 +281,23 @@ def semantic_search_db(
             for idx in hit_indices:
                 sc = float(scores[idx])
                 mid = ids[int(idx)]
+                if allowed_ids is not None and mid not in allowed_ids:
+                    continue
+                if groups and mid in groups:
+                    key = groups[mid][0]
+                    if key not in stack_best or sc > stack_best[key][0]:
+                        stack_best[key] = (sc, mid)
+                    continue
                 if len(top_heap) < top_k:
                     heapq.heappush(top_heap, (sc, mid))
                 elif sc > top_heap[0][0]:
                     heapq.heapreplace(top_heap, (sc, mid))
 
+    for candidate in stack_best.values():
+        if len(top_heap) < top_k:
+            heapq.heappush(top_heap, candidate)
+        elif candidate[0] > top_heap[0][0]:
+            heapq.heapreplace(top_heap, candidate)
     top_heap.sort(key=lambda x: x[0], reverse=True)
     return [(mid, round(sc, 4)) for sc, mid in top_heap]
 

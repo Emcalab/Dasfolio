@@ -171,3 +171,12 @@ def test_chunked_semantic_search_db_top_k_accuracy(
     # Strictly sorted descending
     scores = [sc for _, sc in hits]
     assert scores == sorted(scores, reverse=True)
+
+    # Copies can cross score chunks. Rank one winner per group before top-k.
+    members = [mid for mid, _ in hits[:3]]
+    groups = {mid: members for mid in members}
+    grouped = semantic_search_db(db, "sunset", top_k=3, min_score=0.01, chunk_size=2, groups=groups)
+    assert grouped == [hits[0], *hits[3:5]]
+    filtered = semantic_search_db(db, "sunset", top_k=2, min_score=0.01, chunk_size=2,
+                                  groups=groups, allowed_ids={mid for mid, _ in hits[1:]})
+    assert filtered == [hits[1], hits[3]]

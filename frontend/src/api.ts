@@ -71,7 +71,10 @@ export function formatEta(sec: number | null | undefined): string {
 export const api = {
   getSettings: () => apiFetch<SettingsPayload>('/api/settings'),
   patchRuntimeSettings: (payload: Record<string, unknown>) =>
-    apiFetch<{ runtime: SettingsPayload['runtime'] }>('/api/settings/runtime', {
+    apiFetch<{
+      runtime: SettingsPayload['runtime']
+      reid?: { auto_confirmed: number; needs_review: number; unassigned: number } | null
+    }>('/api/settings/runtime', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
@@ -190,8 +193,10 @@ export const api = {
     filter: MediaFilter,
     cursor?: { captured_at: string; id: number } | null,
     limit = 120,
+    stackSimilar = true,
   ) => {
     const p = new URLSearchParams()
+    if (stackSimilar) p.set('stack_similar', 'true')
     p.set('limit', String(limit))
     if (filter.q) p.set('q', filter.q)
     if (filter.storage_id != null) p.set('storage_id', String(filter.storage_id))
@@ -214,6 +219,7 @@ export const api = {
     if (filter.favorite) p.set('favorite', 'true')
     if (filter.min_rating) p.set('min_rating', String(filter.min_rating))
     if (filter.pick_flag) p.set('pick_flag', filter.pick_flag)
+    if (filter.sort) p.set('sort', filter.sort)
     if (cursor) {
       p.set('cursor_captured_at', cursor.captured_at)
       p.set('cursor_id', String(cursor.id))
@@ -222,10 +228,15 @@ export const api = {
       items: MediaItem[]
       total: number
       has_more: boolean
+      stacks_pending?: boolean
       next_cursor: { captured_at: string; id: number } | null
     }>(`/api/media?${p.toString()}`)
   },
 
+  getPhotoStack: (id: number) =>
+    apiFetch<Array<{ id: number; filename: string; kind: 'original' | 'exact' | 'similar' }>>(
+      `/api/media/${id}/similar`,
+    ),
   getMediaDetail: (id: number) => apiFetch<MediaItem>(`/api/media/${id}`),
   patchMedia: (id: number, payload: Record<string, unknown>) =>
     apiFetch<{ ok: boolean }>(`/api/media/${id}`, {
@@ -400,10 +411,23 @@ export const api = {
   reviewFace: (
     face_id: number,
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+    expected_person_id?: number,
   ) =>
-    apiFetch<{ ok: boolean }>(`/api/ai/faces/${face_id}/review`, {
+    apiFetch<{ ok: boolean; processed?: number }>(`/api/ai/faces/${face_id}/review`, {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, expected_person_id }),
+    }),
+  reviewFacesBatch: (
+    face_ids: number[],
+    action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+  ) =>
+    apiFetch<{
+      ok: boolean
+      processed: number
+      reid?: { auto_confirmed: number; needs_review: number; unassigned: number } | null
+    }>('/api/ai/faces/review/batch', {
+      method: 'POST',
+      body: JSON.stringify({ face_ids, action }),
     }),
   runReID: () =>
     apiFetch<{ ok: boolean; reid: { auto_confirmed: number; needs_review: number; unassigned: number } }>(
@@ -411,9 +435,9 @@ export const api = {
       { method: 'POST' },
     ),
 
-  semanticSearch: (q: string, limit = 80) =>
+  semanticSearch: (q: string, limit = 80, stackSimilar = true) =>
     apiFetch<{ items: MediaItem[]; total: number }>(
-      `/api/ai/semantic-search?q=${encodeURIComponent(q)}&limit=${limit}`,
+      `/api/ai/semantic-search?q=${encodeURIComponent(q)}&limit=${limit}&stack_similar=${stackSimilar}`,
     ),
 
   listAIModels: () => apiFetch<AIModelCatalogPayload>('/api/ai/models'),

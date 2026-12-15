@@ -132,6 +132,8 @@ export default function App() {
 
   const [filter, setFilter] = useState<MediaFilter>({ stack_pairs: true })
   const [searchInput, setSearchInput] = useState('')
+  const [stackSimilar, setStackSimilar] = useState(true)
+  const [stackState, setStackState] = useState<'idle' | 'pending' | 'ready'>('idle')
   const [semanticMode, setSemanticMode] = useState(false)
   const [items, setItems] = useState<MediaItem[]>([])
   const [total, setTotal] = useState(0)
@@ -334,6 +336,8 @@ export default function App() {
             loadMetaState()
           }
           prevAiBusy = Boolean(nextReady.any_busy)
+        } else if (parsed.type === 'photo_stacks_ready') {
+          setStackState('ready')
         } else if (parsed.type === 'storage_status') {
           loadMetaState()
         } else if (parsed.type === 'das_connected_notice' && parsed.data?.message) {
@@ -363,14 +367,15 @@ export default function App() {
       setLoadingMedia(true)
       try {
         if (semanticMode && effectiveFilter.q) {
-          const res = await api.semanticSearch(effectiveFilter.q, 80)
+          const res = await api.semanticSearch(effectiveFilter.q, 80, stackSimilar)
           if (seq !== mediaReqSeqRef.current) return
           setItems(res.items)
           setTotal(res.total)
           setHasMore(false)
+          setStackState('idle')
           setNextCursor(null)
         } else {
-          const res = await api.queryMedia(effectiveFilter, reset ? null : cursorArg, 120)
+          const res = await api.queryMedia(effectiveFilter, reset ? null : cursorArg, 120, stackSimilar)
           if (seq !== mediaReqSeqRef.current) return
           setItems((prev) => {
             if (reset) return res.items
@@ -378,6 +383,7 @@ export default function App() {
             return [...prev, ...res.items.filter((x) => !seen.has(x.id))]
           })
           setTotal(res.total)
+          if (reset || res.stacks_pending) setStackState(res.stacks_pending ? 'pending' : 'idle')
           setHasMore(res.has_more)
           setNextCursor(res.next_cursor)
         }
@@ -391,8 +397,16 @@ export default function App() {
         }
       }
     },
-    [effectiveFilter, semanticMode, notify],
+    [effectiveFilter, semanticMode, stackSimilar, notify],
   )
+
+  useEffect(() => {
+    // Avoid moving a scrolled gallery or losing a selection while the user is working.
+    if (stackState !== 'ready' || !stackSimilar || (tab !== 'timeline' && tab !== 'raw')) return
+    if (detailId !== null || selectedIds.size || items.length > 120 || loadingMedia) return
+    setStackState('idle')
+    void loadMedia(true)
+  }, [stackState, stackSimilar, tab, detailId, selectedIds.size, items.length, loadingMedia, loadMedia])
 
   // Infinite scroll: automatically preload next batch ~600px before reaching the bottom
   useEffect(() => {
@@ -750,10 +764,11 @@ export default function App() {
     }
   }
 
-  function navigateDetail(dir: -1 | 1) {
+  function navigateDetail(dir: -1 | 1, anchor?: number) {
     if (detailId == null) return
     const navList = detailNavIds ?? items.map((x) => x.id)
-    const idx = navList.indexOf(detailId)
+    const current = navList.indexOf(detailId)
+    const idx = current < 0 && anchor != null ? navList.indexOf(anchor) : current
     if (idx === -1) return
     const target = navList[idx + dir]
     if (target != null) setDetailId(target)
@@ -1473,6 +1488,15 @@ export default function App() {
                   </label>
                 )}
 
+                <label className="inline-flex items-center gap-1.5 text-xs text-[#98989D] cursor-pointer px-1">
+                  <input type="checkbox" checked={stackSimilar} className="accent-[#0A84FF]"
+                    onChange={(e) => {
+                      setSelectedIds(new Set())
+                      lastSelectedIdxRef.current = null
+                      setStackSimilar(e.target.checked)
+                    }} />
+                  비슷한 사진 묶기
+                </label>
                 <div className="flex items-center gap-2 ml-auto">
                   {/* Apple Photos–style Thumbnail Size Slider + Aspect Ratio Toggle */}
                   <div
@@ -1526,6 +1550,21 @@ export default function App() {
                       )}
                     </button>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilter((f) => ({
+                        ...f,
+                        sort: f.sort === 'oldest' ? 'newest' : 'oldest',
+                      }))
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] text-xs text-[#E5E5EA] transition"
+                    title="날짜 정렬 방향 전환"
+                  >
+                    <Calendar className="w-3.5 h-3.5 text-[#98989D]" />
+                    {filter.sort === 'oldest' ? '오래된순 ↑' : '최신순 ↓'}
+                  </button>
 
                   {hasActiveFilters && (
                     <div className="flex items-center gap-1.5">
@@ -1827,6 +1866,14 @@ export default function App() {
                   <div className="flex items-center justify-between text-[11px] text-[#636366] tabular-nums">
                     <span>
                       {total.toLocaleString()}항목 중 {items.length.toLocaleString()}개 표시
+                      {stackSimilar && stackState === 'pending' && (
+                        <span role="status" className="ml-3 text-[#98989D]">비슷한 사진 정리 중…</span>
+                      )}
+                      {stackSimilar && stackState === 'ready' && (
+                        <button disabled={selectedIds.size > 0 || loadingMedia}
+                          className="ml-3 text-[#0A84FF] disabled:text-[#98989D]"
+                          onClick={() => void loadMedia(true)}>사진 묶음 반영하기</button>
+                      )}
                     </span>
                     {selectedIds.size > 0 && (
                       <button
@@ -1902,6 +1949,12 @@ export default function App() {
 
                               {/* Subtle Glass Corner Badges */}
                               <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
+                                {(item.stack_count ?? 0) > 1 && (
+                                  <span className="inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-1 text-[11px] text-white"
+                                    title="열어서 묶음 안의 사진 보기" aria-label={`사진 ${item.stack_count}장 묶음`}>
+                                    <Layers size={13} /> {item.stack_count}장
+                                  </span>
+                                )}
                                 {item.pair_group_id && tab !== 'raw' && (
                                   <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95">
                                     RAW+JPG
@@ -2057,8 +2110,8 @@ export default function App() {
               setSemanticMode(false)
               setTab('timeline')
             }}
-            onOpenPhoto={(mid) => {
-              setDetailNavIds([mid])
+            onOpenPhoto={(mid, poolIds) => {
+              setDetailNavIds(poolIds && poolIds.length > 0 ? poolIds : [mid])
               setDetailId(mid)
             }}
             onNotify={notify}

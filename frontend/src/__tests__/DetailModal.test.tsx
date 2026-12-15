@@ -128,3 +128,37 @@ describe('DetailModal AI-estimated location metadata', () => {
     vi.restoreAllMocks()
   })
 })
+
+it('keeps the stack selectable and locks face saving until a rejected request settles', async () => {
+  vi.spyOn(api, 'getPhotoStack').mockResolvedValue([
+    { id: 77, filename: 'source.jpg', kind: 'original' },
+    { id: 78, filename: 'variant.jpg', kind: 'similar' },
+  ])
+  vi.spyOn(api, 'getMediaDetail').mockResolvedValue({
+    ...AI_GEO_MEDIA, faces: [{
+      id: 10, bbox_x: 0, bbox_y: 0, bbox_w: 0.2, bbox_h: 0.2, det_score: 1,
+      quality_pass: 1, blur_score: null, pose_yaw: null, person_id: null,
+      person_name: null, match_state: 'unassigned', match_score: null,
+      margin_score: null, crop_url: '/crop',
+    }],
+  })
+  let reject!: (e: Error) => void
+  const label = vi.spyOn(api, 'labelFace').mockImplementation(() => new Promise((_, fail) => { reject = fail }))
+  const select = vi.fn()
+  const notify = vi.fn()
+  render(<DetailModal mediaId={77} onClose={vi.fn()} onNavigate={vi.fn()} onSelectId={select}
+    onUpdated={vi.fn()} onNotify={notify} isLocalClient />)
+  fireEvent.click(await screen.findByAltText('variant.jpg'))
+  expect(select).toHaveBeenCalledWith(78)
+  fireEvent.click(screen.getByAltText('얼굴'))
+  const input = screen.getByPlaceholderText('인물 이름 입력...')
+  fireEvent.change(input, { target: { value: 'test' } })
+  fireEvent.click(screen.getByText('저장'))
+  expect(screen.getByText('저장 중…')).toBeDisabled()
+  fireEvent.keyDown(input, { key: 'Enter' })
+  expect(label).toHaveBeenCalledTimes(1)
+  reject(new Error('retry'))
+  expect(await screen.findByText('저장')).toBeEnabled()
+  expect(notify).toHaveBeenCalledWith('retry')
+  vi.restoreAllMocks()
+})
