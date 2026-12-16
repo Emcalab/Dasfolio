@@ -80,7 +80,7 @@ def login(env, preset="owner", extra=None):
 
 def test_route_whitelist(env):
     actual = [(method, route.path) for route in env.app.routes for method in route.methods]
-    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 47
+    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 48
     assert set(actual) == MOBILE_ALLOWED_ROUTES
     assert all(path.startswith(API + "/") for _, path in actual)
     for path in ("/docs", "/redoc", "/openapi.json", API + "/openapi.json", "/api/mobile-admin/status"):
@@ -390,3 +390,35 @@ def test_similar_photos_shared_and_filtered(env):
     with env.state.db.write() as conn:
         conn.execute("UPDATE media_items SET hidden=1 WHERE id=4")
     assert [p["id"] for p in env.client.get(API + path).json()] == [2, 3]
+
+
+def test_mobile_ignore_proposal(env):
+    import numpy as np
+    from dasfolio.ai_face import embedding_to_blob
+
+    vector = embedding_to_blob(np.ones(512, dtype=np.float32))
+    with env.state.db.write() as conn:
+        conn.execute("UPDATE face_detections SET embedding_blob=? WHERE id=1", (vector,))
+        conn.executemany("""INSERT INTO face_detections
+            (media_id,bbox_x,bbox_y,bbox_w,bbox_h,embedding_blob,created_at)
+            VALUES (?,?,0,.1,.1,?,?)""",
+            [(2 if i == 10 else 1, i / 12, vector, utcnow_iso()) for i in range(1, 11)])
+    url = API + "/faces/proposals"
+    login(env, "friend_readonly")
+    assert env.client.post(url + "/ignore", json={"face_ids": [1]}).status_code == 403
+    login(env)
+    group = env.client.get(url).json()["proposals"][0]
+    assert group["count"] == 11
+    payload = {"face_ids": group["face_ids"] + [1]}
+    assert env.client.post(API + "/faces/label", json={
+        "face_id": 1, "name": "Test", "run_reid_now": False,
+    }).is_success
+    with env.state.db.write() as conn:
+        conn.execute("UPDATE media_items SET hidden=1 WHERE id=2")
+    assert env.client.post(url + "/ignore", json=payload).json() == {
+        "ok": True, "processed": 9, "skipped": 2,
+    }
+    assert env.client.get(url).json()["proposals"] == []
+    with env.state.db.read() as conn:
+        assert conn.execute("SELECT person_id FROM face_detections WHERE id=1").fetchone()[0]
+        assert conn.execute("SELECT match_state FROM face_detections WHERE id=11").fetchone()[0] == "unassigned"

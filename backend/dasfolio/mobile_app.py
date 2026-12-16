@@ -18,7 +18,7 @@ from .ai_face import (
 )
 from .ai_scene import semantic_search_db
 from .app import (AlbumCreateReq, AlbumSaveFromFilterReq, AppState, BatchMediaReq,
-                  FaceBatchReviewReq, FaceLabelReq, FaceReviewReq, MediaUpdateReq, SmartCategoryReq)
+                  FaceBatchReviewReq, FaceLabelReq, FaceReviewReq, IgnoreProposalReq, MediaUpdateReq, SmartCategoryReq)
 from .db import utcnow_iso
 from .media_utils import generate_webp_image
 from .mobile_security import AuthenticatedDevice, AuthError
@@ -35,7 +35,7 @@ MOBILE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
             media/{media_id}/original facets tags map/clusters raw/summary directories albums smart-categories
             people faces/{face_id}/crop faces/proposals faces/review-queue status audit/summary changes""",
         "POST": """pair/submit pair/poll session/rotate media/batch search search/semantic
-            albums albums/save-from-filter smart-categories faces/label faces/review/batch faces/{face_id}/review
+            albums albums/save-from-filter smart-categories faces/label faces/proposals/ignore faces/review/batch faces/{face_id}/review
             indexer/pause indexer/resume indexer/sync""",
         "PATCH": "media/{media_id}",
         "PUT": "albums/{album_id}/items/{media_id}",
@@ -1267,6 +1267,20 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                 margin_threshold=settings.face_reid_margin_threshold,
             )
         return res
+
+    @app.post(BASE + "/faces/proposals/ignore")
+    def ignore_proposal(req: IgnoreProposalReq, device=review):
+        ids = set(req.face_ids)
+        with state.db.write() as conn:
+            # Visibility and assignments can change while the card is queued.
+            processed = conn.executemany(f"""
+                UPDATE face_detections
+                SET match_state='ignored', match_score=NULL, margin_score=NULL
+                WHERE id=? AND person_id IS NULL AND match_state='unassigned'
+                  AND EXISTS (SELECT 1 FROM media_items m
+                              WHERE m.id=face_detections.media_id AND {VISIBLE})
+            """, [(fid,) for fid in ids]).rowcount
+        return {"ok": True, "processed": processed, "skipped": len(ids) - processed}
 
     @app.post(BASE + "/faces/review/batch")
     def review_faces_batch(req: FaceBatchReviewReq, device=review):

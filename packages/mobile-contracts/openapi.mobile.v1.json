@@ -2448,6 +2448,54 @@
         }
       }
     },
+    "/api/mobile/v1/faces/proposals/ignore": {
+      "post": {
+        "summary": "Ignore Proposal",
+        "operationId": "ignore_proposal_api_mobile_v1_faces_proposals_ignore_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IgnoreProposalReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mobile/v1/faces/review/batch": {
       "post": {
         "summary": "Review Faces Batch",
@@ -3365,6 +3413,24 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "IgnoreProposalReq": {
+        "properties": {
+          "face_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 4000,
+            "minItems": 1,
+            "title": "Face Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "face_ids"
+        ],
+        "title": "IgnoreProposalReq"
       },
       "Media": {
         "properties": {
