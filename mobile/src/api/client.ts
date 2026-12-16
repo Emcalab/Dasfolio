@@ -324,6 +324,11 @@ export const mobileApi = {
   listPeople: () => request<{ people: MobilePersonItem[] }>('/people'),
   getFaceProposals: (maxProposals = 30) =>
     request<{ proposals: MobileFaceProposalItem[] }>(`/faces/proposals?max_proposals=${maxProposals}`),
+  ignoreFaceProposal: (face_ids: number[]) =>
+    request<{ ok: boolean; processed: number; skipped: number }>('/faces/proposals/ignore', {
+      method: 'POST',
+      body: JSON.stringify({ face_ids }),
+    }),
   getFaceReviewQueue: (limit = 60) =>
     request<{ items: MobileFaceReviewItem[] }>(`/faces/review-queue?limit=${limit}`),
   labelFace: (payload: {

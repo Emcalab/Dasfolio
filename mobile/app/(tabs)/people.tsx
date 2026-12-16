@@ -392,6 +392,9 @@ function Directory({ review }: { review: boolean }) {
             const job = jobs.find((j) => j.id === id)
             const pending = !!job || busy
             const name = names[id] ?? ''
+            const ignoring = job?.action === 'ignore'
+            const labeling = job?.action === 'label'
+            const progress = job === jobs[0] ? '처리 중…' : '대기 중'
             const poolIds =
               proposal.media_ids && proposal.media_ids.length > 0
                 ? proposal.media_ids
@@ -437,7 +440,7 @@ function Directory({ review }: { review: boolean }) {
                   />
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityState={{ disabled: !name.trim() || pending, busy: pending }}
+                    accessibilityState={{ disabled: !name.trim() || pending, busy: labeling }}
                     style={pending ? styles.busyButton : undefined}
                     disabled={!name.trim() || pending}
                     hitSlop={8}
@@ -451,9 +454,27 @@ function Directory({ review }: { review: boolean }) {
                       )
                     }
                   >
-                    {pending && <ActivityIndicator size="small" color="#fff" />}
+                    {labeling && <ActivityIndicator size="small" color="#fff" />}
                     <Text style={pending ? styles.busyText : name.trim() ? title : detail}>
-                      {job && job !== jobs[0] ? '대기 중' : pending ? '처리 중…' : '등록'}
+                      {labeling ? progress : '등록'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`유사 얼굴 ${proposal.count}건 전체 무시`}
+                    accessibilityState={{ disabled: pending, busy: ignoring }}
+                    disabled={pending}
+                    style={pending ? styles.busyButton : styles.ignoreButton}
+                    onPress={() => queueFace(id, 'ignore', async () => {
+                      const { processed, skipped } = await mobileApi.ignoreFaceProposal(proposal.face_ids)
+                      if (faceQueue === getFaceQueue() && skipped > 0) {
+                        Alert.alert('전체 무시 결과', `${processed}건을 무시하고 상태가 바뀐 ${skipped}건은 제외했습니다.`)
+                      }
+                    })}
+                  >
+                    {ignoring && <ActivityIndicator size="small" color="#fff" />}
+                    <Text style={pending ? styles.busyText : detail}>
+                      {ignoring ? progress : '전체 무시'}
                     </Text>
                   </Pressable>
                 </View>
@@ -466,6 +487,7 @@ function Directory({ review }: { review: boolean }) {
 }
 
 const styles = StyleSheet.create({
+  ignoreButton: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 6 },
   busyButton: {
     flexDirection: 'row',
     alignItems: 'center',
