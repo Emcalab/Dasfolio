@@ -1,0 +1,1505 @@
+"""Isolated, allowlisted mobile API over the desktop's shared state."""
+import mimetypes
+import sqlite3
+from contextlib import ExitStack, contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
+
+from .ai_face import (
+    build_representative_face_proposals,
+    find_existing_person_id,
+    normalize_person_name,
+    run_high_precision_reid,
+)
+from .ai_scene import semantic_search_db
+from .app import (AlbumCreateReq, AlbumSaveFromFilterReq, AppState, BatchMediaReq,
+                  FaceBatchReviewReq, FaceLabelReq, FaceReviewReq, IgnoreProposalReq, MediaUpdateReq, SmartCategoryReq)
+from .similar import timeline_key
+from .db import utcnow_iso
+from .face_directory import MOBILE_VISIBLE as VISIBLE
+from .media_utils import generate_webp_image
+from .mobile_security import AuthenticatedDevice, AuthError
+from .search_expand import expand_search_token, normalize_query_text
+from .storage_coord import StorageQuiescingError, parse_http_range
+from .volumes import get_storage_thumb_dir, resolve_storage_mount
+
+BASE = "/api/mobile/v1"
+MOBILE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    (method, BASE + "/" + path)
+    for method, paths in {
+        "GET": """health session dashboard timeline/buckets media media/{media_id}
+            media/{media_id}/similar media/{media_id}/thumb media/{media_id}/preview media/{media_id}/stream
+            media/{media_id}/original facets tags map/clusters raw/summary directories albums smart-categories
+            people faces/{face_id}/crop faces/proposals faces/review-queue faces/reid/status status audit/summary changes""",
+        "POST": """pair/submit pair/poll session/rotate media/batch media/metadata search search/semantic
+            albums albums/save-from-filter smart-categories faces/label faces/proposals/ignore faces/review/batch faces/{face_id}/review
+            indexer/pause indexer/resume indexer/sync""",
+        "PATCH": "media/{media_id}",
+        "PUT": "albums/{album_id}/items/{media_id}",
+        "DELETE": """session media/{media_id}/ai-location albums/{album_id}/items/{media_id}
+            albums/{album_id} smart-categories/{cat_id}""",
+    }.items() for path in paths.split()
+)
+
+FACES = f"""FROM face_detections f JOIN media_items m ON f.media_id=m.id
+            LEFT JOIN people p ON p.id=f.person_id WHERE {VISIBLE} AND coalesce(p.hidden,0)=0"""
+
+
+class Pair(BaseModel):
+    pair_id: str | None = None
+    secret_or_code: str = Field(validation_alias=AliasChoices("secret_or_code", "code", "secret"))
+    passphrase: str
+    device_name: str = "Mobile"
+    platform: str = "unknown"
+    app_version: str = ""
+
+
+class Poll(BaseModel):
+    pair_id: str
+    poll_secret: str
+
+
+class Media(BaseModel):
+    stack_count: int | None = None
+    id: int
+    storage_id: int
+    filename: str
+    ext: str = ""
+    media_type: str
+    file_size: int = 0
+    captured_at: str | None
+    date_estimated: bool | None = None
+    width: int | None
+    height: int | None
+    duration_sec: float | None
+    place_display: str | None
+    place_country: str | None = None
+    gps_source: str | None = None
+    gps_confidence: float | None = None
+    camera_model: str | None
+    lens_model: str | None = None
+    focal_length: float | None = None
+    aperture: float | None = None
+    shutter_speed: str | None = None
+    iso: int | None = None
+    pair_group_id: str | None = None
+    favorite: bool
+    rating: int
+    pick_flag: str
+    updated_at: str
+    is_online: bool = False
+    dir_path: str | None = None
+    ai_score: float | None = None
+
+
+class MediaTagDTO(BaseModel):
+    id: int
+    name: str
+    category: str
+    source: str
+    confidence: float
+
+
+class MediaAlbumDTO(BaseModel):
+    id: int
+    name: str
+
+
+class MediaFaceDTO(BaseModel):
+    id: int
+    bbox_x: float
+    bbox_y: float
+    bbox_w: float
+    bbox_h: float
+    person_id: int | None = None
+    person_name: str | None = None
+    match_state: str
+    match_score: float | None = None
+
+
+class PhotoMatch(BaseModel):
+    id: int
+    filename: str
+    kind: Literal["original", "exact", "similar"]
+
+
+class MediaDetail(Media):
+    tags: list[MediaTagDTO] = Field(default_factory=list)
+    albums: list[MediaAlbumDTO] = Field(default_factory=list)
+    faces: list[MediaFaceDTO] = Field(default_factory=list)
+
+
+class MetadataEdit(BaseModel):
+    write_originals: bool = Field(default=False, strict=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    media_ids: list[int] = Field(min_length=1, max_length=1000)
+    capture_date: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    place_name: str | None = Field(default=None, min_length=1, max_length=150)
+
+
+class MediaPage(BaseModel):
+    items: list[Media]
+    total: int
+
+
+class Changes(BaseModel):
+    items: list[Media]
+    catalog_epoch: int
+
+
+class Filters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    q: str = Field("", max_length=256, validation_alias=AliasChoices("q", "query"))
+    media_type: str | None = None
+    raw_ext: str | None = None
+    raw_pair_filter: str | None = None
+    stack_pairs: bool = False
+    storage_id: int | None = None
+    favorite: bool | None = None
+    rating: int | None = None
+    min_rating: int | None = None
+    pick_flag: str | None = None
+    year: int | None = None
+    month: int | None = None
+    place_country: str | None = None
+    gps_source: str | None = None
+    camera_model: str | None = None
+    lens_model: str | None = None
+    dir_path: str | None = None
+    album_id: int | None = None
+    tag_id: int | None = None
+    person_id: int | None = None
+    min_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    max_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    min_lon: float | None = Field(default=None, ge=-180.0, le=180.0)
+    max_lon: float | None = Field(default=None, ge=-180.0, le=180.0)
+    sort: Literal["newest", "oldest"] = "newest"
+
+
+class Search(Filters):
+    stack_similar: bool = False
+    limit: int = Field(60, ge=1, le=200)
+    offset: int = Field(0, ge=0)
+
+
+class Semantic(BaseModel):
+    filters: Filters | None = None
+    stack_similar: bool = False
+    q: str = Field(min_length=1, max_length=256, validation_alias=AliasChoices("q", "query"))
+    limit: int = Field(60, ge=1, le=200)
+
+
+def require(device, scope):
+    if scope not in device.scopes:
+        raise AuthError("INSUFFICIENT_SCOPE", "권한이 부족합니다.", 403)
+
+
+def media_dto(row, device, score=None, online_storages: set[int] | None = None):
+    data = dict(row)
+    if data.get("date_source") in ("filename", "folder"):
+        data["date_estimated"] = True
+    if data.get("date_source") == "mtime":
+        data["captured_at"] = None
+    if "search:folders" not in device.scopes:
+        data.pop("dir_path", None)
+        # The catalog pair key embeds a folder path. Only the badge is needed here.
+        if data.get("pair_group_id"):
+            data["pair_group_id"] = f"paired-{data['id']}"
+    is_online = (int(data["storage_id"]) in online_storages) if online_storages is not None else False
+    return Media(**data, is_online=is_online, ai_score=score)
+
+
+def conditions(filters, device):
+    clauses, args = [VISIBLE], []
+    if filters.year is not None or filters.month is not None:
+        clauses.append("m.date_source IS NOT 'mtime'")
+    if filters.dir_path is not None:
+        require(device, "search:folders")
+    if filters.person_id is not None:
+        require(device, "people:read")
+    for key in (
+        "media_type",
+        "storage_id",
+        "favorite",
+        "rating",
+        "pick_flag",
+        "year",
+        "month",
+        "place_country",
+        "camera_model",
+        "lens_model",
+        "dir_path",
+    ):
+        value = getattr(filters, key)
+        if value is not None:
+            column = "capture_" + key if key in ("year", "month") else key
+            clauses.append(f"m.{column}=?")
+            args.append(value)
+    if filters.min_rating is not None and filters.min_rating > 0:
+        clauses.append("m.rating >= ?")
+        args.append(filters.min_rating)
+    if filters.raw_ext:
+        ext_norm = filters.raw_ext if filters.raw_ext.startswith(".") else f".{filters.raw_ext}"
+        clauses.append("lower(m.ext)=?")
+        args.append(ext_norm.lower())
+    if filters.raw_pair_filter == "paired":
+        clauses.append("m.pair_group_id IS NOT NULL")
+    elif filters.raw_pair_filter == "raw_only":
+        clauses.append("m.media_type='raw' AND m.pair_group_id IS NULL")
+    if filters.stack_pairs and filters.media_type != "raw":
+        clauses.append("NOT (m.media_type='raw' AND m.pair_group_id IS NOT NULL)")
+    if filters.gps_source == "none":
+        clauses.append("m.gps_lat IS NULL")
+    elif filters.gps_source in ("exif", "inferred_time", "inferred_folder", "ai_estimated"):
+        clauses.append("m.gps_source=?")
+        args.append(filters.gps_source)
+    if filters.min_lat is not None and filters.max_lat is not None:
+        clauses.append("m.gps_lat IS NOT NULL AND m.gps_lat BETWEEN ? AND ?")
+        args.extend([float(min(filters.min_lat, filters.max_lat)), float(max(filters.min_lat, filters.max_lat))])
+    if filters.min_lon is not None and filters.max_lon is not None:
+        lo, hi = float(filters.min_lon), float(filters.max_lon)
+        if lo <= hi:
+            clauses.append("m.gps_lon IS NOT NULL AND m.gps_lon BETWEEN ? AND ?")
+            args.extend([lo, hi])
+        else:
+            clauses.append("m.gps_lon IS NOT NULL AND (m.gps_lon >= ? OR m.gps_lon <= ?)")
+            args.extend([lo, hi])
+    if filters.album_id is not None:
+        clauses.append("m.id IN (SELECT media_id FROM album_items WHERE album_id=?)")
+        args.append(filters.album_id)
+    if filters.person_id is not None:
+        clauses.append("""m.id IN (SELECT f.media_id FROM face_detections f JOIN people p
+            ON p.id=f.person_id WHERE p.hidden=0 AND p.id=? AND
+            f.match_state IN ('user_confirmed','auto_confirmed'))""")
+        args.append(filters.person_id)
+    tags = "FROM media_tags mt JOIN tags t ON mt.tag_id=t.id WHERE mt.media_id=m.id"
+    if "search:folders" not in device.scopes:
+        tags += " AND t.category!='folder' AND mt.source!='folder_rule'"
+    if "people:read" not in device.scopes:
+        tags += " AND t.category!='person'"
+    if filters.tag_id is not None:
+        clauses.append(f"EXISTS (SELECT 1 {tags} AND t.id=?)")
+        args.append(filters.tag_id)
+    # Desktop FTS also indexes filesystem paths. Expand terms only over permitted columns.
+    fields = ["filename", "place_display", "place_aliases_en", "camera_model", "lens_model"]
+    if "search:folders" in device.scopes:
+        fields.append("dir_path")
+    expression = " || ' ' || ".join(f"coalesce(m.{name},'')" for name in fields)
+    for token in normalize_query_text(filters.q).split():
+        terms = "\x1f".join(t.lower() for t in expand_search_token(token))
+        clauses.append(f"""(dasfolio_contains_any({expression}, ?) OR EXISTS (
+            SELECT 1 {tags} AND dasfolio_contains_any(t.name, ?)))""")
+        args.extend([terms, terms])
+    return " AND ".join(clauses), args
+
+
+def one(conn, sql, params):
+    row = conn.execute(sql, params).fetchone()
+    if row is None:
+        raise HTTPException(404)
+    return row
+
+
+def visible(conn, mid):
+    return one(conn, f"SELECT m.* FROM media_items m WHERE {VISIBLE} AND m.id=?", (mid,))
+
+
+def inside(base, relative):
+    root = Path(base).expanduser().resolve()
+    path = (root / relative).resolve()
+    if not relative or Path(relative).is_absolute() or not path.is_relative_to(root):
+        raise HTTPException(404)
+    return path
+
+
+def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, redirect_slashes=False,
+                  openapi_url=BASE + "/openapi.json" if include_openapi else None)
+    security = state.mobile_security
+    coord = state.storage_coord
+
+    @app.exception_handler(AuthError)
+    async def auth_error(request, err):
+        return JSONResponse({"detail": err.message, "code": err.code}, err.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, err):
+        return JSONResponse({"detail": "Invalid request"}, 422)
+
+    @app.exception_handler(sqlite3.IntegrityError)
+    async def conflict(request, err):
+        return JSONResponse({"detail": "Conflict"}, 409)
+
+    @app.exception_handler(StorageQuiescingError)
+    async def quiescing(request, err):
+        return JSONResponse({"detail": "Storage unavailable"}, 503)
+
+    def authenticate(authorization: str = Header("")) -> AuthenticatedDevice:
+        scheme, _, token = authorization.partition(" ")
+        return security.authenticate_token(token.strip() if scheme.lower() == "bearer" else "")
+
+    def recheck(request, device):
+        # A revoke or catalog swap may have completed while waiting for a lock.
+        current = authenticate(request.headers.get("authorization", ""))
+        if current.catalog_epoch != device.catalog_epoch or current.scopes != device.scopes:
+            raise HTTPException(409)
+
+    def scoped(scope):
+        def check(device=Depends(authenticate)):
+            require(device, scope)
+            return device
+        return Depends(check)
+
+    library = scoped("library:read")
+    curate = scoped("curate:write")
+    review = scoped("people:review")
+    control = scoped("indexer:control")
+
+    @app.get(BASE + "/health")
+    def health():
+        return {"ok": True}
+
+    @app.post(BASE + "/pair/submit")
+    def pair(req: Pair):
+        return security.submit_pairing(**req.model_dump())
+
+    @app.post(BASE + "/pair/poll")
+    def poll(req: Poll):
+        return security.poll_pairing(req.pair_id, req.poll_secret)
+
+    @app.get(BASE + "/session")
+    def session(device=Depends(authenticate)):
+        return device
+
+    @app.post(BASE + "/session/rotate")
+    def rotate(device=Depends(authenticate)):
+        return security.rotate_token(device)
+
+    @app.delete(BASE + "/session")
+    def logout(device=Depends(authenticate)):
+        security.revoke_device(device.device_id, "logout")
+        coord.revoke_device_streams(device.device_id)
+        return {"ok": True}
+
+    def rows(sql, args=()):
+        with state.db.read() as conn:
+            return [dict(r) for r in conn.execute(sql, args)]
+
+    def online_storage_ids(conn) -> set[int]:
+        return {
+            int(r["id"])
+            for r in conn.execute("SELECT id FROM storages WHERE status='online'").fetchall()
+        }
+
+    def listing(req, device):
+        where, args = conditions(req, device)
+        source = " FROM media_items m WHERE " + where
+        order_dir = "ASC" if getattr(req, "sort", "newest") == "oldest" else "DESC"
+        with state.db.read() as conn:
+            online_ids = online_storage_ids(conn)
+            if req.stack_similar:
+                items, total = state.db.photo_stacks.page(
+                    conn, where, args, order_dir, req.limit, offset=req.offset
+                )
+                return {"items": [media_dto(r, device, online_storages=online_ids) for r in items], "total": total}
+            total = conn.execute("SELECT count(*)" + source, args).fetchone()[0]
+            items = conn.execute(
+                f"SELECT m.*{source} ORDER BY {timeline_key(order_dir)} {order_dir}, id {order_dir} LIMIT ? OFFSET ?",
+                (*args, req.limit, req.offset),
+            )
+            return {"items": [media_dto(r, device, online_storages=online_ids) for r in items], "total": total}
+
+    @app.get(BASE + "/media", response_model=MediaPage, response_model_exclude_none=True)
+    def media(req: Search = Query(), device=library):
+        return listing(req, device)
+
+    @app.post(BASE + "/search", response_model=MediaPage, response_model_exclude_none=True)
+    def search(req: Search, device=library):
+        return listing(req, device)
+
+    @app.post(BASE + "/search/semantic", response_model=MediaPage, response_model_exclude_none=True)
+    def semantic(req: Semantic, device=scoped("ai:search")):
+        rt = state.db.get_runtime_settings()
+        ready = state.model_lifecycle.get_readiness(rt.face_model_id, rt.scene_model_id, rt.geo_model_id)
+        if not ready["scene"]["ready"]:
+            raise HTTPException(409)
+        allowed = None
+        with state.db.read() as conn:
+            groups = state.db.photo_stacks.index(conn) if req.stack_similar else {}
+            if req.filters:
+                where, args = conditions(req.filters.model_copy(update={"q": ""}), device)
+                allowed = {r[0] for r in conn.execute(f"SELECT m.id FROM media_items m WHERE {where}", args)}
+        scored = semantic_search_db(VisibleCatalog(), req.q, top_k=req.limit,
+                                    model_id=rt.scene_model_id, groups=groups, allowed_ids=allowed)
+        ids = [mid for mid, _ in scored]
+        if not ids:
+            return {"items": [], "total": 0}
+        marks = ",".join("?" for _ in ids)
+        with state.db.read() as conn:
+            online_ids = online_storage_ids(conn)
+            found = [dict(r) for r in conn.execute(f"SELECT m.* FROM media_items m WHERE {VISIBLE} AND m.id IN ({marks})", ids)]
+        for row in found:
+            group = groups.get(row["id"])
+            if group:
+                row.update(stack_count=len(group))
+        by_id = {r["id"]: r for r in found}
+        items = [media_dto(by_id[mid], device, score, online_storages=online_ids) for mid, score in scored if mid in by_id]
+        return {"items": items, "total": len(items)}
+
+    @app.get(BASE + "/changes", response_model=Changes, response_model_exclude_none=True)
+    def changes(since: str = "", after_id: int = 0, limit: int = Query(100, ge=1, le=500), device=library):
+        items = rows(f"""SELECT m.* FROM media_items m WHERE {VISIBLE}
+            AND (updated_at,id) > (?,?) ORDER BY updated_at,id LIMIT ?""", (since, after_id, limit))
+        return {"catalog_epoch": device.catalog_epoch, "items": [media_dto(r, device) for r in items]}
+
+    def etag(device, row, kind="media"):
+        return f'"{device.catalog_epoch}-{kind}-{row["id"]}-{row["updated_at"]}"'
+
+    @app.get(BASE + "/media/{media_id}/similar", response_model=list[PhotoMatch])
+    def similar_photos(media_id: int, device=library):
+        with state.db.read() as conn:
+            visible(conn, media_id)
+            return state.db.photo_stacks.details(conn, media_id)
+
+    @app.get(BASE + "/media/{media_id}", response_model=MediaDetail, response_model_exclude_none=True)
+    def detail(media_id: int, response: Response, device=library):
+        with state.db.read() as conn:
+            row = visible(conn, media_id)
+            online_ids = online_storage_ids(conn)
+            response.headers["ETag"] = etag(device, row)
+            base = media_dto(row, device, online_storages=online_ids).model_dump()
+
+            tag_clauses = ["mt.media_id=?"]
+            if "search:folders" not in device.scopes:
+                tag_clauses.append("t.category!='folder' AND mt.source!='folder_rule'")
+            if "people:read" not in device.scopes:
+                tag_clauses.append("t.category!='person'")
+            tags = [
+                MediaTagDTO(**dict(r))
+                for r in conn.execute(
+                    f"""SELECT t.id,t.name,t.category,mt.source,mt.confidence
+                        FROM media_tags mt JOIN tags t ON t.id=mt.tag_id
+                        WHERE {' AND '.join(tag_clauses)} ORDER BY t.category,t.name""",
+                    (media_id,),
+                ).fetchall()
+            ]
+            albums_list = [
+                MediaAlbumDTO(**dict(r))
+                for r in conn.execute(
+                    """SELECT a.id,a.name FROM albums a
+                       JOIN album_items ai ON ai.album_id=a.id
+                       WHERE ai.media_id=? ORDER BY a.sort_order,a.id""",
+                    (media_id,),
+                ).fetchall()
+            ]
+            faces_list: list[MediaFaceDTO] = []
+            if "people:read" in device.scopes:
+                faces_list = [
+                    MediaFaceDTO(**dict(r))
+                    for r in conn.execute(
+                        """SELECT f.id,f.bbox_x,f.bbox_y,f.bbox_w,f.bbox_h,
+                                  f.person_id,p.name person_name,f.match_state,f.match_score
+                           FROM face_detections f
+                           LEFT JOIN people p ON p.id=f.person_id
+                           WHERE f.media_id=? AND f.match_state!='ignored' AND coalesce(p.hidden,0)=0
+                           ORDER BY f.bbox_x ASC""",
+                        (media_id,),
+                    ).fetchall()
+                ]
+            return MediaDetail(**base, tags=tags, albums=albums_list, faces=faces_list)
+
+    def update(conn, mid, req):
+        values = req.model_dump(include=set(MediaUpdateReq.model_fields), exclude_none=True)
+        values["updated_at"] = utcnow_iso()
+        assignments = ",".join(f"{key}=?" for key in values)
+        conn.execute(f"UPDATE media_items SET {assignments} WHERE id=?", (*values.values(), mid))
+
+    @app.patch(BASE + "/media/{media_id}")
+    def patch(media_id: int, req: MediaUpdateReq, if_match: str | None = Header(None), device=curate):
+        with state.db.write() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = visible(conn, media_id)
+            if if_match is not None and if_match != "*" and etag(device, row) not in map(str.strip, if_match.split(",")):
+                raise HTTPException(412)
+            update(conn, media_id, req)
+        return {"ok": True}
+
+    def check_album(conn, aid):
+        one(conn, f"""SELECT a.id FROM albums a WHERE a.id=? AND (
+            NOT EXISTS (SELECT 1 FROM album_items WHERE album_id=a.id) OR EXISTS (
+            SELECT 1 FROM album_items i JOIN media_items m ON m.id=i.media_id
+            WHERE i.album_id=a.id AND {VISIBLE}))""", (aid,))
+
+    def membership(conn, aid, mid, add):
+        if add:
+            conn.execute("INSERT OR IGNORE INTO album_items VALUES (?,?,?)", (aid, mid, utcnow_iso()))
+        else:
+            conn.execute("DELETE FROM album_items WHERE album_id=? AND media_id=?", (aid, mid))
+
+    @app.post(BASE + "/media/metadata", dependencies=[Depends(state.face_admission.register)])
+    def edit_metadata(req: MetadataEdit, request: Request, device=curate):
+        if not req.capture_date and not req.place_name:
+            raise HTTPException(422, "수정할 날짜나 장소명을 입력해 주세요.")
+        try:
+            day = date.fromisoformat(req.capture_date) if req.capture_date else None
+        except ValueError as exc:
+            raise HTTPException(422, "올바른 날짜를 입력해 주세요.") from exc
+        ids = set(req.media_ids)
+        db = state.db
+        def timestamp(row):
+            if not day:
+                return None
+            stamp = day.isoformat() + "T00:00:00"
+            if row["captured_at"] and row["date_source"] not in ("mtime", "folder", "filename"):
+                try:
+                    prior = datetime.fromisoformat(row["captured_at"])
+                    stamp = datetime.combine(day, prior.timetz()).isoformat()
+                except ValueError:
+                    pass
+            return stamp
+
+        def writable():
+            if device.preset != "owner" or "metadata:write" not in device.scopes:
+                raise HTTPException(403, "원본 수정 권한이 없습니다.")
+            if db.get_runtime_settings().strict_das_readonly:
+                raise HTTPException(403, "저장소가 읽기 전용입니다.")
+            if state.indexer.is_running():
+                raise HTTPException(409, "인덱싱 완료 후 원본을 수정해 주세요.")
+
+        with ExitStack() as stack:
+            plans = {}
+            if req.write_originals:
+                from .original_metadata import staged
+                writable()
+                if len(ids) > 20:
+                    raise HTTPException(422, "원본 수정은 한 번에 20개까지 가능합니다.")
+                mounts = {}
+                for mid in ids:
+                    row, storage = source(mid)
+                    sid = row["storage_id"]
+                    if sid not in mounts:
+                        cancelled = stack.enter_context(coord.track_read(sid, device.device_id))
+                        online, root, _ = resolve_storage_mount(storage)
+                        if not online:
+                            raise HTTPException(409, "저장소 연결을 확인해 주세요.")
+                        mounts[sid] = root, cancelled
+                    root, cancelled = mounts[sid]
+                    plans[mid] = stack.enter_context(staged(root, row, timestamp(row), req.place_name, cancelled))
+            rollback = stack.enter_context(ExitStack())
+            with db.write() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                recheck(request, device)
+                if plans:
+                    writable()
+                now = utcnow_iso()
+                for mid in ids:
+                    row = visible(conn, mid)
+                    if plans:
+                        plans[mid](conn, row, rollback)
+                    if day:
+                        stamp = timestamp(row)
+                        conn.execute("""UPDATE media_items SET captured_at=?,date_source='manual',
+                            capture_year=?,capture_month=?,capture_day=?,updated_at=? WHERE id=?""",
+                            (stamp, day.year, day.month, day.day, now, mid))
+                        conn.execute("""DELETE FROM media_tags WHERE media_id=? AND source='auto'
+                            AND tag_id IN (SELECT id FROM tags WHERE category='date')""", (mid,))
+                        db.attach_date_tags(conn, mid, day.year, day.month)
+                    if req.place_name:
+                        conn.execute("""INSERT INTO media_place_overrides(media_id,label) VALUES (?,?)
+                            ON CONFLICT(media_id) DO UPDATE SET label=excluded.label""", (mid, req.place_name))
+                        conn.execute("UPDATE media_items SET place_display=?,updated_at=? WHERE id=?",
+                                     (req.place_name, now, mid))
+                    db.refresh_fts_for_media(conn, mid)
+            rollback.pop_all()
+        return {"updated": len(ids)}
+
+    @app.post(BASE + "/media/batch")
+    def batch(req: BatchMediaReq, device=curate):
+        ids = set(req.media_ids)
+        with state.db.write() as conn:
+            for aid in (req.add_album_id, req.remove_album_id):
+                if aid is not None:
+                    check_album(conn, aid)
+            for mid in ids:
+                visible(conn, mid)
+                update(conn, mid, req)
+                for tag in req.add_tags:
+                    if tag.strip():
+                        state.db.attach_tag(conn, mid, tag.strip(), "user", "user", 1.0)
+                for tid in req.remove_tag_ids:
+                    conn.execute("DELETE FROM media_tags WHERE media_id=? AND tag_id=? AND source='user'", (mid, tid))
+                if req.add_tags or req.remove_tag_ids:
+                    state.db.refresh_fts_for_media(conn, mid)
+                for aid, add in ((req.add_album_id, True), (req.remove_album_id, False)):
+                    if aid is not None:
+                        membership(conn, aid, mid, add)
+        return {"updated": len(ids)}
+
+    @app.delete(BASE + "/media/{media_id}/ai-location")
+    def dismiss(media_id: int, device=curate):
+        with state.db.write() as conn:
+            source = visible(conn, media_id)["gps_source"]
+            if source not in ("ai_estimated", "inferred_folder"):
+                raise HTTPException(400)
+            now = utcnow_iso()
+            conn.execute("""UPDATE media_items SET gps_lat=NULL,gps_lon=NULL,gps_source=NULL,
+                gps_confidence=NULL,place_country=NULL,place_admin1=NULL,place_admin2=NULL,
+                place_locality=NULL,place_display=NULL,place_aliases_en=NULL,updated_at=? WHERE id=?""",
+                         (now, media_id))
+            conn.execute("DELETE FROM media_tags WHERE media_id=? AND source=?", (media_id, source))
+            if source == "ai_estimated":
+                conn.execute("""INSERT INTO ai_media_state(media_id,geoclip_stage,updated_at)
+                    VALUES (?,'rejected',?) ON CONFLICT(media_id) DO UPDATE SET
+                    geoclip_stage='rejected', updated_at=excluded.updated_at""", (media_id, now))
+            state.db.refresh_fts_for_media(conn, media_id)
+        return {"ok": True}
+
+    class VisibleCatalog:
+        """Limit the input to clustering and vector ranking before either applies top-k."""
+        @contextmanager
+        def read(self):
+            with state.db.read() as conn:
+                conn.execute(f"CREATE TEMP VIEW media_items AS SELECT m.* FROM main.media_items m WHERE {VISIBLE}")
+                yield conn
+
+    def headers(device, row, kind):
+        return {"Cache-Control": "private, no-store", "ETag": etag(device, row, kind)}
+
+    def source(media_id):
+        with state.db.read() as conn:
+            row = visible(conn, media_id)
+            storage = one(conn, "SELECT * FROM storages WHERE id=?", (row["storage_id"],))
+            return row, dict(storage)
+
+    def webp(path, device, row, kind):
+        if not path.is_file():
+            raise HTTPException(404)
+        return Response(path.read_bytes(), media_type="image/webp", headers=headers(device, row, kind))
+
+    def local_thumb(row, device):
+        path = inside(state.bootstrap.local_thumb_dir, row["thumb_rel_path"] or "")
+        return webp(path, device, row, "thumb")
+
+    @app.get(BASE + "/media/{media_id}/thumb")
+    def thumb(media_id: int, request: Request, device=scoped("preview:read")):
+        row, storage = source(media_id)
+        if row["thumb_location"] != "das":
+            return local_thumb(row, device)
+        with coord.track_read(row["storage_id"], device.device_id):
+            recheck(request, device)
+            online, root, mount = resolve_storage_mount(storage)
+            if not online:
+                return local_thumb(row, device)
+            storage.update(status="online", root_abs_path=root, last_mount_path=mount, thumb_location="das")
+            base, _ = get_storage_thumb_dir(storage, state.bootstrap.local_thumb_dir, "das")
+            return webp(inside(base, row["thumb_rel_path"] or ""), device, row, "thumb")
+
+    @app.get(BASE + "/media/{media_id}/preview")
+    def preview(media_id: int, request: Request, device=scoped("preview:read")):
+        with coord.get_preview_lock(media_id):
+            row, storage = source(media_id)
+            with coord.track_read(row["storage_id"], device.device_id) as cancelled:
+                recheck(request, device)
+                name = f'mobile-{device.catalog_epoch}-{media_id}-{row["mtime_ns"]}.webp'
+                target = inside(state.bootstrap.local_preview_dir, name)
+                if not target.is_file():
+                    online, root, _ = resolve_storage_mount(storage)
+                    if not online:
+                        return local_thumb(row, device)
+                    original = inside(root, row["rel_path"])
+                    if not original.is_file():
+                        return local_thumb(row, device)
+                    if target.is_relative_to(Path(root).resolve()) or target.with_suffix(".tmp.webp").is_symlink():
+                        raise HTTPException(503)
+                    try:
+                        generate_webp_image(original, target, row["media_type"], max_edge=1920, quality=85)
+                    except (OSError, RuntimeError, ValueError):
+                        return local_thumb(row, device)
+                if cancelled.is_set():
+                    raise StorageQuiescingError()
+                return webp(target, device, row, "preview")
+
+    class TrackedStream(StreamingResponse):
+        """Keep the read registered through the last send, even on disconnect."""
+        def __init__(self, resources, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.resources = resources.pop_all()
+
+        async def __call__(self, scope, receive, send):
+            with self.resources:
+                await super().__call__(scope, receive, send)
+
+    def transfer(media_id, request, device, video_only):
+        row, storage = source(media_id)
+        if video_only and row["media_type"] != "video":
+            raise HTTPException(404)
+        with ExitStack() as stack:
+            cancelled = stack.enter_context(coord.track_read(row["storage_id"], device.device_id))
+            recheck(request, device)
+            online, root, _ = resolve_storage_mount(storage)
+            if not online:
+                raise HTTPException(503)
+            path = inside(root, row["rel_path"])
+            if not path.is_file():
+                raise HTTPException(404)
+            file = stack.enter_context(path.open("rb"))
+            size = file.seek(0, 2)
+            requested = request.headers.get("range")
+            start, end = 0, size - 1
+            meta = headers(device, row, "file")
+            meta["Accept-Ranges"] = "bytes"
+            meta["X-Content-Type-Options"] = "nosniff"
+            if requested is not None:
+                try:
+                    start, end = parse_http_range(requested, size)
+                except ValueError:
+                    raise HTTPException(416, headers={"Content-Range": f"bytes */{size}"})
+                meta["Content-Range"] = f"bytes {start}-{end}/{size}"
+            meta["Content-Length"] = str(end - start + 1)
+            file.seek(start)
+
+            def chunks():
+                remaining = end - start + 1
+                while remaining and not cancelled.is_set():
+                    data = file.read(min(256 * 1024, remaining))
+                    if not data or cancelled.is_set():
+                        break
+                    remaining -= len(data)
+                    yield data
+
+            response = TrackedStream(stack, chunks(), status_code=206 if requested else 200,
+                                     headers=meta, media_type=mimetypes.guess_type(path)[0]
+                                     or "application/octet-stream")
+            return response
+
+    @app.get(BASE + "/media/{media_id}/stream")
+    def stream(media_id: int, request: Request, device=scoped("video:stream")):
+        return transfer(media_id, request, device, True)
+
+    @app.get(BASE + "/media/{media_id}/original")
+    def original(media_id: int, request: Request, device=scoped("original:read")):
+        return transfer(media_id, request, device, False)
+
+    @app.get(BASE + "/map/clusters")
+    def map_clusters(
+        north: float | None = Query(default=None, ge=-90.0, le=90.0),
+        south: float | None = Query(default=None, ge=-90.0, le=90.0),
+        east: float | None = Query(default=None, ge=-180.0, le=180.0),
+        west: float | None = Query(default=None, ge=-180.0, le=180.0),
+        zoom: float = Query(default=2.0, ge=0.0, le=22.0),
+        year: int | None = None,
+        gps_source: str | None = None,
+        media_type: str | None = None,
+        favorite: bool | None = None,
+        pick_flag: str | None = None,
+        stack_pairs: bool = True,
+        device=library,
+    ):
+        req_filters = Filters(
+            year=year,
+            gps_source=gps_source if gps_source != "none" else None,
+            media_type=media_type,
+            favorite=favorite,
+            pick_flag=pick_flag,
+            stack_pairs=stack_pairs,
+        )
+        base_where, base_args = conditions(req_filters, device)
+        base_sql = f"({base_where}) AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL"
+
+        vp_clauses = [base_sql]
+        vp_args = list(base_args)
+        if north is not None and south is not None:
+            vp_clauses.append("m.gps_lat BETWEEN ? AND ?")
+            vp_args.extend([float(min(south, north)), float(max(south, north))])
+        if east is not None and west is not None:
+            lo, hi = float(west), float(east)
+            if lo <= hi:
+                vp_clauses.append("m.gps_lon BETWEEN ? AND ?")
+                vp_args.extend([lo, hi])
+            else:
+                vp_clauses.append("(m.gps_lon >= ? OR m.gps_lon <= ?)")
+                vp_args.extend([lo, hi])
+        vp_sql = " AND ".join(vp_clauses)
+
+        cell_deg = max(0.00035, 32.0 / (2.0 ** max(0.0, zoom)))
+        heat_deg = max(0.0003, cell_deg / 3.0)
+
+        with state.db.read() as conn:
+            sum_row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_geotagged,
+                    COUNT(DISTINCT NULLIF(TRIM(COALESCE(m.place_country, '')), '')) AS country_count,
+                    COUNT(DISTINCT NULLIF(TRIM(COALESCE(m.place_country, '') || '|' || COALESCE(NULLIF(m.place_admin1, ''), COALESCE(m.place_admin2, ''))), '|')) AS city_count,
+                    SUM(CASE WHEN m.gps_source IN ('exif', 'inferred_time') OR m.gps_source IS NULL THEN 1 ELSE 0 END) AS exif_count,
+                    SUM(CASE WHEN m.gps_source = 'inferred_folder' THEN 1 ELSE 0 END) AS folder_count,
+                    SUM(CASE WHEN m.gps_source = 'ai_estimated' THEN 1 ELSE 0 END) AS ai_count,
+                    MIN(m.gps_lat) AS min_lat,
+                    MAX(m.gps_lat) AS max_lat,
+                    MIN(m.gps_lon) AS min_lon,
+                    MAX(m.gps_lon) AS max_lon
+                FROM media_items m
+                WHERE {base_sql}
+                """,
+                base_args,
+            ).fetchone()
+
+            top_country_rows = conn.execute(
+                f"""
+                SELECT
+                    m.place_country AS country,
+                    COUNT(*) AS count,
+                    AVG(m.gps_lat) AS lat,
+                    AVG(m.gps_lon) AS lon,
+                    MIN(m.gps_lat) AS min_lat,
+                    MAX(m.gps_lat) AS max_lat,
+                    MIN(m.gps_lon) AS min_lon,
+                    MAX(m.gps_lon) AS max_lon,
+                    MAX(CASE WHEN m.favorite = 1 THEN m.id ELSE 0 END) AS fav_id,
+                    MAX(m.id) AS any_id
+                FROM media_items m
+                WHERE {base_sql}
+                  AND m.place_country IS NOT NULL AND TRIM(m.place_country) != ''
+                GROUP BY m.place_country
+                ORDER BY count DESC
+                LIMIT 24
+                """,
+                base_args,
+            ).fetchall()
+
+            year_rows = conn.execute(
+                f"""
+                SELECT m.capture_year AS year, COUNT(*) AS count
+                FROM media_items m
+                WHERE {VISIBLE} AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL
+                  AND m.capture_year IS NOT NULL AND m.date_source IS NOT 'mtime'
+                GROUP BY m.capture_year
+                ORDER BY m.capture_year DESC
+                """
+            ).fetchall()
+
+            cluster_rows = conn.execute(
+                f"""
+                SELECT
+                    CAST(FLOOR(m.gps_lat / ?) AS INTEGER) AS gx,
+                    CAST(FLOOR(m.gps_lon / ?) AS INTEGER) AS gy,
+                    COUNT(*) AS count,
+                    AVG(m.gps_lat) AS lat,
+                    AVG(m.gps_lon) AS lon,
+                    MIN(m.gps_lat) AS min_lat,
+                    MAX(m.gps_lat) AS max_lat,
+                    MIN(m.gps_lon) AS min_lon,
+                    MAX(m.gps_lon) AS max_lon,
+                    MAX(CASE WHEN m.favorite = 1 AND m.thumb_rel_path IS NOT NULL THEN m.id ELSE 0 END) AS fav_cover_id,
+                    MAX(CASE WHEN m.pick_flag = 'pick' AND m.thumb_rel_path IS NOT NULL THEN m.id ELSE 0 END) AS pick_cover_id,
+                    MAX(CASE WHEN m.thumb_rel_path IS NOT NULL THEN m.id ELSE 0 END) AS thumb_cover_id,
+                    MAX(m.id) AS any_id,
+                    SUM(CASE WHEN m.gps_source IN ('exif', 'inferred_time') OR m.gps_source IS NULL THEN 1 ELSE 0 END) AS exif_count,
+                    SUM(CASE WHEN m.gps_source = 'inferred_folder' THEN 1 ELSE 0 END) AS folder_count,
+                    SUM(CASE WHEN m.gps_source = 'ai_estimated' THEN 1 ELSE 0 END) AS ai_count
+                FROM media_items m
+                WHERE {vp_sql}
+                GROUP BY gx, gy
+                ORDER BY count DESC
+                LIMIT 140
+                """,
+                (cell_deg, cell_deg, *vp_args),
+            ).fetchall()
+
+            cover_ids = [
+                int(r["fav_cover_id"] or r["pick_cover_id"] or r["thumb_cover_id"] or r["any_id"])
+                for r in cluster_rows
+            ]
+            cover_meta: dict[int, dict] = {}
+            if cover_ids:
+                ph = ",".join("?" for _ in cover_ids)
+                for mr in conn.execute(
+                    f"""
+                    SELECT id, place_country, place_admin1, place_admin2, place_locality, place_display
+                    FROM media_items
+                    WHERE id IN ({ph})
+                    """,
+                    cover_ids,
+                ).fetchall():
+                    cover_meta[int(mr["id"])] = dict(mr)
+
+            heat_rows = conn.execute(
+                f"""
+                SELECT
+                    AVG(m.gps_lat) AS lat,
+                    AVG(m.gps_lon) AS lon,
+                    COUNT(*) AS weight
+                FROM media_items m
+                WHERE {vp_sql}
+                GROUP BY CAST(FLOOR(m.gps_lat / ?) AS INTEGER), CAST(FLOOR(m.gps_lon / ?) AS INTEGER)
+                ORDER BY weight DESC
+                LIMIT 600
+                """,
+                (*vp_args, heat_deg, heat_deg),
+            ).fetchall()
+
+        clusters = []
+        viewport_photos = 0
+        for r in cluster_rows:
+            cnt = int(r["count"])
+            viewport_photos += cnt
+            cid = int(r["fav_cover_id"] or r["pick_cover_id"] or r["thumb_cover_id"] or r["any_id"])
+            meta = cover_meta.get(cid, {})
+            exif_c = int(r["exif_count"] or 0)
+            folder_c = int(r["folder_count"] or 0)
+            ai_c = int(r["ai_count"] or 0)
+            if exif_c >= folder_c and exif_c >= ai_c and exif_c > 0:
+                primary_src = "exif"
+            elif folder_c >= ai_c and folder_c > 0:
+                primary_src = "inferred_folder"
+            else:
+                primary_src = "ai_estimated"
+            place_label = (
+                f"{meta.get('place_country')} · {meta.get('place_admin1') or meta.get('place_admin2')}"
+                if meta.get("place_country") and (meta.get("place_admin1") or meta.get("place_admin2"))
+                else (meta.get("place_display") or meta.get("place_country") or f"{float(r['lat']):.2f}, {float(r['lon']):.2f}")
+            )
+            clusters.append(
+                {
+                    "id": f"{r['gx']}_{r['gy']}",
+                    "lat": round(float(r["lat"]), 6),
+                    "lon": round(float(r["lon"]), 6),
+                    "min_lat": round(float(r["min_lat"]), 6),
+                    "max_lat": round(float(r["max_lat"]), 6),
+                    "min_lon": round(float(r["min_lon"]), 6),
+                    "max_lon": round(float(r["max_lon"]), 6),
+                    "count": cnt,
+                    "cover_media_id": cid,
+                    "place_label": place_label,
+                    "place_country": meta.get("place_country"),
+                    "place_admin1": meta.get("place_admin1"),
+                    "place_admin2": meta.get("place_admin2"),
+                    "primary_gps_source": primary_src,
+                    "exif_count": exif_c,
+                    "folder_count": folder_c,
+                    "ai_count": ai_c,
+                }
+            )
+
+        top_countries = [
+            {
+                "country": r["country"],
+                "count": int(r["count"]),
+                "lat": round(float(r["lat"]), 5),
+                "lon": round(float(r["lon"]), 5),
+                "min_lat": round(float(r["min_lat"]), 5),
+                "max_lat": round(float(r["max_lat"]), 5),
+                "min_lon": round(float(r["min_lon"]), 5),
+                "max_lon": round(float(r["max_lon"]), 5),
+                "cover_media_id": int(r["fav_id"] or r["any_id"]),
+            }
+            for r in top_country_rows
+        ]
+        heatmap_points = [
+            {"lat": round(float(r["lat"]), 5), "lon": round(float(r["lon"]), 5), "weight": int(r["weight"])}
+            for r in heat_rows
+        ]
+        bounds = None
+        if sum_row and sum_row["min_lat"] is not None:
+            bounds = {
+                "min_lat": round(float(sum_row["min_lat"]), 5),
+                "max_lat": round(float(sum_row["max_lat"]), 5),
+                "min_lon": round(float(sum_row["min_lon"]), 5),
+                "max_lon": round(float(sum_row["max_lon"]), 5),
+            }
+
+        return {
+            "clusters": clusters,
+            "heatmap_points": heatmap_points,
+            "summary": {
+                "total_geotagged": int((sum_row["total_geotagged"] if sum_row else 0) or 0),
+                "viewport_photos": viewport_photos,
+                "country_count": int((sum_row["country_count"] if sum_row else 0) or 0),
+                "city_count": int((sum_row["city_count"] if sum_row else 0) or 0),
+                "exif_count": int((sum_row["exif_count"] if sum_row else 0) or 0),
+                "folder_count": int((sum_row["folder_count"] if sum_row else 0) or 0),
+                "ai_count": int((sum_row["ai_count"] if sum_row else 0) or 0),
+                "bounds": bounds,
+                "top_countries": top_countries,
+                "years": [{"year": int(r["year"]), "count": int(r["count"])} for r in year_rows],
+            },
+        }
+
+    @app.get(BASE + "/dashboard")
+    def dashboard(device=library):
+        with state.db.read() as conn:
+            online_ids = online_storage_ids(conn)
+            summary = dict(
+                conn.execute(
+                    f"""SELECT count(*) total, coalesce(sum(file_size),0) total_bytes,
+                        count(*) FILTER (WHERE media_type='photo') photos,
+                        count(*) FILTER (WHERE media_type='raw') raws,
+                        count(*) FILTER (WHERE media_type='video') videos,
+                        count(*) FILTER (WHERE favorite=1) favorites,
+                        count(*) FILTER (WHERE place_display IS NOT NULL) place_tagged,
+                        count(*) FILTER (WHERE gps_source='exif') gps_exif_count,
+                        count(*) FILTER (WHERE gps_source='inferred_time') gps_inferred_count,
+                        count(*) FILTER (WHERE gps_source='inferred_folder') gps_folder_count,
+                        count(*) FILTER (WHERE gps_source='ai_estimated') gps_ai_estimated_count,
+                        count(*) FILTER (WHERE favorite=1 OR rating>0 OR pick_flag!='none') curated_count
+                        FROM media_items m WHERE {VISIBLE}"""
+                ).fetchone()
+            )
+            st_tot = conn.execute("SELECT count(*) FROM storages").fetchone()[0]
+            album_cnt = conn.execute(
+                f"""SELECT count(*) FROM (
+                    SELECT a.id FROM albums a
+                    LEFT JOIN album_items i ON i.album_id=a.id
+                    LEFT JOIN media_items m ON m.id=i.media_id AND {VISIBLE}
+                    GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0)"""
+            ).fetchone()[0]
+            smart_cnt = conn.execute("SELECT count(*) FROM smart_categories").fetchone()[0]
+            featured_rows = conn.execute(
+                f"""SELECT m.* FROM media_items m WHERE {VISIBLE}
+                    ORDER BY favorite DESC, rating DESC, {timeline_key("DESC")} DESC, id DESC LIMIT 8"""
+            ).fetchall()
+            summary["storages_online"] = len(online_ids)
+            summary["storages_total"] = int(st_tot)
+            summary["album_count"] = int(album_cnt)
+            summary["smart_category_count"] = int(smart_cnt)
+            summary["featured"] = [
+                media_dto(r, device, online_storages=online_ids).model_dump(exclude_none=True)
+                for r in featured_rows
+            ]
+            return summary
+
+    @app.get(BASE + "/timeline/buckets")
+    def timeline(device=library):
+        return {"buckets": rows(f"""SELECT capture_year year,capture_month month,count(*) count
+            FROM media_items m WHERE {VISIBLE} AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
+            GROUP BY year,month ORDER BY year DESC,month DESC""")}
+
+    @app.get(BASE + "/facets")
+    def facets(device=library):
+        out = {}
+        for key in ("media_type", "capture_year", "camera_model", "lens_model", "place_country"):
+            order = "value DESC" if key == "capture_year" else "count DESC"
+            date_filter = "AND m.date_source IS NOT 'mtime'" if key == "capture_year" else ""
+            out[key] = rows(
+                f"SELECT {key} value,count(*) count FROM media_items m "
+                f"WHERE {VISIBLE} {date_filter} AND {key} IS NOT NULL GROUP BY {key} ORDER BY {order}"
+            )
+        return out
+
+    @app.get(BASE + "/tags")
+    def list_tags(category: str | None = None, q: str = "", limit: int = Query(300, ge=1, le=1000), device=library):
+        clauses = [VISIBLE]
+        args: list = []
+        if "search:folders" not in device.scopes:
+            clauses.append("t.category != 'folder' AND mt.source != 'folder_rule'")
+        if "people:read" not in device.scopes:
+            clauses.append("t.category != 'person'")
+        if category:
+            clauses.append("t.category = ?")
+            args.append(category)
+        if q.strip():
+            clauses.append("LOWER(t.name) LIKE ?")
+            args.append(f"%{q.strip().lower()}%")
+        where = " AND ".join(clauses)
+        tag_rows = rows(
+            f"""SELECT t.id, t.name, t.category, COUNT(DISTINCT mt.media_id) AS count
+                FROM tags t
+                JOIN media_tags mt ON mt.tag_id = t.id
+                JOIN media_items m ON m.id = mt.media_id
+                WHERE {where}
+                GROUP BY t.id
+                ORDER BY count DESC, t.name ASC
+                LIMIT ?""",
+            (*args, limit),
+        )
+        return {"tags": tag_rows}
+
+    @app.get(BASE + "/raw/summary")
+    def raw(device=library):
+        source_sql = f" FROM media_items m WHERE {VISIBLE} AND media_type='raw'"
+        return {
+            "summary": rows("""SELECT count(*) total_raw,coalesce(sum(file_size),0) total_bytes,
+                count(pair_group_id) paired_count,count(*)-count(pair_group_id) raw_only_count""" + source_sql)[0],
+            "by_ext": rows("SELECT ext,count(*) count,sum(file_size) total_bytes" + source_sql + " GROUP BY ext"),
+        }
+
+    @app.get(BASE + "/directories")
+    def directories(storage_id: int | None = None, device=scoped("search:folders")):
+        return {"directories": rows(f"""SELECT storage_id,dir_path,count(*) count FROM media_items m
+            WHERE {VISIBLE} AND (? IS NULL OR storage_id=?) GROUP BY storage_id,dir_path""",
+                                    (storage_id, storage_id))}
+
+    @app.get(BASE + "/albums")
+    def albums(device=library):
+        return {"albums": rows(f"""SELECT a.id,a.name,a.description,count(m.id) media_count,
+            coalesce(max(m.id) FILTER (WHERE m.id=a.cover_media_id),min(m.id)) cover_media_id
+            FROM albums a LEFT JOIN album_items i ON i.album_id=a.id
+            LEFT JOIN media_items m ON m.id=i.media_id AND {VISIBLE}
+            GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0 ORDER BY a.sort_order,a.id""")}
+
+    def save(req, device):
+        with state.db.write() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            aid = req.album_id
+            now = utcnow_iso()
+            if req.mode == "create":
+                if not (req.name or "").strip():
+                    raise HTTPException(422)
+                aid = conn.execute("""INSERT INTO albums(name,description,created_at,updated_at)
+                    VALUES (?,?,?,?)""", (req.name.strip(), req.description, now, now)).lastrowid
+            else:
+                check_album(conn, aid)
+            if req.media_ids is None:
+                where, args = conditions(parse_filter(req.filter), device)
+                added = conn.execute(f"""INSERT OR IGNORE INTO album_items(album_id,media_id,added_at)
+                    SELECT ?,m.id,? FROM media_items m WHERE {where}""", (aid, now, *args)).rowcount
+            else:
+                before = conn.total_changes
+                for mid in set(req.media_ids):
+                    visible(conn, mid)
+                    membership(conn, aid, mid, True)
+                added = conn.total_changes - before
+        return {"album_id": aid, "added": added}
+
+    @app.post(BASE + "/albums")
+    def create_album(req: AlbumCreateReq, device=curate):
+        return save(AlbumSaveFromFilterReq(**req.model_dump()), device)
+
+    @app.post(BASE + "/albums/save-from-filter")
+    def save_filter(req: AlbumSaveFromFilterReq, device=curate):
+        return save(req, device)
+
+    @app.put(BASE + "/albums/{album_id}/items/{media_id}")
+    @app.delete(BASE + "/albums/{album_id}/items/{media_id}")
+    def member(album_id: int, media_id: int, request: Request, device=curate):
+        with state.db.write() as conn:
+            visible(conn, media_id)
+            check_album(conn, album_id)
+            membership(conn, album_id, media_id, request.method == "PUT")
+        return {"ok": True}
+
+    @app.delete(BASE + "/albums/{album_id}")
+    def delete_album(album_id: int, device=curate):
+        with state.db.write() as conn:
+            check_album(conn, album_id)
+            conn.execute("DELETE FROM albums WHERE id=?", (album_id,))
+        return {"ok": True}
+
+    def parse_filter(data):
+        try:
+            return Filters.model_validate(data)
+        except ValidationError:
+            raise HTTPException(422)
+
+    @app.get(BASE + "/smart-categories")
+    def categories(device=library):
+        items = []
+        for item in rows("SELECT id,name,icon,filter_json FROM smart_categories ORDER BY sort_order,id"):
+            try:
+                filters = Filters.model_validate_json(item.pop("filter_json"))
+                conditions(filters, device)
+            except (ValidationError, AuthError):
+                continue
+            items.append(dict(item, filter=filters.model_dump(exclude_unset=True, exclude_none=True)))
+        return {"categories": items}
+
+    @app.post(BASE + "/smart-categories")
+    def create_category(req: SmartCategoryReq, device=curate):
+        filters = parse_filter(req.filter)
+        conditions(filters, device)
+        now = utcnow_iso()
+        with state.db.write() as conn:
+            cid = conn.execute("""INSERT INTO smart_categories(name,icon,filter_json,created_at,updated_at)
+                VALUES (?,?,?,?,?)""", (req.name, req.icon, filters.model_dump_json(exclude_unset=True), now, now)).lastrowid
+        return {"id": cid}
+
+    @app.delete(BASE + "/smart-categories/{cat_id}")
+    def delete_category(cat_id: int, device=curate):
+        with state.db.write() as conn:
+            if not conn.execute("DELETE FROM smart_categories WHERE id=?", (cat_id,)).rowcount:
+                raise HTTPException(404)
+        return {"ok": True}
+
+    @app.get(BASE + "/people")
+    def people(device=scoped("people:read")):
+        return {"people": state.db.face_directory.people(mobile=True)}
+
+    def face(conn, fid):
+        return one(conn, f"SELECT m.*,f.person_id {FACES} AND f.id=?", (fid,))
+
+    @app.get(BASE + "/faces/{face_id}/crop")
+    def crop(face_id: int, device=scoped("people:read")):
+        with state.db.read() as conn:
+            row = face(conn, face_id)
+        path = inside(state.bootstrap.local_thumb_dir, f"faces/{face_id}.webp")
+        return webp(path, device, row, f"face-{face_id}")
+
+    @app.get(BASE + "/faces/reid/status")
+    def reid_status(device=review):
+        return state.ai_worker.reid.status()
+
+    @app.get(BASE + "/faces/proposals")
+    def proposals(max_proposals: int = Query(100, ge=1, le=1000),
+                  offset: int = Query(0, ge=0), cached: bool = False, device=review):
+        if cached:
+            result = state.db.face_directory.cached_response(max_proposals, mobile=True, offset=offset)
+            groups = result["proposals"]
+        else:
+            groups = build_representative_face_proposals(
+                state.db, max_proposals=offset + max_proposals, mobile=True
+            )[offset:]
+        for group in groups:
+            group["crop_url"] = BASE + f'/faces/{group["representative_face_id"]}/crop'
+            for sample in group["samples"]:
+                sample["crop_url"] = BASE + f'/faces/{sample["face_id"]}/crop'
+        return result if cached else {"proposals": groups}
+
+    @app.get(BASE + "/faces/review-queue")
+    def queue(limit: int = Query(100, ge=1, le=300), device=review):
+        raw = rows(
+            f"""SELECT f.id face_id,f.media_id,f.person_id,p.name person_name,p.cover_face_id,
+                f.match_score,f.margin_score,m.filename,m.file_size
+                {FACES} AND f.match_state='needs_review' AND p.id IS NOT NULL
+                ORDER BY f.match_score DESC, f.id ASC LIMIT ?""",
+            (min(1200, limit * 4),),
+        )
+        grouped: dict[tuple[int, str, int], dict] = {}
+        items: list[dict] = []
+        for r in raw:
+            key = (int(r["person_id"]), str(r.get("filename") or ""), int(r.get("file_size") or 0))
+            ex = grouped.get(key)
+            if ex is not None:
+                ex["duplicate_face_ids"].append(int(r["face_id"]))
+                ex["duplicate_count"] += 1
+                continue
+            if len(items) >= limit:
+                continue
+            entry = {
+                "face_id": int(r["face_id"]),
+                "media_id": int(r["media_id"]),
+                "person_id": int(r["person_id"]),
+                "person_name": r["person_name"],
+                "cover_face_id": r["cover_face_id"],
+                "match_score": r["match_score"],
+                "margin_score": r["margin_score"],
+                "filename": r["filename"],
+                "duplicate_face_ids": [int(r["face_id"])],
+                "duplicate_count": 1,
+            }
+            grouped[key] = entry
+            items.append(entry)
+        return {"items": items}
+
+    def assign(conn, fid, mid, pid, prototype, ignored=False):
+        now = utcnow_iso()
+        if pid is None:
+            conn.execute("""UPDATE face_detections SET person_id=NULL,match_score=NULL,
+                margin_score=NULL,match_state=? WHERE id=?""", ("ignored" if ignored else "unassigned", fid))
+            conn.execute("DELETE FROM face_prototypes WHERE face_id=?", (fid,))
+        else:
+            one(conn, "SELECT id FROM people WHERE id=? AND hidden=0", (pid,))
+            conn.execute("""UPDATE face_detections SET person_id=?,match_score=1,
+                match_state='user_confirmed' WHERE id=?""", (pid, fid))
+            conn.execute("DELETE FROM face_prototypes WHERE face_id=? AND person_id<>?", (fid, pid))
+            if prototype:
+                conn.execute("""INSERT OR IGNORE INTO face_prototypes(person_id,face_id,created_at)
+                    VALUES (?,?,?)""", (pid, fid, now))
+        conn.execute("UPDATE media_items SET updated_at=? WHERE id=?", (now, mid))
+        conn.execute("DELETE FROM media_tags WHERE media_id=? AND source='person'", (mid,))
+        for tag in conn.execute(f"""SELECT DISTINCT p.name {FACES} AND f.media_id=?
+                AND p.id IS NOT NULL AND f.match_state IN ('auto_confirmed','user_confirmed')""", (mid,)):
+            state.db.attach_tag(conn, mid, tag["name"], "person", "person", 1.0)
+        state.db.refresh_fts_for_media(conn, mid)
+        return {"ok": True, "person_id": pid}
+
+    def _expand_duplicate_review_faces(conn, face_ids: list[int]) -> list[tuple[int, int, int | None]]:
+        seen: set[int] = set()
+        result: list[tuple[int, int, int | None]] = []
+        for raw_fid in face_ids:
+            fid = int(raw_fid)
+            if fid in seen:
+                continue
+            r = conn.execute(
+                f"SELECT f.id AS fid, m.id AS mid, f.person_id, m.filename, m.file_size {FACES} AND f.id=?",
+                (fid,),
+            ).fetchone()
+            if not r:
+                continue
+            seen.add(fid)
+            result.append((fid, int(r["mid"]), r["person_id"]))
+            if r["person_id"] is not None:
+                for dr in conn.execute(
+                    f"""SELECT f.id AS fid, m.id AS mid, f.person_id
+                        {FACES} AND f.match_state='needs_review' AND f.person_id=?
+                        AND m.filename=? AND COALESCE(m.file_size, 0)=?""",
+                    (int(r["person_id"]), r["filename"], int(r["file_size"] or 0)),
+                ).fetchall():
+                    dfid = int(dr["fid"])
+                    if dfid not in seen:
+                        seen.add(dfid)
+                        result.append((dfid, int(dr["mid"]), dr["person_id"]))
+        return result
+
+    @app.post(BASE + "/faces/label", dependencies=[Depends(state.face_admission.register)])
+    def label(req: FaceLabelReq, device=review):
+        db = state.db
+        with db.write() as conn:
+            row = face(conn, req.face_id)
+            pid = req.person_id
+            if pid is None:
+                name = normalize_person_name(req.name)
+                if not name:
+                    raise HTTPException(422)
+                existing_pid = find_existing_person_id(conn, name)
+                if existing_pid is not None:
+                    pid = existing_pid
+                else:
+                    now = utcnow_iso()
+                    pid = conn.execute("""INSERT INTO people(name,cover_face_id,created_at,updated_at)
+                        VALUES (?,?,?,?)""", (name, req.face_id, now, now)).lastrowid
+            res = assign(conn, req.face_id, row["id"], pid, req.add_as_prototype)
+        if req.background_reid and req.run_reid_now:
+            state.ai_worker.queue_reid(db)
+        elif req.run_reid_now:
+            settings = state.db.get_runtime_settings()
+            run_high_precision_reid(
+                state.db,
+                auto_threshold=settings.face_reid_auto_threshold,
+                review_threshold=settings.face_reid_review_threshold,
+                margin_threshold=settings.face_reid_margin_threshold,
+            )
+        return res
+
+    @app.post(BASE + "/faces/proposals/ignore", dependencies=[Depends(state.face_admission.register)])
+    def ignore_proposal(req: IgnoreProposalReq, device=review):
+        ids = set(req.face_ids)
+        with state.db.write() as conn:
+            # Visibility and assignments can change while the card is queued.
+            processed = conn.executemany(f"""
+                UPDATE face_detections
+                SET match_state='ignored', match_score=NULL, margin_score=NULL
+                WHERE id=? AND person_id IS NULL AND match_state='unassigned'
+                  AND EXISTS (SELECT 1 FROM media_items m
+                              WHERE m.id=face_detections.media_id AND {VISIBLE})
+            """, [(fid,) for fid in ids]).rowcount
+        return {"ok": True, "processed": processed, "skipped": len(ids) - processed}
+
+    @app.post(BASE + "/faces/review/batch", dependencies=[Depends(state.face_admission.register)])
+    def review_faces_batch(req: FaceBatchReviewReq, device=review):
+        processed = 0
+        db = state.db
+        with db.write() as conn:
+            targets = _expand_duplicate_review_faces(conn, req.face_ids)
+            for fid, mid, existing_pid in targets:
+                pid = None
+                if req.action.startswith("confirm"):
+                    pid = existing_pid
+                    if pid is None:
+                        continue
+                assign(conn, fid, mid, pid, req.action == "confirm_as_prototype", req.action == "ignore")
+                processed += 1
+        if req.background_reid and req.action == "confirm_as_prototype" and processed > 0:
+            state.ai_worker.queue_reid(db)
+        elif req.action == "confirm_as_prototype" and processed > 0:
+            settings = state.db.get_runtime_settings()
+            run_high_precision_reid(
+                state.db,
+                auto_threshold=settings.face_reid_auto_threshold,
+                review_threshold=settings.face_reid_review_threshold,
+                margin_threshold=settings.face_reid_margin_threshold,
+            )
+        return {"ok": True, "processed": processed}
+
+    @app.post(BASE + "/faces/{face_id}/review", dependencies=[Depends(state.face_admission.register)])
+    def review_face(face_id: int, req: FaceReviewReq, device=review):
+        db = state.db
+        with db.write() as conn:
+            row = face(conn, face_id)
+            if req.expected_person_id is not None and row["person_id"] != req.expected_person_id:
+                raise HTTPException(409, detail="후보 인물이 바뀌었습니다. 다시 확인해 주세요.")
+            if req.action.startswith("confirm") and row["person_id"] is None:
+                raise HTTPException(400)
+            targets = _expand_duplicate_review_faces(conn, [face_id])
+            last_res = {"ok": True, "person_id": row["person_id"]}
+            for fid, mid, existing_pid in targets:
+                pid = existing_pid if req.action.startswith("confirm") else None
+                last_res = assign(conn, fid, mid, pid, req.action == "confirm_as_prototype", req.action == "ignore")
+        if req.background_reid and req.action == "confirm_as_prototype":
+            state.ai_worker.queue_reid(db)
+        elif req.action == "confirm_as_prototype":
+            settings = state.db.get_runtime_settings()
+            run_high_precision_reid(
+                state.db,
+                auto_threshold=settings.face_reid_auto_threshold,
+                review_threshold=settings.face_reid_review_threshold,
+                margin_threshold=settings.face_reid_margin_threshold,
+            )
+        return last_res
+
+    @app.get(BASE + "/status")
+    def status(device=library):
+        idx = state.indexer.get_status()
+        ai_worker = getattr(state, "ai_worker", None)
+        ai = ai_worker.get_status() if ai_worker is not None else {}
+        with state.db.read() as conn:
+            st_rows = conn.execute("SELECT id, name, status FROM storages ORDER BY id").fetchall()
+        storages_online = sum(1 for r in st_rows if r["status"] == "online")
+        return {
+            "catalog_epoch": device.catalog_epoch,
+            "state": idx["state"],
+            "indexer": {
+                "state": idx["state"],
+                "stage_label": idx.get("stage_label", ""),
+                "percent": idx.get("percent", 0.0),
+                "processed": idx.get("processed", 0),
+                "total": idx.get("total", 0),
+            },
+            "ai": {
+                "state": ai.get("state", "idle"),
+                "stage_label": ai.get("stage_label", ""),
+                "percent": ai.get("percent", 0.0),
+                "needs_review_count": ai.get("needs_review_count", 0),
+                "scene_ready": bool((ai.get("readiness") or {}).get("scene", {}).get("ready")),
+                "face_ready": bool((ai.get("readiness") or {}).get("face", {}).get("ready")),
+            },
+            "storages_online": storages_online,
+            "storages_total": len(st_rows),
+        }
+
+    @app.post(BASE + "/indexer/pause")
+    def pause(device=control):
+        state.indexer.pause()
+        return status(device)
+
+    def check_storage(storage_id=None):
+        if coord.is_quiescing(storage_id):
+            raise StorageQuiescingError()
+        if storage_id is None and any(coord.is_quiescing(r["id"]) for r in rows("SELECT id FROM storages")):
+            raise StorageQuiescingError()
+
+    @app.post(BASE + "/indexer/resume")
+    def resume(device=control):
+        check_storage()
+        state.indexer.resume()
+        return status(device)
+
+    @app.post(BASE + "/indexer/sync")
+    def sync(storage_id: int | None = None, device=control):
+        check_storage(storage_id)
+        state.indexer.start_scan(storage_id=storage_id, job_type="incremental", retry_failed=False)
+        return status(device)
+
+    @app.get(BASE + "/audit/summary")
+    def audit(device=scoped("audit:read")):
+        return {"summary": rows(f"""SELECT count(*) total_indexed,
+            count(*) FILTER (WHERE thumb_rel_path IS NULL) missing_thumbs,
+            count(full_sha256)-count(DISTINCT full_sha256) duplicate_files
+            FROM media_items m WHERE {VISIBLE}""")[0]}
+
+    return app

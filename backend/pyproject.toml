@@ -1,6 +1,6 @@
 [project]
 name = "dasfolio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local-first macOS Apple Silicon DAS photo, RAW, and video archive with resumable indexing, offline Korean/global geocoding, and on-device CoreML/MPS AI"
 license = { text = "MIT" }
 authors = [{ name = "Emcalab" }]

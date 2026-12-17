@@ -270,6 +270,7 @@ describe('App Sidebar Actions', () => {
             media_type: 'photo',
             file_size: 100,
             captured_at: '2025-05-01T10:00:00',
+            date_source: 'filename',
             favorite: 0,
             rating: 0,
             pick_flag: 'none',
@@ -297,6 +298,7 @@ describe('App Sidebar Actions', () => {
 
     await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(ioCallback).not.toBeNull())
+    expect(await screen.findByRole('heading', { name: /2025-05-01/ })).toBeInTheDocument()
 
     ioCallback!(
       [{ isIntersecting: true } as IntersectionObserverEntry],

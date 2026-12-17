@@ -144,7 +144,7 @@ export function AddStorageModal({ open, onClose, onAdded, onNotify }: Props) {
             <div className="rounded-xl border border-[#30D158]/25 bg-[#30D158]/[0.07] px-3.5 py-2.5 flex items-center gap-2.5 text-[#30D158]">
               <ShieldCheck className="w-4 h-4 shrink-0" />
               <span className="text-[11px] leading-relaxed">
-                원본 사진 · RAW · 동영상 파일은 <strong>100% 읽기 전용</strong>으로만 읽으며 절대 수정·이동·삭제하지 않습니다.
+                인덱싱은 원본을 <strong>읽기 전용</strong>으로 처리합니다. JPEG 원본 수정은 별도 권한을 받은 소유자가 직접 선택한 경우에만 가능합니다.
               </span>
             </div>
 

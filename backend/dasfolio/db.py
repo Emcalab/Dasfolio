@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .face_directory import CANDIDATE_LIMIT, FaceDirectory, SCHEMA as DIRECTORY_SCHEMA
 from .similar import PhotoStacks, SCHEMA as STACK_SCHEMA
 from .config import RuntimeSettings, merge_settings_dict
 from .search_expand import dasfolio_contains_any
@@ -108,6 +109,19 @@ CREATE TABLE IF NOT EXISTS media_items (
     updated_at TEXT NOT NULL,
     UNIQUE(storage_id, rel_path)
 );
+
+-- A custom caption must survive geocoding and rescans without altering GPS.
+CREATE TABLE IF NOT EXISTS media_place_overrides (
+    media_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
+    label TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS preserve_custom_place
+AFTER UPDATE OF place_display ON media_items
+WHEN EXISTS (SELECT 1 FROM media_place_overrides WHERE media_id=NEW.id AND label IS NOT NEW.place_display)
+BEGIN
+    UPDATE media_items SET place_display=(SELECT label FROM media_place_overrides WHERE media_id=NEW.id)
+    WHERE id=NEW.id;
+END;
 
 CREATE INDEX IF NOT EXISTS idx_media_timeline ON media_items(captured_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_media_storage_dir ON media_items(storage_id, dir_path);
@@ -278,8 +292,18 @@ class Database:
         self.db_path = Path(db_path).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
+        self.reid_lock = threading.Lock()
         self.photo_stacks = PhotoStacks(self)
+        self.face_directory = FaceDirectory(self)
         self._init_schema()
+
+    def start_background(self, state):
+        self.face_directory.start()
+        self.photo_stacks.start(state)
+
+    def stop_background(self):
+        directory = self.face_directory.stop()
+        return self.photo_stacks.stop() and directory
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
         if readonly and self.db_path.exists():
@@ -300,7 +324,15 @@ class Database:
         with self._write_lock:
             conn = self._connect(readonly=False)
             try:
-                conn.executescript(SCHEMA_SQL + STACK_SCHEMA)
+                conn.executescript(SCHEMA_SQL + STACK_SCHEMA + DIRECTORY_SCHEMA)
+                # A larger candidate pool needs a new snapshot, not a library rescan.
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {r["name"] for r in conn.execute("PRAGMA table_info(face_directory_state)")}
+                if "candidate_limit" not in columns:
+                    conn.execute("ALTER TABLE face_directory_state ADD COLUMN candidate_limit INTEGER DEFAULT 0")
+                conn.execute("UPDATE face_directory_state SET dirty=1, candidate_limit=? WHERE candidate_limit<>?",
+                             (CANDIDATE_LIMIT, CANDIDATE_LIMIT))
+                conn.commit()
                 # H2 migration: ensure media_fts rowid always equals media_id for O(log N) updates
                 bad_fts = conn.execute(
                     "SELECT 1 FROM media_fts WHERE rowid != media_id LIMIT 1"
@@ -314,8 +346,42 @@ class Database:
                     for mid in mids:
                         self.refresh_fts_for_media(conn, mid)
                 conn.commit()
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("CREATE TABLE IF NOT EXISTS catalog_migrations (name TEXT PRIMARY KEY)")
+                if conn.execute("INSERT OR IGNORE INTO catalog_migrations VALUES ('direct_folder_date_v1')").rowcount:
+                    now = utcnow_iso()
+                    rows = conn.execute("""SELECT id,rel_path,captured_at,date_source FROM media_items
+                                         WHERE date_source='folder'""").fetchall()
+                    for row in rows:
+                        if self.correct_folder_date(conn, row, now):
+                            self.refresh_fts_for_media(conn, row["id"])
+                conn.commit()
             finally:
                 conn.close()
+
+    def correct_folder_date(self, conn, row, now, *, moved=False, enabled=True):
+        """Reconcile path estimates without accessing the source volume."""
+        from .media_utils import direct_folder_date, path_date
+
+        if row["date_source"] not in (None, "folder", "filename", "mtime"):
+            return False
+        if moved:
+            day, source = path_date(row["rel_path"]) if enabled else (None, None)
+        else:
+            day = direct_folder_date(row["rel_path"])
+            source = "folder" if day else None
+        stamp = day.isoformat() if day else None
+        if row["date_source"] == source and row["captured_at"] == stamp:
+            return False
+        mid = row["id"]
+        year, month, number = (day.year, day.month, day.day) if day else (None, None, None)
+        conn.execute("""UPDATE media_items SET captured_at=?, date_source=?, capture_year=?,
+                     capture_month=?, capture_day=?, updated_at=? WHERE id=?""",
+                     (stamp, source, year, month, number, now, mid))
+        conn.execute("""DELETE FROM media_tags WHERE media_id=? AND source='auto'
+                     AND tag_id IN (SELECT id FROM tags WHERE category='date')""", (mid,))
+        self.attach_date_tags(conn, mid, year, month)
+        return True
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
@@ -465,6 +531,12 @@ class Database:
             (media_id, tag_id, source, confidence, utcnow_iso()),
         )
         return tag_id
+
+    def attach_date_tags(self, conn, mid, year, month):
+        if year:
+            self.attach_tag(conn, mid, f"{year}년", "date", "auto")
+            if month:
+                self.attach_tag(conn, mid, f"{year}-{month:02d}", "date", "auto")
 
     def refresh_fts_for_media(self, conn: sqlite3.Connection, media_id: int) -> None:
         row = conn.execute(

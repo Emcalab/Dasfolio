@@ -10,7 +10,7 @@
 
 <p>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon%20(arm64)-111113?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+ Apple Silicon" />
-  <img src="https://img.shields.io/badge/Originals-100%25%20Read--Only-30D158?style=flat-square" alt="Read-Only Safe" />
+  <img src="https://img.shields.io/badge/Originals-Read--Only%20by%20Default-30D158?style=flat-square" alt="Read-only by default" />
   <img src="https://img.shields.io/badge/Local%20AI-CoreML%20%2F%20MPS-0A84FF?style=flat-square" alt="Local AI" />
   <img src="https://img.shields.io/badge/Geo-4--Tier%20EXIF%20%2B%20Folder%20%2B%20GeoCLIP-BF5AF2?style=flat-square" alt="4-Tier Location Resolution" />
   <img src="https://img.shields.io/badge/Formats-RAW%20%2B%20JPG%20%2B%20HEIC%20%2B%20Video-FF9F0A?style=flat-square" alt="Supported Formats" />
@@ -26,7 +26,7 @@
 **Dasfolio** は、NAS を使わずに**外付け DAS ストレージ**へ数万〜数十万枚の写真・RAW・動画を保存している Apple Silicon macOS ユーザー向けに設計された、ローカル完結型のアーカイブマネージャーです。
 
 - **DAS 未接続時でも高速検索**: 軽量な SQLite（WAL+FTS5）DB とサムネイルは Mac ローカルに保持し、大容量の原本・高解像度キャッシュ・バックアップは DAS 側へ分離する**3層ストレージ構成**を採用しています。
-- **原本 100% Read-Only**: タグ、評価、お気に入り、Pick/Reject、アルバム、AI 推定位置などの管理データはすべて Dasfolio DB のみに保存され、DAS 上の原本ファイルは一切変更・移動・削除しません。
+- **原本は標準で読み取り専用** — 編集内容はカタログに保存します。専用の権限を持つ所有者が選択した場合のみ、原本のバックアップ後に撮影日と地名を JPEG にも書き込みます。
 - **中断・再開インデックス ＆ ワンクリック安全取り外し**: 大量ファイルのインデックス処理中でもいつでも一時停止・再開でき、**安全に取り外し**ボタンを押すとタスクの安全停止 → DB チェックポイント＆バックアップ → macOS `diskutil eject` までを一括実行します。
 - **Apple Silicon ローカル AI 3種（任意インストール）**: Apple Neural Engine（CoreML）による高精度 **Face Re-ID（InsightFace）**、Metal（MPS）による **多言語シーン検索・自動タグ付け（SigLIP 2）**、GPS 非搭載の古い写真・フィルムスキャン向け **ローカル位置推定（GeoCLIP）** をクラウド送信なしで 100% オフライン実行します。
 
@@ -103,7 +103,10 @@ CoreML Face Re-ID で自動確定しきい値にわずかに届かない顔だ�
 | **4段階位置自動復元** | `1. オフライン EXIF 逆ジオコーディング` → `2. ±2時間 時刻補間` → `3. フォルダ GPS 多数決＆130+ 地名辞書` → `4. 厳格なローカル GeoCLIP AI ＋ 外れ値除去` |
 | **アルバム ＆ スマートカテゴリー** | フィルター・選択写真の一括アルバム作成／追加 · 原本安全な3経路アルバム除外 · カラー条件チップ付き動的スマートカテゴリー |
 | **フォルダ自動タグ継承** | 親フォルダキーワードのルール登録で配下写真へ自動タグ付与（macOS APFS NFD/NFC 正規化対応） |
-| **ローカル Face Re-ID（CoreML）** | 品質フィルタリング → 代表顔提案 → マルチプロトタイプ＋マージン判定＋同一写真相互排他＋確認必要キュー |
+| **ローカル Face Re-ID（CoreML）** | 代表の顔を登録すると、バックグラウンドで同じ人物を探します。進捗を確認しながら次の人物を整理できます。 |
+| **[モバイルアプリ](docs/MOBILE_CLIENT.md)** | iOS・Android から Mac のライブラリに接続。タップで写真や動画を全画面表示し、撮影日や地名を一括編集できます。 |
+| **類似写真のグループ化** | 似た写真は代表の1枚と枚数で表示。ビューアでほかのカットを選んで見比べられます。 |
+| **地図・フォルダ・タイムライン** | 地図やフォルダツリーから検索。撮影日がなければファイル名や直近の親フォルダ名から推定し、日付不明の写真は最後に表示します。 |
 | **シーン検索 ＆ 自動特徴タグ（MPS）** | 多言語 SigLIP 2 自然言語シーン検索と、最小信頼度（初期値 78%）以上のみを付与する厳格な自動タグ付け |
 | **中断・再開 ＆ 安全取り外し** | チェックポイント方式の一時停止／再開 · 下部ステータスバー進捗 `%` · ワンクリック停止＋バックアップ＋`diskutil eject` · グレーアイコン＆終了 HUD |
 | **インデックス整合性チェック** | 原本欠損、メタデータ更新、重複ファイル、不要キャッシュを検出してクリーンアップ |

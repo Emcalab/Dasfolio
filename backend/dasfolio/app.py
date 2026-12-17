@@ -9,6 +9,7 @@ import mimetypes
 import os
 import shutil
 import subprocess
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -39,6 +40,7 @@ from .ai_models import (
 )
 from .ai_scene import get_scene_engine, semantic_search_db
 from .ai_worker import ResumableAIWorker
+from .face_directory import CANDIDATE_LIMIT
 from .audit import run_integrity_audit
 from .config import (
     BootstrapConfig,
@@ -46,6 +48,7 @@ from .config import (
     match_folder_tag_rules,
     save_bootstrap_config,
 )
+from .similar import timeline_key
 from .db import Database, utcnow_iso
 from .folder_geo import run_folder_location_inference
 from .indexer import EventBroadcaster, ResumableIndexer
@@ -55,8 +58,10 @@ from .media_utils import (
     find_binary,
     generate_webp_image,
 )
+from .mobile_security import ALL_SCOPES, PRESET_SCOPES, MobileSecurityStore
 from .mount_watcher import DasMountWatcher
 from .search_expand import build_smart_search_sql
+from .storage_coord import StorageOperationCoordinator, parse_http_range
 from .volumes import (
     compute_root_rel_path,
     eject_external_volume,
@@ -74,10 +79,42 @@ from .volumes import (
 )
 
 
+class FaceAdmission:
+    """Keep a registration and its enqueue on the same catalog across both APIs."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._writers = 0
+        self._changing = False
+
+    def register(self):
+        with self._lock:
+            if self._changing:
+                raise HTTPException(409, detail="카탈로그 변경 중입니다. 잠시 후 다시 시도해 주세요.")
+            self._writers += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._writers -= 1
+
+    def change(self):
+        with self._lock:
+            if self._changing or self._writers:
+                raise HTTPException(409, detail="인물 저장 또는 카탈로그 변경이 진행 중입니다.")
+            self._changing = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._changing = False
+
+
 class AppState:
     """Mutable container holding active DB, bootstrap config, indexer, and mount watcher."""
 
     def __init__(self) -> None:
+        self.face_admission = FaceAdmission()
         self.bootstrap: BootstrapConfig = load_bootstrap_config()
         self.db: Database = Database(self.bootstrap.db_path)
         self.broadcaster: EventBroadcaster = EventBroadcaster()
@@ -93,6 +130,8 @@ class AppState:
         self.mount_watcher: DasMountWatcher = DasMountWatcher(
             self.db, self.indexer, self.broadcaster
         )
+        self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
+        self.mobile_security: MobileSecurityStore = MobileSecurityStore()
 
     def switch_database(self, new_db_path: str, mode: Literal["create", "connect", "migrate"]) -> None:
         if not self.ai_worker.stop_and_wait(timeout=10.0):
@@ -100,7 +139,11 @@ class AppState:
         idx_res = self.indexer.request_safe_eject(wait_timeout=10.0)
         if not idx_res.get("quiesced", False):
             raise RuntimeError("인덱서 작업이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
-        if not self.db.photo_stacks.stop():
+        if not self.storage_coord.quiesce_and_wait(timeout=8.0):
+            self.storage_coord.resume()
+            raise RuntimeError("모바일 미디어 스트림이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
+        if not self.db.stop_background():
+            self.storage_coord.resume()
             raise RuntimeError("사진 묶음 작업이 종료 대기 중입니다.")
         try:
             target = Path(new_db_path).expanduser().resolve()
@@ -117,8 +160,10 @@ class AppState:
             self.indexer.update_dependencies(self.db, self.bootstrap)
             self.ai_worker.update_dependencies(self.db, self.bootstrap)
             self.mount_watcher.update_db(self.db)
+            self.mobile_security.bump_catalog_epoch()
         finally:
-            self.db.photo_stacks.start(self)
+            self.storage_coord.resume()
+            self.db.start_background(self)
 
 
 def _find_frontend_dist() -> Path | None:
@@ -166,6 +211,32 @@ class BootstrapUpdateReq(BaseModel):
     owner_password: str | None = None
     app_window_mode: Literal["browser", "webview"] | None = None
     auto_open_browser: bool | None = None
+    mobile_enabled: bool | None = None
+    mobile_port: int | None = None
+    mobile_tailscale_origin: str | None = None
+
+
+class MobilePassphraseReq(BaseModel):
+    passphrase: str
+    hint: str = ""
+
+
+class MobilePairingCreateReq(BaseModel):
+    preset: Literal["owner", "friend_curate", "friend_readonly"] = "friend_readonly"
+    extra_scopes: list[str] = Field(default_factory=list)
+    label: str = ""
+    ttl_seconds: int = Field(default=120, ge=30, le=600)
+
+
+class MobilePairingApproveReq(BaseModel):
+    preset: Literal["owner", "friend_curate", "friend_readonly"] | None = None
+    extra_scopes: list[str] | None = None
+    display_name: str | None = None
+
+
+class MobileDeviceUpdateReq(BaseModel):
+    preset: Literal["owner", "friend_curate", "friend_readonly"] | None = None
+    scopes: list[str] | None = None
 
 
 class IndexStartReq(BaseModel):
@@ -250,6 +321,7 @@ class AIStartReq(BaseModel):
 
 
 class FaceLabelReq(BaseModel):
+    background_reid: bool = False
     face_id: int
     name: str | None = None
     person_id: int | None = None
@@ -258,15 +330,17 @@ class FaceLabelReq(BaseModel):
 
 
 class FaceReviewReq(BaseModel):
+    background_reid: bool = False
     expected_person_id: int | None = None
     action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
 
 
 class IgnoreProposalReq(BaseModel):
-    face_ids: list[int] = Field(min_length=1, max_length=4000)
+    face_ids: list[int] = Field(min_length=1, max_length=CANDIDATE_LIMIT)
 
 
 class FaceBatchReviewReq(BaseModel):
+    background_reid: bool = False
     face_ids: list[int] = Field(min_length=1, max_length=500)
     action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
 
@@ -292,25 +366,29 @@ class ModelInstallReq(BaseModel):
     kind: Literal["both", "face", "scene", "geo", "all"] = "both"
 
 
-def create_app(enable_mount_watcher: bool = True) -> FastAPI:
-    state = AppState()
+def create_app(
+    enable_mount_watcher: bool = True,
+    shared_state: AppState | None = None,
+) -> FastAPI:
+    state = shared_state if shared_state is not None else AppState()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if enable_mount_watcher:
             state.mount_watcher.check_once()
             state.mount_watcher.start()
-        state.db.photo_stacks.start(state)
+        state.db.start_background(state)
         try:
             yield
         finally:
-            state.db.photo_stacks.stop()
+            state.db.stop_background()
+            state.storage_coord.quiesce_and_wait(timeout=3.0)
             state.broadcaster.close_all()
             if enable_mount_watcher:
                 state.mount_watcher.stop()
             if state.ai_worker.is_running():
                 try:
-                    state.ai_worker.pause()
+                    state.ai_worker.stop_and_wait(timeout=10.0)
                 except Exception:
                     pass
             if state.indexer.is_running():
@@ -350,12 +428,37 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         if digest != state.bootstrap.owner_token_hash:
             raise HTTPException(status_code=401, detail="유효하지 않은 인증 토큰입니다.")
 
+    _REMOTE_PROXY_HEADERS = (
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "cf-connecting-ip",
+        "tailscale-user-login",
+        "tailscale-user-name",
+    )
+
     def _is_local_request(request: Request) -> bool:
         host = request.client.host if request.client else ""
-        return host in ("127.0.0.1", "::1", "localhost", "testclient")
+        if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+            return False
+        for header_name in _REMOTE_PROXY_HEADERS:
+            if request.headers.get(header_name):
+                return False
+        return True
+
+    def _require_local_admin(request: Request) -> None:
+        if not _is_local_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail="이 관리 기능은 로컬 Mac 접속에서만 허용됩니다.",
+            )
 
     def _enrich_media_row(row: dict[str, Any], storage_status_map: dict[int, str]) -> dict[str, Any]:
         item = dict(row)
+        item.pop("timeline_key", None)
+        if item.get("date_source") == "mtime":
+            item.update(captured_at=None, date_source=None, capture_year=None, capture_month=None, capture_day=None)
         item["storage_status"] = storage_status_map.get(item["storage_id"], "offline")
         item["is_online"] = item["storage_status"] == "online"
         item["thumb_url"] = f"/api/media/{item['id']}/thumb"
@@ -471,6 +574,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             "bootstrap": state.bootstrap.model_dump(exclude={"owner_token_hash"}),
             "runtime": runtime.model_dump(),
             "is_local_client": _is_local_request(request),
+            "catalog_epoch": state.mobile_security.get_server_meta()["catalog_epoch"],
             "stats": {
                 "db_size_bytes": state.db.db_size_bytes(),
                 "local_thumb_size_bytes": compute_dir_size_bytes(local_thumb_dir),
@@ -497,21 +601,162 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return {"runtime": updated.model_dump(), "reid": reid_stats}
 
     @app.patch("/api/settings/bootstrap", dependencies=[Depends(require_access)])
-    def patch_bootstrap_settings(req: BootstrapUpdateReq) -> dict[str, Any]:
+    def patch_bootstrap_settings(req: BootstrapUpdateReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
         data = req.model_dump(exclude_none=True)
         owner_pw = data.pop("owner_password", None)
         if owner_pw:
             state.bootstrap.owner_token_hash = hashlib.sha256(owner_pw.encode("utf-8")).hexdigest()
+        if "mobile_port" in data:
+            mp = int(data["mobile_port"])
+            if mp < 1024 or mp > 65535 or mp == state.bootstrap.port:
+                raise HTTPException(status_code=400, detail="모바일 포트는 데스크톱 포트와 다른 1024~65535 값이어야 합니다.")
+        if "mobile_tailscale_origin" in data:
+            origin = str(data["mobile_tailscale_origin"]).strip().rstrip("/")
+            if origin and not origin.startswith("https://"):
+                raise HTTPException(status_code=400, detail="Tailscale 주소는 https:// 형식이어야 합니다.")
+            data["mobile_tailscale_origin"] = origin or None
         for k, v in data.items():
             setattr(state.bootstrap, k, v)
         save_bootstrap_config(state.bootstrap)
         state.indexer.update_dependencies(state.db, state.bootstrap)
         return {
             "bootstrap": state.bootstrap.model_dump(exclude={"owner_token_hash"}),
-            "restart_required": any(k in data for k in ("host", "port")),
+            "restart_required": any(k in data for k in ("host", "port", "mobile_enabled", "mobile_port")),
         }
 
-    @app.post("/api/settings/db-path", dependencies=[Depends(require_access)])
+    # -------------------- MOBILE ADMIN (MAC LOCAL ONLY) --------------------
+    def _detect_tailscale_info() -> dict[str, Any]:
+        ts_bin = shutil.which("tailscale") or (
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+            if Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").is_file()
+            else None
+        )
+        info: dict[str, Any] = {
+            "installed": bool(ts_bin),
+            "connected": False,
+            "dns_name": None,
+            "recommended_origin": state.bootstrap.mobile_tailscale_origin,
+            "serve_command": f"tailscale serve --bg --https=443 http://127.0.0.1:{state.bootstrap.mobile_port}",
+            "stop_command": "tailscale serve --https=443 off",
+        }
+        if not ts_bin:
+            return info
+        try:
+            proc = subprocess.run(
+                [ts_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                self_node = parsed.get("Self") or {}
+                dns = (self_node.get("DNSName") or "").rstrip(".")
+                online = bool(self_node.get("Online")) or parsed.get("BackendState") == "Running"
+                info["connected"] = online
+                if dns:
+                    info["dns_name"] = dns
+                    if not info["recommended_origin"]:
+                        info["recommended_origin"] = f"https://{dns}"
+        except Exception:
+            pass
+        return info
+
+    @app.get("/api/mobile-admin/status", dependencies=[Depends(require_access)])
+    def mobile_admin_status(request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        meta = state.mobile_security.get_server_meta()
+        return {
+            "mobile_enabled": state.bootstrap.mobile_enabled,
+            "mobile_host": state.bootstrap.mobile_host,
+            "mobile_port": state.bootstrap.mobile_port,
+            "mobile_tailscale_origin": state.bootstrap.mobile_tailscale_origin,
+            "server_id": meta["server_id"],
+            "catalog_epoch": meta["catalog_epoch"],
+            "passphrase_configured": meta["passphrase_configured"],
+            "passphrase_hint": meta["passphrase_hint"],
+            "tailscale": _detect_tailscale_info(),
+            "presets": {k: list(v) for k, v in PRESET_SCOPES.items()},
+            "all_scopes": list(ALL_SCOPES),
+            "pairings": state.mobile_security.list_pairings(),
+            "devices": state.mobile_security.list_devices(include_revoked=True),
+            "events": state.mobile_security.list_security_events(limit=30),
+            "active_mobile_reads": state.storage_coord.active_count(),
+        }
+
+    @app.post("/api/mobile-admin/passphrase", dependencies=[Depends(require_access)])
+    def mobile_admin_set_passphrase(req: MobilePassphraseReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        try:
+            state.mobile_security.set_personal_passphrase(req.passphrase, req.hint)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "passphrase_configured": True, "passphrase_hint": req.hint.strip()[:120]}
+
+    @app.post("/api/mobile-admin/pairings", dependencies=[Depends(require_access)])
+    def mobile_admin_create_pairing(req: MobilePairingCreateReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        ts_info = _detect_tailscale_info()
+        origin = state.bootstrap.mobile_tailscale_origin or ts_info.get("recommended_origin")
+        try:
+            created = state.mobile_security.create_pairing(
+                preset=req.preset,
+                extra_scopes=req.extra_scopes,
+                label=req.label,
+                ttl_seconds=req.ttl_seconds,
+                origin=origin,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return created
+
+    @app.post("/api/mobile-admin/pairings/{pair_id}/approve", dependencies=[Depends(require_access)])
+    def mobile_admin_approve_pairing(
+        pair_id: str, request: Request, req: MobilePairingApproveReq | None = None
+    ) -> dict[str, Any]:
+        _require_local_admin(request)
+        try:
+            return state.mobile_security.approve_pairing(
+                pair_id,
+                preset_override=req.preset if req else None,
+                extra_scopes=req.extra_scopes if req else None,
+                display_name_override=req.display_name if req else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mobile-admin/pairings/{pair_id}/reject", dependencies=[Depends(require_access)])
+    def mobile_admin_reject_pairing(pair_id: str, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        ok = state.mobile_security.reject_pairing(pair_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="진행 중인 페어링 요청이 없습니다.")
+        return {"ok": True}
+
+    @app.patch("/api/mobile-admin/devices/{device_id}", dependencies=[Depends(require_access)])
+    def mobile_admin_update_device(
+        device_id: str, req: MobileDeviceUpdateReq, request: Request
+    ) -> dict[str, Any]:
+        _require_local_admin(request)
+        try:
+            return state.mobile_security.update_device_scopes(
+                device_id, preset=req.preset, scopes=req.scopes
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/mobile-admin/devices/{device_id}", dependencies=[Depends(require_access)])
+    def mobile_admin_revoke_device(device_id: str, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        revoked = state.mobile_security.revoke_device(device_id, reason="owner_revoked")
+        terminated = state.storage_coord.revoke_device_streams(device_id)
+        if not revoked:
+            raise HTTPException(status_code=404, detail="활성 기기를 찾을 수 없습니다.")
+        return {"ok": True, "device_id": device_id, "terminated_streams": terminated}
+
+    @app.post("/api/settings/db-path", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
     def switch_db_path(req: DbPathSwitchReq) -> dict[str, Any]:
         try:
             state.switch_database(req.db_path, req.mode)
@@ -567,7 +812,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                     created.append(path)
         return {"ok": True, "created": created}
 
-    @app.post("/api/settings/restore", dependencies=[Depends(require_access)])
+    @app.post("/api/settings/restore", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
     def restore_backup(req: RestoreBackupReq) -> dict[str, Any]:
         src = Path(req.backup_path).expanduser().resolve()
         if not src.exists():
@@ -591,8 +836,15 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 status_code=409,
                 detail="인덱서 작업이 완전히 종료되지 않아 복원을 보류했습니다.",
             )
+        if not state.storage_coord.quiesce_and_wait(timeout=8.0):
+            state.storage_coord.resume()
+            raise HTTPException(
+                status_code=409,
+                detail="모바일 미디어 스트림이 아직 종료되지 않아 복원을 보류했습니다.",
+            )
 
-        if not state.db.photo_stacks.stop():
+        if not state.db.stop_background():
+            state.storage_coord.resume()
             raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
         dest = Path(state.bootstrap.db_path).expanduser().resolve()
         tmp_restore = dest.with_suffix(".db.restore_tmp")
@@ -628,14 +880,17 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                     state.db = Database(dest)
                 except Exception:
                     pass
-            state.db.photo_stacks.start(state)
+            state.storage_coord.resume()
+            state.db.start_background(state)
             raise HTTPException(status_code=500, detail=f"DB 복원 중 오류(원본 자동 복구됨): {exc}") from exc
 
         state.db = new_db
         state.indexer.update_dependencies(state.db, state.bootstrap)
         state.ai_worker.update_dependencies(state.db, state.bootstrap)
         state.mount_watcher.update_db(state.db)
-        state.db.photo_stacks.start(state)
+        state.mobile_security.bump_catalog_epoch()
+        state.storage_coord.resume()
+        state.db.start_background(state)
         return {"ok": True, "restored_from": str(src), "rollback_backup": str(rollback_bak)}
 
     @app.post("/api/settings/clear-cache", dependencies=[Depends(require_access)])
@@ -831,7 +1086,8 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/storages/refresh", dependencies=[Depends(require_access)])
     def refresh_storages() -> dict[str, Any]:
-        state.db.photo_stacks.start(state)
+        state.storage_coord.resume()
+        state.db.start_background(state)
         transitions = state.mount_watcher.check_once()
         return {"transitions": transitions}
 
@@ -842,7 +1098,8 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/indexer/start", dependencies=[Depends(require_access)])
     def start_indexer(req: IndexStartReq) -> dict[str, Any]:
-        state.db.photo_stacks.start(state)
+        state.storage_coord.resume(storage_id=req.storage_id)
+        state.db.start_background(state)
         return state.indexer.start_scan(
             storage_id=req.storage_id,
             job_type=req.job_type,
@@ -855,10 +1112,10 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/indexer/resume", dependencies=[Depends(require_access)])
     def resume_indexer() -> dict[str, Any]:
-        state.db.photo_stacks.start(state)
+        state.db.start_background(state)
         return state.indexer.resume()
 
-    @app.post("/api/indexer/safe-eject", dependencies=[Depends(require_access)])
+    @app.post("/api/indexer/safe-eject", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
     def safe_eject(
         request: Request, req: SafeEjectReq | None = None
     ) -> dict[str, Any]:
@@ -891,23 +1148,29 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 ),
             }
 
-        if not state.db.photo_stacks.stop():
+        if not state.db.stop_background():
             raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
         idx_status = state.indexer.request_safe_eject(wait_timeout=12.0)
         quiesced = bool(idx_status.get("quiesced"))
+        mobile_drained = state.storage_coord.quiesce_and_wait(
+            storage_id=target_storage_id, timeout=8.0
+        )
 
-        if not quiesced:
-            state.db.photo_stacks.start(state)
+        if not quiesced or not mobile_drained:
+            state.db.start_background(state)
+            state.storage_coord.resume(storage_id=target_storage_id)
             return {
                 **idx_status,
+                "quiesced": False,
                 "eject_requested": eject_volumes,
                 "ejected": [],
                 "skipped_internal": [],
                 "failed": [],
                 "safe_to_unplug": False,
                 "ai_stopped": True,
+                "mobile_drained": mobile_drained,
                 "message": (
-                    "⚠ 진행 중인 디스크 작업이 아직 종료되지 않아 안전 분리를 보류했습니다. "
+                    "⚠ 진행 중인 디스크 또는 모바일 스트림 작업이 아직 종료되지 않아 안전 분리를 보류했습니다. "
                     "잠시 후 다시 시도해 주세요."
                 ),
             }
@@ -1026,16 +1289,18 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
     def cancel_indexer() -> dict[str, Any]:
         return state.indexer.cancel()
 
-    @app.post("/api/system/prepare-shutdown", dependencies=[Depends(require_access)])
+    @app.post("/api/system/prepare-shutdown", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
     def prepare_shutdown() -> dict[str, Any]:
-        """Gracefully quiesce workers, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
-        stacks_stopped = state.db.photo_stacks.stop()
+        """Gracefully quiesce workers, mobile reads, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
+        mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0)
+        stacks_stopped = state.db.stop_background()
         closed_streams = state.broadcaster.close_all()
         ai_stopped = state.ai_worker.stop_and_wait(timeout=5.0)
         idx_res = state.indexer.request_safe_eject(wait_timeout=6.0)
         return {
-            "ok": bool(stacks_stopped and ai_stopped and idx_res.get("quiesced", False)),
+            "ok": bool(stacks_stopped and mobile_drained and ai_stopped and idx_res.get("quiesced", False)),
             "closed_sse_streams": closed_streams,
+            "mobile_drained": mobile_drained,
             "ai_stopped": ai_stopped,
             "indexer_quiesced": bool(idx_res.get("quiesced", False)),
         }
@@ -1107,6 +1372,10 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         place_admin1: str | None = None,
         place_admin2: str | None = None,
         gps_source: str | None = None,
+        min_lat: float | None = None,
+        max_lat: float | None = None,
+        min_lon: float | None = None,
+        max_lon: float | None = None,
         year: int | None = None,
         month: int | None = None,
         camera_model: str | None = None,
@@ -1154,6 +1423,20 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         elif gps_source in ("exif", "inferred_time", "inferred_folder", "ai_estimated"):
             where.append("m.gps_source = ?")
             params.append(gps_source)
+        if min_lat is not None and max_lat is not None:
+            where.append("m.gps_lat IS NOT NULL AND m.gps_lat BETWEEN ? AND ?")
+            params.extend([float(min(min_lat, max_lat)), float(max(min_lat, max_lat))])
+        if min_lon is not None and max_lon is not None:
+            lo, hi = float(min_lon), float(max_lon)
+            if lo <= hi:
+                where.append("m.gps_lon IS NOT NULL AND m.gps_lon BETWEEN ? AND ?")
+                params.extend([lo, hi])
+            else:
+                # Antimeridian wrap (e.g., Pacific view crossing 180°/-180°)
+                where.append("m.gps_lon IS NOT NULL AND (m.gps_lon >= ? OR m.gps_lon <= ?)")
+                params.extend([lo, hi])
+        if year is not None or month is not None:
+            where.append("m.date_source IS NOT 'mtime'")
         if year is not None:
             where.append("m.capture_year = ?")
             params.append(int(year))
@@ -1223,6 +1506,10 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         place_admin1: str | None = None,
         place_admin2: str | None = None,
         gps_source: str | None = None,  # exif | inferred_time | inferred_folder | ai_estimated | none
+        min_lat: float | None = None,
+        max_lat: float | None = None,
+        min_lon: float | None = None,
+        max_lon: float | None = None,
         year: int | None = None,
         month: int | None = None,
         camera_model: str | None = None,
@@ -1251,6 +1538,10 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             place_admin1=place_admin1,
             place_admin2=place_admin2,
             gps_source=gps_source,
+            min_lat=min_lat,
+            max_lat=max_lat,
+            min_lon=min_lon,
+            max_lon=max_lon,
             year=year,
             month=month,
             camera_model=camera_model,
@@ -1268,15 +1559,14 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         page_where = list(where)
         page_params = list(params)
         is_oldest = sort == "oldest"
+        order_dir = "ASC" if is_oldest else "DESC"
+        key = timeline_key(order_dir)
         if cursor_captured_at is not None and cursor_id is not None:
             cmp = ">" if is_oldest else "<"
-            page_where.append(
-                f"(COALESCE(m.captured_at, '') {cmp} ? OR (COALESCE(m.captured_at, '') = ? AND m.id {cmp} ?))"
-            )
-            page_params.extend([cursor_captured_at, cursor_captured_at, cursor_id])
+            page_where.append(f"({key},m.id) {cmp} (?,?)")
+            page_params.extend([cursor_captured_at, cursor_id])
 
         page_where_sql = " AND ".join(page_where)
-        order_dir = "ASC" if is_oldest else "DESC"
 
         with state.db.read() as conn:
             st_rows = conn.execute("SELECT id, status FROM storages").fetchall()
@@ -1297,11 +1587,11 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
                 rows = conn.execute(
                     f"""
-                    SELECT m.*,
+                    SELECT m.*, {key} AS timeline_key,
                            (SELECT COUNT(*) FROM media_items p WHERE p.pair_group_id = m.pair_group_id AND p.is_missing = 0) AS pair_count
                     FROM media_items m
                     WHERE {page_where_sql}
-                    ORDER BY COALESCE(m.captured_at, '') {order_dir}, m.id {order_dir}
+                    ORDER BY {key} {order_dir}, m.id {order_dir}
                     LIMIT ?
                     """,
                     (*page_params, limit + 1),
@@ -1317,7 +1607,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         if has_more and items:
             last = items[-1]
             next_cursor = {
-                "captured_at": last.get("captured_at") or "",
+                "captured_at": page_rows[-1]["timeline_key"],
                 "id": last["id"],
             }
 
@@ -1329,6 +1619,280 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             "next_cursor": next_cursor,
         }
 
+    @app.get("/api/map/clusters", dependencies=[Depends(require_access)])
+    def get_map_clusters(
+        north: float | None = Query(default=None, ge=-90.0, le=90.0),
+        south: float | None = Query(default=None, ge=-90.0, le=90.0),
+        east: float | None = Query(default=None, ge=-180.0, le=180.0),
+        west: float | None = Query(default=None, ge=-180.0, le=180.0),
+        zoom: float = Query(default=2.0, ge=0.0, le=22.0),
+        year: int | None = None,
+        gps_source: str | None = None,
+        media_type: str | None = None,
+        favorite: bool | None = None,
+        pick_flag: str | None = None,
+        stack_pairs: bool = True,
+    ) -> dict[str, Any]:
+        """Viewport-aware grid-clustered map pins + summary stats + heatmap points."""
+        base_where, base_params = _build_media_filter_sql(
+            media_type=media_type,
+            stack_pairs=stack_pairs,
+            gps_source=gps_source if gps_source != "none" else None,
+            year=year,
+            favorite=favorite,
+            pick_flag=pick_flag,
+        )
+        base_where.append("m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL")
+        base_sql = " AND ".join(base_where)
+
+        vp_where = list(base_where)
+        vp_params = list(base_params)
+        if north is not None and south is not None:
+            vp_where.append("m.gps_lat BETWEEN ? AND ?")
+            vp_params.extend([float(min(south, north)), float(max(south, north))])
+        if east is not None and west is not None:
+            lo, hi = float(west), float(east)
+            if lo <= hi:
+                vp_where.append("m.gps_lon BETWEEN ? AND ?")
+                vp_params.extend([lo, hi])
+            else:
+                vp_where.append("(m.gps_lon >= ? OR m.gps_lon <= ?)")
+                vp_params.extend([lo, hi])
+        vp_sql = " AND ".join(vp_where)
+
+        # Adaptive grid cell size in degrees based on zoom level
+        # z=1 -> ~14 deg, z=4 -> ~2.0 deg, z=8 -> ~0.12 deg, z=12 -> ~0.008 deg, z=16 -> ~0.0005 deg
+        cell_deg = max(0.00035, 32.0 / (2.0 ** max(0.0, zoom)))
+        heat_deg = max(0.0003, cell_deg / 3.0)
+
+        with state.db.read() as conn:
+            # 1. Global summary for current non-viewport filters
+            sum_row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_geotagged,
+                    COUNT(DISTINCT NULLIF(TRIM(COALESCE(m.place_country, '')), '')) AS country_count,
+                    COUNT(DISTINCT NULLIF(TRIM(COALESCE(m.place_country, '') || '|' || COALESCE(NULLIF(m.place_admin1, ''), COALESCE(m.place_admin2, ''))), '|')) AS city_count,
+                    SUM(CASE WHEN m.gps_source IN ('exif', 'inferred_time') OR m.gps_source IS NULL THEN 1 ELSE 0 END) AS exif_count,
+                    SUM(CASE WHEN m.gps_source = 'inferred_folder' THEN 1 ELSE 0 END) AS folder_count,
+                    SUM(CASE WHEN m.gps_source = 'ai_estimated' THEN 1 ELSE 0 END) AS ai_count,
+                    MIN(m.gps_lat) AS min_lat,
+                    MAX(m.gps_lat) AS max_lat,
+                    MIN(m.gps_lon) AS min_lon,
+                    MAX(m.gps_lon) AS max_lon
+                FROM media_items m
+                WHERE {base_sql}
+                """,
+                base_params,
+            ).fetchone()
+
+            top_country_rows = conn.execute(
+                f"""
+                SELECT
+                    m.place_country AS country,
+                    COUNT(*) AS count,
+                    AVG(m.gps_lat) AS lat,
+                    AVG(m.gps_lon) AS lon,
+                    MIN(m.gps_lat) AS min_lat,
+                    MAX(m.gps_lat) AS max_lat,
+                    MIN(m.gps_lon) AS min_lon,
+                    MAX(m.gps_lon) AS max_lon,
+                    MAX(CASE WHEN m.favorite = 1 THEN m.id ELSE 0 END) AS fav_id,
+                    MAX(m.id) AS any_id
+                FROM media_items m
+                WHERE {base_sql}
+                  AND m.place_country IS NOT NULL AND TRIM(m.place_country) != ''
+                GROUP BY m.place_country
+                ORDER BY count DESC
+                LIMIT 24
+                """,
+                base_params,
+            ).fetchall()
+
+            year_rows = conn.execute(
+                """
+                SELECT m.capture_year AS year, COUNT(*) AS count
+                FROM media_items m
+                WHERE m.is_missing = 0 AND m.hidden = 0 AND m.index_stage = 'geocoded'
+                  AND m.index_error IS NULL AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL
+                  AND m.capture_year IS NOT NULL AND m.date_source IS NOT 'mtime'
+                GROUP BY m.capture_year
+                ORDER BY m.capture_year DESC
+                """
+            ).fetchall()
+
+            # 2. Viewport grid clusters (capped at 140 largest clusters so DOM markers stay 60fps)
+            cluster_rows = conn.execute(
+                f"""
+                SELECT
+                    CAST(FLOOR(m.gps_lat / ?) AS INTEGER) AS gx,
+                    CAST(FLOOR(m.gps_lon / ?) AS INTEGER) AS gy,
+                    COUNT(*) AS count,
+                    AVG(m.gps_lat) AS lat,
+                    AVG(m.gps_lon) AS lon,
+                    MIN(m.gps_lat) AS min_lat,
+                    MAX(m.gps_lat) AS max_lat,
+                    MIN(m.gps_lon) AS min_lon,
+                    MAX(m.gps_lon) AS max_lon,
+                    MAX(CASE WHEN m.favorite = 1 AND m.thumb_rel_path IS NOT NULL THEN m.id ELSE 0 END) AS fav_cover_id,
+                    MAX(CASE WHEN m.pick_flag = 'pick' AND m.thumb_rel_path IS NOT NULL THEN m.id ELSE 0 END) AS pick_cover_id,
+                    MAX(CASE WHEN m.thumb_rel_path IS NOT NULL THEN m.id ELSE 0 END) AS thumb_cover_id,
+                    MAX(m.id) AS any_id,
+                    SUM(CASE WHEN m.gps_source IN ('exif', 'inferred_time') OR m.gps_source IS NULL THEN 1 ELSE 0 END) AS exif_count,
+                    SUM(CASE WHEN m.gps_source = 'inferred_folder' THEN 1 ELSE 0 END) AS folder_count,
+                    SUM(CASE WHEN m.gps_source = 'ai_estimated' THEN 1 ELSE 0 END) AS ai_count
+                FROM media_items m
+                WHERE {vp_sql}
+                GROUP BY gx, gy
+                ORDER BY count DESC
+                LIMIT 140
+                """,
+                (cell_deg, cell_deg, *vp_params),
+            ).fetchall()
+
+            # Fetch place labels for cover media IDs in a single indexed lookup
+            cover_ids: list[int] = []
+            for r in cluster_rows:
+                cid = int(r["fav_cover_id"] or r["pick_cover_id"] or r["thumb_cover_id"] or r["any_id"])
+                cover_ids.append(cid)
+
+            cover_meta: dict[int, dict[str, Any]] = {}
+            if cover_ids:
+                ph = ",".join("?" for _ in cover_ids)
+                for mr in conn.execute(
+                    f"""
+                    SELECT id, place_country, place_admin1, place_admin2, place_locality,
+                           place_display, captured_at, filename
+                    FROM media_items
+                    WHERE id IN ({ph})
+                    """,
+                    cover_ids,
+                ).fetchall():
+                    cover_meta[int(mr["id"])] = dict(mr)
+
+            # 3. Finer-grained heatmap density points (up to 800 points for WebGL heatmap layer)
+            heat_rows = conn.execute(
+                f"""
+                SELECT
+                    AVG(m.gps_lat) AS lat,
+                    AVG(m.gps_lon) AS lon,
+                    COUNT(*) AS weight
+                FROM media_items m
+                WHERE {vp_sql}
+                GROUP BY CAST(FLOOR(m.gps_lat / ?) AS INTEGER), CAST(FLOOR(m.gps_lon / ?) AS INTEGER)
+                ORDER BY weight DESC
+                LIMIT 800
+                """,
+                (*vp_params, heat_deg, heat_deg),
+            ).fetchall()
+
+        clusters: list[dict[str, Any]] = []
+        viewport_photos = 0
+        for r in cluster_rows:
+            cnt = int(r["count"])
+            viewport_photos += cnt
+            cid = int(r["fav_cover_id"] or r["pick_cover_id"] or r["thumb_cover_id"] or r["any_id"])
+            meta = cover_meta.get(cid, {})
+            exif_c = int(r["exif_count"] or 0)
+            folder_c = int(r["folder_count"] or 0)
+            ai_c = int(r["ai_count"] or 0)
+            if exif_c >= folder_c and exif_c >= ai_c and exif_c > 0:
+                primary_src = "exif"
+            elif folder_c >= ai_c and folder_c > 0:
+                primary_src = "inferred_folder"
+            else:
+                primary_src = "ai_estimated"
+
+            label_parts = [
+                p
+                for p in (
+                    meta.get("place_admin2") or meta.get("place_admin1"),
+                    meta.get("place_country"),
+                )
+                if p
+            ]
+            # Avoid duplicate when admin1 == country
+            if len(label_parts) == 2 and label_parts[0] == label_parts[1]:
+                label_parts = [label_parts[0]]
+            place_label = (
+                f"{meta.get('place_country')} · {meta.get('place_admin1') or meta.get('place_admin2')}"
+                if meta.get("place_country") and (meta.get("place_admin1") or meta.get("place_admin2"))
+                else (meta.get("place_display") or meta.get("place_country") or f"{float(r['lat']):.2f}, {float(r['lon']):.2f}")
+            )
+
+            clusters.append(
+                {
+                    "id": f"{r['gx']}_{r['gy']}",
+                    "lat": round(float(r["lat"]), 6),
+                    "lon": round(float(r["lon"]), 6),
+                    "min_lat": round(float(r["min_lat"]), 6),
+                    "max_lat": round(float(r["max_lat"]), 6),
+                    "min_lon": round(float(r["min_lon"]), 6),
+                    "max_lon": round(float(r["max_lon"]), 6),
+                    "count": cnt,
+                    "cover_media_id": cid,
+                    "thumb_url": f"/api/media/{cid}/thumb",
+                    "place_label": place_label,
+                    "place_country": meta.get("place_country"),
+                    "place_admin1": meta.get("place_admin1"),
+                    "place_admin2": meta.get("place_admin2"),
+                    "primary_gps_source": primary_src,
+                    "exif_count": exif_c,
+                    "folder_count": folder_c,
+                    "ai_count": ai_c,
+                }
+            )
+
+        top_countries = [
+            {
+                "country": r["country"],
+                "count": int(r["count"]),
+                "lat": round(float(r["lat"]), 5),
+                "lon": round(float(r["lon"]), 5),
+                "min_lat": round(float(r["min_lat"]), 5),
+                "max_lat": round(float(r["max_lat"]), 5),
+                "min_lon": round(float(r["min_lon"]), 5),
+                "max_lon": round(float(r["max_lon"]), 5),
+                "cover_media_id": int(r["fav_id"] or r["any_id"]),
+            }
+            for r in top_country_rows
+        ]
+
+        heatmap_points = [
+            {
+                "lat": round(float(r["lat"]), 5),
+                "lon": round(float(r["lon"]), 5),
+                "weight": int(r["weight"]),
+            }
+            for r in heat_rows
+        ]
+
+        bounds = None
+        if sum_row and sum_row["min_lat"] is not None:
+            bounds = {
+                "min_lat": round(float(sum_row["min_lat"]), 5),
+                "max_lat": round(float(sum_row["max_lat"]), 5),
+                "min_lon": round(float(sum_row["min_lon"]), 5),
+                "max_lon": round(float(sum_row["max_lon"]), 5),
+            }
+
+        return {
+            "clusters": clusters,
+            "heatmap_points": heatmap_points,
+            "summary": {
+                "total_geotagged": int((sum_row["total_geotagged"] if sum_row else 0) or 0),
+                "viewport_photos": viewport_photos,
+                "country_count": int((sum_row["country_count"] if sum_row else 0) or 0),
+                "city_count": int((sum_row["city_count"] if sum_row else 0) or 0),
+                "exif_count": int((sum_row["exif_count"] if sum_row else 0) or 0),
+                "folder_count": int((sum_row["folder_count"] if sum_row else 0) or 0),
+                "ai_count": int((sum_row["ai_count"] if sum_row else 0) or 0),
+                "bounds": bounds,
+                "top_countries": top_countries,
+                "years": [{"year": int(r["year"]), "count": int(r["count"])} for r in year_rows],
+            },
+        }
+
     @app.get("/api/timeline/buckets", dependencies=[Depends(require_access)])
     def timeline_buckets() -> dict[str, Any]:
         with state.db.read() as conn:
@@ -1337,7 +1901,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 SELECT capture_year AS year, capture_month AS month, COUNT(*) AS count
                 FROM media_items
                 WHERE is_missing = 0 AND hidden = 0 AND index_stage = 'geocoded'
-                  AND index_error IS NULL AND capture_year IS NOT NULL
+                  AND index_error IS NULL AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
                 GROUP BY capture_year, capture_month
                 ORDER BY capture_year DESC, capture_month DESC
                 """
@@ -1652,7 +2216,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                         COUNT(*) FILTER (WHERE media_type = 'video') AS video_count,
                         COALESCE(SUM(file_size), 0) AS total_bytes
                     FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND capture_year IS NOT NULL
+                    WHERE is_missing = 0 AND hidden = 0 AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
                     GROUP BY capture_year
                     ORDER BY capture_year ASC
                     """
@@ -1737,9 +2301,9 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
             # Representative / Featured photos: prioritize favorite, high rating, pick, then latest
             featured_rows = conn.execute(
-                """
-                SELECT *
-                FROM media_items
+                f"""
+                SELECT m.*
+                FROM media_items m
                 WHERE is_missing = 0 AND hidden = 0 AND index_stage = 'geocoded'
                   AND index_error IS NULL AND thumb_rel_path IS NOT NULL
                   AND NOT (media_type = 'raw' AND pair_group_id IS NOT NULL)
@@ -1747,7 +2311,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                     favorite DESC,
                     CASE WHEN pick_flag = 'pick' THEN 1 ELSE 0 END DESC,
                     rating DESC,
-                    COALESCE(captured_at, '') DESC,
+                    {timeline_key("DESC")} DESC,
                     id DESC
                 LIMIT 9
                 """
@@ -1973,7 +2537,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                     """
                     SELECT capture_year AS year, COUNT(*) AS count
                     FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND capture_year IS NOT NULL
+                    WHERE is_missing = 0 AND hidden = 0 AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
                     GROUP BY capture_year
                     ORDER BY capture_year DESC
                     """
@@ -2555,7 +3119,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         threading.Thread(target=_bg_download, name="dasfolio-model-download", daemon=True).start()
         return {"ok": True, "model_id": req.target_model_id, "kind": req.kind, "readiness": readiness}
 
-    @app.post("/api/ai/models/switch", dependencies=[Depends(require_access)])
+    @app.post("/api/ai/models/switch", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
     def switch_ai_model(req: ModelActionReq) -> dict[str, Any]:
         import threading
 
@@ -2696,7 +3260,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 status_code=409,
                 detail="GeoCLIP 위치 추정 모델이 설치되지 않았거나 업데이트 중입니다. 설정에서 위치 추정 모델을 먼저 설치해 주세요.",
             )
-        state.db.photo_stacks.start(state)
+        state.db.start_background(state)
         return state.ai_worker.start(
             mode=req.mode,
             storage_id=req.storage_id,
@@ -2712,7 +3276,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.post("/api/ai/resume", dependencies=[Depends(require_access)])
     def resume_ai_worker() -> dict[str, Any]:
-        state.db.photo_stacks.start(state)
+        state.db.start_background(state)
         return state.ai_worker.resume()
 
     @app.get("/api/ai/faces/{face_id}/crop", dependencies=[Depends(require_access)])
@@ -2729,12 +3293,16 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
     @app.get("/api/ai/faces/proposals", dependencies=[Depends(require_access)])
     def get_face_proposals(
         sim_threshold: float = Query(default=0.56, ge=0.35, le=0.85),
-        max_proposals: int = Query(default=40, ge=1, le=100),
+        max_proposals: int = Query(default=100, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+        cached: bool = False,
     ) -> dict[str, Any]:
+        if cached and sim_threshold == 0.56:
+            return state.db.face_directory.cached_response(max_proposals, offset=offset)
         proposals = build_representative_face_proposals(
-            state.db, sim_threshold=sim_threshold, max_proposals=max_proposals
+            state.db, sim_threshold=sim_threshold, max_proposals=offset + max_proposals
         )
-        return {"proposals": proposals}
+        return {"proposals": proposals[offset:]}
 
     @app.get("/api/ai/faces/review-queue", dependencies=[Depends(require_access)])
     def get_face_review_queue(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
@@ -2781,10 +3349,11 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             ordered_items.append(item)
         return {"items": ordered_items}
 
-    @app.post("/api/ai/faces/label", dependencies=[Depends(require_access)])
+    @app.post("/api/ai/faces/label", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def label_face(req: FaceLabelReq) -> dict[str, Any]:
         now = utcnow_iso()
-        with state.db.write() as conn:
+        db = state.db
+        with db.write() as conn:
             f = conn.execute(
                 "SELECT id, media_id FROM face_detections WHERE id = ?", (req.face_id,)
             ).fetchone()
@@ -2837,7 +3406,9 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             _sync_person_tags_for_media(conn, int(f["media_id"]))
 
         reid_stats = None
-        if req.run_reid_now:
+        if req.background_reid and req.run_reid_now:
+            state.ai_worker.queue_reid(db)
+        elif req.run_reid_now:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
@@ -2949,7 +3520,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             _sync_person_tags_for_media(conn, mid)
         return processed
 
-    @app.post("/api/ai/faces/proposals/ignore", dependencies=[Depends(require_access)])
+    @app.post("/api/ai/faces/proposals/ignore", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def ignore_face_proposal(req: IgnoreProposalReq) -> dict[str, Any]:
         # A queued Re-ID may have assigned some members since the card was shown.
         ids = set(req.face_ids)
@@ -2964,12 +3535,15 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             ).rowcount
         return {"ok": True, "processed": processed, "skipped": len(ids) - processed}
 
-    @app.post("/api/ai/faces/review/batch", dependencies=[Depends(require_access)])
+    @app.post("/api/ai/faces/review/batch", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def review_faces_batch(req: FaceBatchReviewReq) -> dict[str, Any]:
-        with state.db.write() as conn:
+        db = state.db
+        with db.write() as conn:
             processed = _apply_face_review_in_conn(conn, req.face_ids, req.action, expand_duplicates=True)
         reid_stats = None
-        if req.action == "confirm_as_prototype" and processed > 0:
+        if req.background_reid and req.action == "confirm_as_prototype" and processed > 0:
+            state.ai_worker.queue_reid(db)
+        elif req.action == "confirm_as_prototype" and processed > 0:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
@@ -2978,10 +3552,11 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             )
         return {"ok": True, "processed": processed, "reid": reid_stats}
 
-    @app.post("/api/ai/faces/{face_id}/review", dependencies=[Depends(require_access)])
+    @app.post("/api/ai/faces/{face_id}/review", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def review_face(face_id: int, req: FaceReviewReq) -> dict[str, Any]:
         reid_stats = None
-        with state.db.write() as conn:
+        db = state.db
+        with db.write() as conn:
             f = conn.execute(
                 "SELECT id, media_id, person_id FROM face_detections WHERE id = ?", (face_id,)
             ).fetchone()
@@ -2993,7 +3568,9 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 raise HTTPException(status_code=400, detail="연결된 후보 인물이 없습니다.")
             processed = _apply_face_review_in_conn(conn, [face_id], req.action, expand_duplicates=True)
 
-        if req.action == "confirm_as_prototype":
+        if req.background_reid and req.action == "confirm_as_prototype":
+            state.ai_worker.queue_reid(db)
+        elif req.action == "confirm_as_prototype":
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
@@ -3002,7 +3579,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             )
         return {"ok": True, "processed": processed, "reid": reid_stats}
 
-    @app.post("/api/ai/reid/run", dependencies=[Depends(require_access)])
+    @app.post("/api/ai/reid/run", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def trigger_reid() -> dict[str, Any]:
         settings = state.db.get_runtime_settings()
         stats = state.ai_worker.run_reid_tracked(
@@ -3014,22 +3591,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
 
     @app.get("/api/ai/people", dependencies=[Depends(require_access)])
     def list_people() -> dict[str, Any]:
-        with state.db.read() as conn:
-            rows = conn.execute(
-                """
-                SELECT p.*,
-                    (SELECT COUNT(DISTINCT f.media_id) FROM face_detections f
-                     JOIN media_items m ON m.id = f.media_id
-                     WHERE f.person_id = p.id AND f.match_state IN ('auto_confirmed', 'user_confirmed')
-                       AND m.is_missing = 0 AND m.hidden = 0) AS photo_count,
-                    (SELECT COUNT(*) FROM face_detections f
-                     WHERE f.person_id = p.id AND f.match_state = 'needs_review') AS review_count,
-                    (SELECT COUNT(*) FROM face_prototypes fp WHERE fp.person_id = p.id) AS prototype_count
-                FROM people p
-                WHERE p.hidden = 0
-                ORDER BY photo_count DESC, p.name ASC
-                """
-            ).fetchall()
+        rows = state.db.face_directory.people()
         people = [
             {
                 **dict(r),
@@ -3290,7 +3852,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return FileResponse(
             p,
             media_type="image/webp",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
     @app.get("/api/media/{media_id}/preview", dependencies=[Depends(require_access)])
@@ -3330,7 +3892,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
             return FileResponse(
                 preview_path,
                 media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=86400"},
+                headers={"Cache-Control": "private, max-age=86400"},
             )
 
         if not is_online:
@@ -3364,7 +3926,7 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
         return FileResponse(
             preview_path,
             media_type="image/webp",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
     @app.get("/api/media/{media_id}/original", dependencies=[Depends(require_access)])
@@ -3402,19 +3964,15 @@ def create_app(enable_mount_watcher: bool = True) -> FastAPI:
                 headers={"Accept-Ranges": "bytes"},
             )
 
-        # HTTP Range streaming for video scrubbing
+        # HTTP Range streaming for video scrubbing (RFC 9110 including suffix ranges like bytes=-500)
         try:
-            unit, rng = range_header.split("=", 1)
-            if unit.strip().lower() != "bytes":
-                raise ValueError
-            start_s, end_s = rng.split("-", 1)
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else min(file_size - 1, start + 2 * 1024 * 1024 - 1)
-            end = min(end, file_size - 1)
-            if start > end or start >= file_size:
-                raise ValueError
+            start, end = parse_http_range(range_header, file_size)
         except ValueError:
-            raise HTTPException(status_code=416, detail="Invalid Range")
+            raise HTTPException(
+                status_code=416,
+                detail="Invalid Range",
+                headers={"Content-Range": f"bytes */{file_size}"},
+            )
 
         length = end - start + 1
 

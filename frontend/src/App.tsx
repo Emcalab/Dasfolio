@@ -18,6 +18,7 @@ import {
   Layers,
   LayoutDashboard,
   Loader2,
+  MapPin,
   Maximize2,
   Minus,
   Plus,
@@ -38,7 +39,9 @@ import { AuditView } from './components/AuditView'
 import { DashboardView } from './components/DashboardView'
 import { DetailModal } from './components/DetailModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
-import { PeopleAIView } from './components/PeopleAIView'
+import { MapPlacesView } from './components/MapPlacesView'
+import { FolderTreeView } from './components/FolderTreeView'
+import { PeopleAIView, type PeopleSnapshot } from './components/PeopleAIView'
 import { SettingsView } from './components/SettingsView'
 import type {
   AIReadiness,
@@ -124,6 +127,7 @@ export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [settings, setSettings] = useState<SettingsPayload | null>(null)
+  const peopleSnapshot = useMemo<{ current?: PeopleSnapshot }>(() => ({}), [settings?.bootstrap?.db_path, settings?.catalog_epoch])
   const [storages, setStorages] = useState<StorageItem[]>([])
   const [indexerStatus, setIndexerStatus] = useState<IndexerStatus>(INITIAL_STATUS)
   const [aiStatus, setAiStatus] = useState<AIWorkerStatus>(INITIAL_AI_STATUS)
@@ -265,6 +269,7 @@ export default function App() {
     [notify],
   )
 
+  const reidEvent = useRef(0)
   const metaInFlightRef = useRef(false)
   const metaPendingRef = useRef(false)
 
@@ -274,6 +279,7 @@ export default function App() {
       return
     }
     metaInFlightRef.current = true
+    const reidAtStart = reidEvent.current
     try {
       const [sPayload, stRes, idxRes, aiRes, albRes, smartRes, bucketRes] = await Promise.all([
         api.getSettings(),
@@ -287,7 +293,7 @@ export default function App() {
       setSettings(sPayload)
       setStorages(stRes.storages)
       setIndexerStatus(idxRes)
-      setAiStatus(aiRes)
+      setAiStatus((prev) => reidAtStart === reidEvent.current ? aiRes : { ...aiRes, reid: prev.reid })
       if (aiRes.readiness) setAiReadiness(aiRes.readiness)
       setAlbums(albRes.albums)
       setSmartCategories(smartRes.smart_categories)
@@ -321,6 +327,10 @@ export default function App() {
             loadMetaState()
           }
           prevIndexerState = nextIdx.state
+        } else if (parsed.type === 'reid_status' && parsed.data) {
+          reidEvent.current++
+          setAiStatus((prev) => ({ ...prev, reid: parsed.data }))
+          if (parsed.data.state === 'completed') loadMetaState()
         } else if (parsed.type === 'ai_status' && parsed.data) {
           const nextAi = parsed.data as AIWorkerStatus
           setAiStatus((prev) => ({ ...prev, ...nextAi }))
@@ -480,7 +490,7 @@ export default function App() {
     const groups: Array<{ dateKey: string; items: Array<{ item: MediaItem; idx: number }> }> = []
     const map = new Map<string, Array<{ item: MediaItem; idx: number }>>()
     items.forEach((item, idx) => {
-      const key = item.captured_at ? item.captured_at.slice(0, 10) : '날짜 미상'
+      const key = item.captured_at && item.date_source !== 'mtime' ? item.captured_at.slice(0, 10) : '촬영일 미상'
       if (!map.has(key)) {
         const arr: Array<{ item: MediaItem; idx: number }> = []
         map.set(key, arr)
@@ -564,6 +574,9 @@ export default function App() {
                 ? 'GPS 없음'
                 : 'EXIF GPS'
       chips.push({ label: srcLabel, className: 'bg-[#AF52DE]/18 text-[#DA8FFF]' })
+    }
+    if (f.min_lat != null && f.max_lat != null && f.min_lon != null && f.max_lon != null) {
+      chips.push({ label: '지도 선택 영역', className: 'bg-[#FF453A]/15 text-[#FF6961]' })
     }
     if (f.media_type) {
       const mtLabel = f.media_type === 'raw' ? 'RAW' : f.media_type === 'video' ? '동영상' : '사진'
@@ -810,6 +823,7 @@ export default function App() {
       filter.place_admin1 ||
       filter.place_admin2 ||
       filter.gps_source ||
+      filter.min_lat != null ||
       filter.year != null ||
       filter.month != null ||
       filter.camera_model ||
@@ -859,7 +873,8 @@ export default function App() {
           iconColor: 'text-[#BF5AF2]',
           badge: aiStatus.needs_review_count,
         },
-        { key: 'explore', label: '장소 · 태그', icon: Compass, iconColor: 'text-[#30D158]' },
+        { key: 'places', label: '장소 · 지도', icon: MapPin, iconColor: 'text-[#FF453A]' },
+        { key: 'explore', label: '태그 · 장비', icon: Compass, iconColor: 'text-[#30D158]' },
         { key: 'albums', label: '앨범', icon: Layers, iconColor: 'text-[#FF375F]' },
       ],
     },
@@ -1327,6 +1342,21 @@ export default function App() {
             }}
             onNotify={notify}
           />
+        )}
+
+        {tab === 'places' && (
+          <div className="h-[calc(100vh-2.5rem)] w-full overflow-hidden">
+            <MapPlacesView
+              onOpenDetail={(mid, ids) => {
+                setDetailNavIds(ids)
+                setDetailId(mid)
+              }}
+              onJumpWithFilter={(nextFilter, targetTab = 'timeline') => {
+                setFilter(nextFilter)
+                setTab(targetTab)
+              }}
+            />
+          </div>
         )}
 
         {/* Apple Photos Gallery / RAW Views */}
@@ -2099,6 +2129,8 @@ export default function App() {
 
         {tab === 'people' && (
           <PeopleAIView
+            key={settings?.catalog_epoch}
+            snapshot={peopleSnapshot}
             aiStatus={aiStatus}
             aiReadiness={aiReadiness}
             storages={storages}
@@ -2162,58 +2194,19 @@ export default function App() {
                   : `'${dirSearch}'을(를) 포함하는 폴더가 없습니다.`}
               </div>
             ) : (
-              <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#1B1B1F] overflow-hidden">
-                {visibleDirs.map((d) => (
-                  <div
-                    key={`${d.storage_id}:${d.dir_path}`}
-                    className="px-4 py-3 hover:bg-white/[0.03] flex items-center gap-3.5 transition"
-                  >
-                    <img
-                      src={`/api/media/${d.cover_media_id}/thumb`}
-                      alt={d.dir_path}
-                      className="w-12 h-12 rounded-[5px] object-cover bg-[#111113] shrink-0 cursor-pointer"
-                      onClick={() => {
-                        setFilter({
-                          storage_id: d.storage_id,
-                          dir_path: d.dir_path,
-                          stack_pairs: true,
-                        })
-                        setTab('timeline')
-                      }}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <button
-                        onClick={() => {
-                          setFilter({
-                            storage_id: d.storage_id,
-                            dir_path: d.dir_path,
-                            stack_pairs: true,
-                          })
-                          setTab('timeline')
-                        }}
-                        className="text-left font-medium text-[13px] text-[#F5F5F7] hover:text-[#0A84FF] truncate block w-full"
-                      >
-                        {d.dir_path || '(최상단 루트)'}
-                      </button>
-                      <div className="text-[11px] text-[#636366] mt-0.5 tabular-nums">
-                        {d.storage_name} · {d.item_count}항목
-                        {d.raw_count > 0 ? ` · RAW ${d.raw_count}` : ''}
-                        {d.video_count > 0 ? ` · 영상 ${d.video_count}` : ''} ·{' '}
-                        {formatBytes(d.total_bytes)}
-                      </div>
-                    </div>
-                    {isLocalClient && d.storage_status === 'online' && (
-                      <button
-                        onClick={() => openCurrentFolderInFinder(d.storage_id, d.dir_path)}
-                        className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs text-[#E5E5EA] inline-flex items-center gap-1.5 shrink-0 transition"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        Finder
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
+              <FolderTreeView
+                directories={visibleDirs}
+                isLocalClient={isLocalClient}
+                onSelectFolder={(storageId, dirPath) => {
+                  setFilter({
+                    storage_id: storageId,
+                    dir_path: dirPath,
+                    stack_pairs: true,
+                  })
+                  setTab('timeline')
+                }}
+                onRevealFinder={(storageId, dirPath) => openCurrentFolderInFinder(storageId, dirPath)}
+              />
             )}
           </div>
           )
@@ -2222,8 +2215,16 @@ export default function App() {
         {/* Explore View */}
         {tab === 'explore' && (
           <div className="max-w-5xl mx-auto w-full px-7 py-6 space-y-6">
-            <header className="pb-2 border-b border-white/[0.07]">
-              <h1 className="text-[22px] font-semibold tracking-[-0.02em]">장소 · 태그 · 카메라 · 렌즈</h1>
+            <header className="pb-2 border-b border-white/[0.07] flex items-center justify-between gap-3">
+              <h1 className="text-[22px] font-semibold tracking-[-0.02em]">태그 · 장소 · 카메라 · 렌즈</h1>
+              <button
+                type="button"
+                onClick={() => setTab('places')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A84FF]/15 hover:bg-[#0A84FF]/25 border border-[#0A84FF]/35 text-xs font-medium text-[#64B5FF] transition cursor-pointer"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                지도에서 보기
+              </button>
             </header>
 
             <section className="space-y-2.5">
@@ -2724,7 +2725,7 @@ export default function App() {
           <SettingsView
             settings={settings}
             storages={storages}
-            onReloadAll={loadMetaState}
+            onReloadAll={() => { peopleSnapshot.current = undefined; void loadMetaState() }}
             onOpenInstallProgress={() => setShowAIInstallModal(true)}
             onNotify={notify}
           />
@@ -3194,6 +3195,7 @@ export default function App() {
 
       {detailId != null && (
         <DetailModal
+          reid={aiStatus.reid}
           mediaId={detailId}
           onClose={() => {
             setDetailId(null)

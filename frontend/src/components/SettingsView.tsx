@@ -4,6 +4,7 @@ import { api, formatBytes } from '../api'
 import type { FolderTagRule, SettingsPayload, StorageItem } from '../types'
 import { AIModelManager } from './AIModelManager'
 import { DirPickerModal } from './DirPickerModal'
+import { MobileConnectSettings } from './MobileConnectSettings'
 
 type RuntimeSettings = SettingsPayload['runtime']
 
@@ -1390,6 +1391,12 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           </div>
         </div>
       </section>
+
+      <MobileConnectSettings
+        isLocalClient={settings.is_local_client}
+        onNotify={onNotify}
+        onReloadSettings={onReloadAll}
+      />
 
       {hasUnsavedRuntimeChanges && (
         <div

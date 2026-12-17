@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Dasfolio"
-VERSION="${DASFOLIO_VERSION:-0.1.0}"
+VERSION="${DASFOLIO_VERSION:-0.1.1}"
 DIST_DIR="$ROOT_DIR/dist"
 SRC_APP="$DIST_DIR/$APP_NAME.app"
 DMG_STAGING="$DIST_DIR/dmg-staging"

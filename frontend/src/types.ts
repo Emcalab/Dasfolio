@@ -3,6 +3,7 @@ export type NavTab =
   | 'timeline'
   | 'raw'
   | 'people'
+  | 'places'
   | 'directories'
   | 'explore'
   | 'albums'
@@ -170,6 +171,7 @@ export interface FaceReviewItem {
 }
 
 export interface AIWorkerStatus {
+  reid?: import('../../packages/shared/faceQueue').ReIDStatus
   state: 'idle' | 'loading_models' | 'running' | 'pausing' | 'paused' | 'completed' | 'error'
   mode: 'both' | 'face' | 'scene' | 'geo' | 'all'
   stage_label: string
@@ -307,6 +309,10 @@ export interface MediaFilter {
   place_admin1?: string
   place_admin2?: string
   gps_source?: 'exif' | 'inferred_time' | 'inferred_folder' | 'ai_estimated' | 'none'
+  min_lat?: number
+  max_lat?: number
+  min_lon?: number
+  max_lon?: number
   year?: number
   month?: number
   camera_model?: string
@@ -352,7 +358,90 @@ export interface FolderTagRule {
   enabled: boolean
 }
 
+export type MobilePreset = 'owner' | 'friend_curate' | 'friend_readonly'
+
+export interface MobilePairingItem {
+  id: string
+  label: string
+  preset: MobilePreset
+  scopes: string[]
+  status: 'open' | 'pending_approval' | 'approved' | 'rejected' | 'expired' | 'locked' | 'claimed'
+  failed_attempts: number
+  max_attempts: number
+  device_name: string | null
+  platform: string | null
+  app_version: string | null
+  sas_code: string | null
+  approved_device_id: string | null
+  created_at: string
+  expires_at: string
+}
+
+export interface MobilePairingCreated {
+  pair_id: string
+  code: string
+  secret: string
+  preset: MobilePreset
+  scopes: string[]
+  label: string
+  expires_at: string
+  server_id: string
+  qr_payload: {
+    v: number
+    pair_id: string
+    secret: string
+    server_id: string
+    expires_at: string
+    origin?: string
+  }
+}
+
+export interface MobileDeviceItem {
+  id: string
+  display_name: string
+  platform: string
+  app_version: string
+  preset: MobilePreset
+  scopes: string[]
+  created_at: string
+  last_seen_at: string | null
+  revoked_at: string | null
+  revoked_reason: string | null
+}
+
+export interface MobileAdminStatus {
+  mobile_enabled: boolean
+  mobile_host: string
+  mobile_port: number
+  mobile_tailscale_origin: string | null
+  server_id: string
+  catalog_epoch: number
+  passphrase_configured: boolean
+  passphrase_hint: string
+  tailscale: {
+    installed: boolean
+    connected: boolean
+    dns_name: string | null
+    recommended_origin: string | null
+    serve_command: string
+    stop_command: string
+  }
+  presets: Record<MobilePreset, string[]>
+  all_scopes: string[]
+  pairings: MobilePairingItem[]
+  devices: MobileDeviceItem[]
+  events: Array<{
+    id: number
+    event_type: string
+    device_id: string | null
+    detail: string
+    created_at: string
+  }>
+  active_mobile_reads: number
+}
+
 export interface SettingsPayload {
+  catalog_epoch?: number
   bootstrap: {
     db_path: string
     local_thumb_dir: string
@@ -362,6 +451,10 @@ export interface SettingsPayload {
     auth_mode: 'none' | 'owner_token'
     app_window_mode: 'browser' | 'webview'
     auto_open_browser: boolean
+    mobile_enabled?: boolean
+    mobile_host?: string
+    mobile_port?: number
+    mobile_tailscale_origin?: string | null
   }
   runtime: {
     strict_das_readonly: boolean
@@ -472,4 +565,60 @@ export interface DashboardPayload {
   top_lenses?: Array<{ lens_model: string; count: number }>
   top_user_tags: Array<{ id: number; name: string; count: number }>
   featured: MediaItem[]
+}
+
+export type MapMarkerMode = 'flag' | 'photo' | 'suitcase' | 'heatmap'
+export type MapBasemapStyle = 'dark' | 'fiord' | 'liberty'
+
+export interface MapClusterItem {
+  id: string
+  lat: number
+  lon: number
+  min_lat: number
+  max_lat: number
+  min_lon: number
+  max_lon: number
+  count: number
+  cover_media_id: number
+  thumb_url: string
+  place_label: string
+  place_country: string | null
+  place_admin1: string | null
+  place_admin2: string | null
+  primary_gps_source: 'exif' | 'inferred_folder' | 'ai_estimated'
+  exif_count: number
+  folder_count: number
+  ai_count: number
+}
+
+export interface MapClustersPayload {
+  clusters: MapClusterItem[]
+  heatmap_points: Array<{ lat: number; lon: number; weight: number }>
+  summary: {
+    total_geotagged: number
+    viewport_photos: number
+    country_count: number
+    city_count: number
+    exif_count: number
+    folder_count: number
+    ai_count: number
+    bounds: {
+      min_lat: number
+      max_lat: number
+      min_lon: number
+      max_lon: number
+    } | null
+    top_countries: Array<{
+      country: string
+      count: number
+      lat: number
+      lon: number
+      min_lat: number
+      max_lat: number
+      min_lon: number
+      max_lon: number
+      cover_media_id: number
+    }>
+    years: Array<{ year: number; count: number }>
+  }
 }

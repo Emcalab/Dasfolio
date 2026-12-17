@@ -5,9 +5,15 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
-# Node / Frontend
+# Node / Frontend / Mobile (Expo CNG)
 frontend/node_modules/
 frontend/dist/
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+mobile/ios/
+mobile/android/
+mobile-hmac.key
 *.tsbuildinfo
 
 # Swift / macOS App Build
@@ -36,4 +42,6 @@ auth.json
 credentials.json
 *secret*
 *token*
+!mobile/src/theme/tokens.ts
 TODO.local.md
+.claude/
