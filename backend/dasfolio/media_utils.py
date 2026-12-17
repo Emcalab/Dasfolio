@@ -122,6 +122,18 @@ _DATE_PATTERNS = [
 ]
 
 
+def path_date(rel_path: str):
+    day = parse_date_from_text(Path(rel_path).name)
+    if day:
+        return day, "filename"
+    day = direct_folder_date(rel_path)
+    return day, "folder" if day else None
+
+
+def direct_folder_date(rel_path: str) -> datetime | None:
+    return parse_date_from_text(Path(rel_path).parent.name)
+
+
 def parse_date_from_text(text: str) -> datetime | None:
     for idx, pat in enumerate(_DATE_PATTERNS):
         m = pat.search(text)
@@ -217,7 +229,7 @@ def _format_shutter(val: Any) -> str | None:
 @dataclass
 class ExtractedMetadata:
     captured_at: str | None = None
-    date_source: str = "mtime"
+    date_source: str | None = None
     capture_year: int | None = None
     capture_month: int | None = None
     capture_day: int | None = None
@@ -396,22 +408,15 @@ def build_extracted_metadata(
                 meta.gps_lon = lon
                 meta.gps_source = "exif"
 
-    # Fallback date extraction: filename -> folder -> mtime
+    # Preserve optional filename/folder estimates for searches and details.
     if not meta.captured_at and date_fallback_filename:
-        dt_fn = parse_date_from_text(file_path.name)
-        if dt_fn:
-            meta.captured_at = dt_fn.isoformat()
-            meta.date_source = "filename"
-        else:
-            dt_dir = parse_date_from_text(str(Path(rel_path).parent))
-            if dt_dir:
-                meta.captured_at = dt_dir.isoformat()
-                meta.date_source = "folder"
+        estimate, meta.date_source = path_date(rel_path)
+        if estimate:
+            meta.captured_at = estimate.isoformat()
 
     if not meta.captured_at:
-        dt_mt = datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc)
-        meta.captured_at = dt_mt.isoformat()
-        meta.date_source = "mtime"
+        # File modifications (including copies/imports) are not capture events.
+        return meta
 
     try:
         parsed = datetime.fromisoformat(meta.captured_at)

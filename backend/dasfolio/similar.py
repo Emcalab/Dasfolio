@@ -184,6 +184,13 @@ class _Leaders:
                 assignments.append((mid, leader))
         return assignments
 
+def timeline_key(order: str) -> str:
+    """ISO dates sort between the two sentinels. Keep undated rows last in either order."""
+    missing = "~" if order == "ASC" else ""
+    return (f"CASE WHEN m.date_source = 'mtime' "
+            f"OR m.captured_at IS NULL OR m.captured_at='' THEN '{missing}' ELSE m.captured_at END")
+
+
 class PhotoStacks:
     def __init__(self, db):
         self.db = db
@@ -307,6 +314,7 @@ class PhotoStacks:
     def page(conn, where, args, order, limit, offset=0, cursor=None):
         if not conn.in_transaction:
             conn.execute("BEGIN")
+        key = timeline_key(order)
         # Select one matching tile per stack before pagination. Only duplicate
         # members take part in ranking; pending photos remain individually visible.
         # Unary + keeps SQLite from probing (leader_id, media_id) for every
@@ -314,7 +322,7 @@ class PhotoStacks:
         # Both IDs are integer primary keys. Probe by leader, then filter.
         duplicate_sql = f"""SELECT id FROM (
             SELECT m.id, row_number() OVER (
-                PARTITION BY s.leader_id ORDER BY COALESCE(m.captured_at,'') {order},m.id {order}
+                PARTITION BY s.leader_id ORDER BY {key} {order},m.id {order}
             ) AS pos
             FROM photo_stack_members s INDEXED BY idx_stack_leader CROSS JOIN media_items m ON m.id=+s.media_id
             WHERE s.leader_id IN (SELECT leader_id FROM photo_stack_members
@@ -328,14 +336,14 @@ class PhotoStacks:
             params.append(json.dumps(skip))
         if cursor:
             cmp = ">" if order == "ASC" else "<"
-            where += f" AND (COALESCE(m.captured_at,''),m.id) {cmp} (?,?)"
+            where += f" AND ({key},m.id) {cmp} (?,?)"
             params.extend(cursor)
-        rows = conn.execute(f"""SELECT m.*,
+        rows = conn.execute(f"""SELECT m.*, {key} AS timeline_key,
                 (SELECT COUNT(*) FROM media_items p WHERE p.pair_group_id=m.pair_group_id
                  AND p.is_missing=0) AS pair_count,
                 MAX(1,(SELECT COUNT(*) FROM photo_stack_members s WHERE s.leader_id=
                        (SELECT leader_id FROM photo_stack_members WHERE media_id=m.id))) AS stack_count
                 FROM media_items m WHERE {where}
-                ORDER BY COALESCE(m.captured_at,'') {order},m.id {order} LIMIT ? OFFSET ?""",
+                ORDER BY {key} {order},m.id {order} LIMIT ? OFFSET ?""",
                 (*params,limit,offset))
         return [dict(row) for row in rows], total

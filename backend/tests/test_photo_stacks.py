@@ -142,3 +142,46 @@ def test_background_startup_and_shutdown(tmp_path, monkeypatch):
         assert payload["items"][0]["stack_count"] == 2
         assert len(client.get("/api/media/1/similar").json()) == 2
     assert not db.photo_stacks._thread.is_alive()
+
+
+def test_direct_folder_extraction_and_catalog_upgrade(tmp_path):
+    from dasfolio.media_utils import build_extracted_metadata
+
+    def extract(path, **exif):
+        return build_extracted_metadata(tmp_path / path, path, "photo", 0, {"Make": "Test", **exif})
+
+    nested = "20300102/photos/a.jpg"
+    dated = "20300102/2019-03-04/b.jpg"
+    assert extract(nested).captured_at is None
+    assert extract(dated).captured_at.startswith("2019-03-04")
+    assert extract(dated, DateTimeOriginal="2020:01:01 13:00:00").date_source == "exif"
+
+    path = tmp_path / "archive.db"
+    db = legacy(path)
+    with db.write() as c:
+        c.execute("DROP TABLE catalog_migrations")
+        for mid, rel, source in [(1, nested, "folder"), (2, dated, "folder"),
+                                 (3, "photos/c.jpg", "manual"), (4, "photos/d.jpg", "exif")]:
+            c.execute("""UPDATE media_items SET rel_path=?, date_source=?, captured_at='2030-01-02',
+                         capture_year=2030,capture_month=1,capture_day=2 WHERE id=?""", (rel, source, mid))
+            db.attach_date_tags(c, mid, 2030, 1)
+            db.refresh_fts_for_media(c, mid)
+    db = Database(path)
+    with db.read() as c:
+        rows = c.execute("""SELECT captured_at,date_source,capture_year,capture_month,capture_day
+                            FROM media_items ORDER BY id""").fetchall()
+        assert tuple(rows[0]) == (None,) * 5
+        assert tuple(rows[1])[1:] == ("folder", 2019, 3, 4)
+        assert [tuple(r)[:2] for r in rows[2:]] == [("2030-01-02", "manual"), ("2030-01-02", "exif")]
+        tags = [r[0] for r in c.execute("SELECT tag_names FROM media_fts ORDER BY rowid")]
+        assert "2030" not in tags[0] + tags[1] and "2019-03" in tags[1]
+        assert db.photo_stacks.page(c, "1", [], "DESC", 5)[0][-1]["id"] == 1
+        assert c.execute("SELECT count(*) FROM ai_media_state WHERE scene_stage='done'").fetchone()[0] == 3
+    with db.write() as c:
+        for rel, expected in [(nested, None), (dated, "folder"), ("photos/20170502.jpg", "filename")]:
+            c.execute("UPDATE media_items SET rel_path=? WHERE id=2", (rel + ".jpg",))
+            row = c.execute("SELECT * FROM media_items WHERE id=2").fetchone()
+            db.correct_folder_date(c, row, "now", moved=True)
+            assert c.execute("SELECT date_source FROM media_items WHERE id=2").fetchone()[0] == expected
+    with patch.object(Database, "correct_folder_date", side_effect=AssertionError("ran twice")):
+        Database(path)

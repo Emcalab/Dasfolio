@@ -807,6 +807,10 @@ class ResumableIndexer:
                     reconnected_updates,
                 )
                 for upd in reconnected_updates:
+                    estimate = conn.execute("""SELECT id,rel_path,captured_at,date_source FROM media_items
+                                               WHERE id=?""", (upd[6],)).fetchone()
+                    self.db.correct_folder_date(conn, estimate, now, moved=True,
+                                                enabled=settings.date_fallback_filename)
                     self.db.refresh_fts_for_media(conn, upd[6])
             if content_changed_ids:
                 conn.executemany(
@@ -977,6 +981,13 @@ class ResumableIndexer:
                 ok_count += 1
                 meta = res["meta"]
                 place = res["place"]
+                # Check after acquiring the write lock, in case the user edited
+                # this item while its source metadata was being extracted.
+                manual = conn.execute("""SELECT captured_at,capture_year,capture_month,capture_day
+                    FROM media_items WHERE id=? AND date_source='manual'""", (mid,)).fetchone()
+                if manual:
+                    meta.date_source = "manual"
+                    meta.captured_at, meta.capture_year, meta.capture_month, meta.capture_day = manual
                 conn.execute(
                     """
                     UPDATE media_items SET
@@ -1034,12 +1045,7 @@ class ResumableIndexer:
                     "DELETE FROM media_tags WHERE media_id = ? AND source = 'auto'",
                     (mid,),
                 )
-                if meta.capture_year:
-                    self.db.attach_tag(conn, mid, f"{meta.capture_year}년", "date", "auto")
-                if meta.capture_year and meta.capture_month:
-                    self.db.attach_tag(
-                        conn, mid, f"{meta.capture_year}-{meta.capture_month:02d}", "date", "auto"
-                    )
+                self.db.attach_date_tags(conn, mid, meta.capture_year, meta.capture_month)
                 if meta.camera_model:
                     self.db.attach_tag(conn, mid, meta.camera_model, "camera", "auto")
                 if meta.lens_model:
