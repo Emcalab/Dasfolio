@@ -10,6 +10,7 @@ import type {
   FaceProposal,
   FaceReviewItem,
   IndexerStatus,
+  MapClustersPayload,
   MediaFilter,
   MediaItem,
   MobileAdminStatus,
@@ -215,6 +216,10 @@ export const api = {
     if (filter.place_admin1) p.set('place_admin1', filter.place_admin1)
     if (filter.place_admin2) p.set('place_admin2', filter.place_admin2)
     if (filter.gps_source) p.set('gps_source', filter.gps_source)
+    if (filter.min_lat != null) p.set('min_lat', String(filter.min_lat))
+    if (filter.max_lat != null) p.set('max_lat', String(filter.max_lat))
+    if (filter.min_lon != null) p.set('min_lon', String(filter.min_lon))
+    if (filter.max_lon != null) p.set('max_lon', String(filter.max_lon))
     if (filter.year != null) p.set('year', String(filter.year))
     if (filter.month != null) p.set('month', String(filter.month))
     if (filter.camera_model) p.set('camera_model', filter.camera_model)
@@ -234,6 +239,31 @@ export const api = {
       stacks_pending?: boolean
       next_cursor: { captured_at: string; id: number } | null
     }>(`/api/media?${p.toString()}`)
+  },
+
+  getMapClusters: (params?: {
+    north?: number
+    south?: number
+    east?: number
+    west?: number
+    zoom?: number
+    year?: number | null
+    gps_source?: string | null
+    media_type?: string | null
+    favorite?: boolean
+  }) => {
+    const p = new URLSearchParams()
+    if (params?.north != null) p.set('north', String(params.north))
+    if (params?.south != null) p.set('south', String(params.south))
+    if (params?.east != null) p.set('east', String(params.east))
+    if (params?.west != null) p.set('west', String(params.west))
+    if (params?.zoom != null) p.set('zoom', String(params.zoom))
+    if (params?.year != null) p.set('year', String(params.year))
+    if (params?.gps_source) p.set('gps_source', params.gps_source)
+    if (params?.media_type) p.set('media_type', params.media_type)
+    if (params?.favorite) p.set('favorite', 'true')
+    const qs = p.toString()
+    return apiFetch<MapClustersPayload>(`/api/map/clusters${qs ? `?${qs}` : ''}`)
   },
 
   getPhotoStack: (id: number) =>
@@ -395,9 +425,9 @@ export const api = {
   deletePerson: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/ai/people/${id}`, { method: 'DELETE' }),
 
-  getFaceProposals: (sim_threshold = 0.56) =>
-    apiFetch<{ proposals: FaceProposal[] }>(
-      `/api/ai/faces/proposals?sim_threshold=${sim_threshold}`,
+  getFaceProposals: (sim_threshold = 0.56, maxProposals = 100, offset = 0) =>
+    apiFetch<{ proposals: FaceProposal[]; total?: number; refreshing?: boolean; paused?: boolean }>(
+      `/api/ai/faces/proposals?cached=true&sim_threshold=${sim_threshold}&max_proposals=${maxProposals}&offset=${offset}`,
     ),
   getFaceReviewQueue: () => apiFetch<{ items: FaceReviewItem[] }>('/api/ai/faces/review-queue'),
   labelFace: (payload: {
@@ -406,6 +436,7 @@ export const api = {
     person_id?: number
     add_as_prototype?: boolean
     run_reid_now?: boolean
+    background_reid?: boolean
   }) =>
     apiFetch<{ ok: boolean; person_id: number; reid: Record<string, number> | null }>(
       '/api/ai/faces/label',
@@ -418,7 +449,7 @@ export const api = {
   ) =>
     apiFetch<{ ok: boolean; processed?: number }>(`/api/ai/faces/${face_id}/review`, {
       method: 'POST',
-      body: JSON.stringify({ action, expected_person_id }),
+      body: JSON.stringify({ action, expected_person_id, background_reid: true }),
     }),
   ignoreFaceProposal: (face_ids: number[]) =>
     apiFetch<{ ok: boolean; processed: number; skipped: number }>('/api/ai/faces/proposals/ignore', {
@@ -435,7 +466,7 @@ export const api = {
       reid?: { auto_confirmed: number; needs_review: number; unassigned: number } | null
     }>('/api/ai/faces/review/batch', {
       method: 'POST',
-      body: JSON.stringify({ face_ids, action }),
+      body: JSON.stringify({ face_ids, action, background_reid: true }),
     }),
   runReID: () =>
     apiFetch<{ ok: boolean; reid: { auto_confirmed: number; needs_review: number; unassigned: number } }>(

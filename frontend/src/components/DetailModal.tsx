@@ -23,7 +23,10 @@ import { faceQueue } from '../../../packages/shared/faceQueue'
 import { api, formatBytes, formatDuration } from '../api'
 import type { FaceDetection, MediaItem } from '../types'
 
+import { ReIDProgress } from './ReIDProgress'
+
 interface Props {
+  reid?: import('../../../packages/shared/faceQueue').ReIDStatus
   mediaId: number
   onClose: () => void
   onNavigate: (dir: -1 | 1, anchor?: number) => void
@@ -34,6 +37,7 @@ interface Props {
 }
 
 export function DetailModal({
+  reid,
   mediaId,
   onClose,
   onNavigate,
@@ -159,9 +163,9 @@ export function DetailModal({
       action: 'label',
       run: async () => {
         await api.labelFace({
-          face_id: faceId, name: faceNameInput.trim(), add_as_prototype: true, run_reid_now: true,
+          face_id: faceId, name: faceNameInput.trim(), add_as_prototype: true, background_reid: true,
         })
-        onNotify('얼굴 이름 저장 및 Re-ID가 완료됐습니다.')
+        onNotify('이름을 저장했습니다. Re-ID는 백그라운드에서 진행됩니다.')
         if (currentMedia.current === mediaId) {
           setEditingFace((prev) => prev?.id === faceId ? null : prev)
           await loadDetail(mediaId)
@@ -611,7 +615,7 @@ export function DetailModal({
                   {item.captured_at
                     ? new Date(item.captured_at).toLocaleString('ko-KR')
                     : '알 수 없음'}
-                  {item.date_source && item.date_source !== 'exif' && (
+                  {item.date_source && !['exif', 'manual'].includes(item.date_source) && (
                     <span className="ml-1 text-[10px] text-[#98989D]">(추정)</span>
                   )}
                 </span>
@@ -726,6 +730,7 @@ export function DetailModal({
               </div>
             </div>
 
+            <ReIDProgress status={reid} />
             {/* Faces Inspector */}
             {item.faces && item.faces.length > 0 && (
               <div className="space-y-2 pb-3 border-b border-white/[0.07]">

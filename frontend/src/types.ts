@@ -3,6 +3,7 @@ export type NavTab =
   | 'timeline'
   | 'raw'
   | 'people'
+  | 'places'
   | 'directories'
   | 'explore'
   | 'albums'
@@ -170,6 +171,7 @@ export interface FaceReviewItem {
 }
 
 export interface AIWorkerStatus {
+  reid?: import('../../packages/shared/faceQueue').ReIDStatus
   state: 'idle' | 'loading_models' | 'running' | 'pausing' | 'paused' | 'completed' | 'error'
   mode: 'both' | 'face' | 'scene' | 'geo' | 'all'
   stage_label: string
@@ -307,6 +309,10 @@ export interface MediaFilter {
   place_admin1?: string
   place_admin2?: string
   gps_source?: 'exif' | 'inferred_time' | 'inferred_folder' | 'ai_estimated' | 'none'
+  min_lat?: number
+  max_lat?: number
+  min_lon?: number
+  max_lon?: number
   year?: number
   month?: number
   camera_model?: string
@@ -435,6 +441,7 @@ export interface MobileAdminStatus {
 }
 
 export interface SettingsPayload {
+  catalog_epoch?: number
   bootstrap: {
     db_path: string
     local_thumb_dir: string
@@ -558,4 +565,60 @@ export interface DashboardPayload {
   top_lenses?: Array<{ lens_model: string; count: number }>
   top_user_tags: Array<{ id: number; name: string; count: number }>
   featured: MediaItem[]
+}
+
+export type MapMarkerMode = 'flag' | 'photo' | 'suitcase' | 'heatmap'
+export type MapBasemapStyle = 'dark' | 'fiord' | 'liberty'
+
+export interface MapClusterItem {
+  id: string
+  lat: number
+  lon: number
+  min_lat: number
+  max_lat: number
+  min_lon: number
+  max_lon: number
+  count: number
+  cover_media_id: number
+  thumb_url: string
+  place_label: string
+  place_country: string | null
+  place_admin1: string | null
+  place_admin2: string | null
+  primary_gps_source: 'exif' | 'inferred_folder' | 'ai_estimated'
+  exif_count: number
+  folder_count: number
+  ai_count: number
+}
+
+export interface MapClustersPayload {
+  clusters: MapClusterItem[]
+  heatmap_points: Array<{ lat: number; lon: number; weight: number }>
+  summary: {
+    total_geotagged: number
+    viewport_photos: number
+    country_count: number
+    city_count: number
+    exif_count: number
+    folder_count: number
+    ai_count: number
+    bounds: {
+      min_lat: number
+      max_lat: number
+      min_lon: number
+      max_lon: number
+    } | null
+    top_countries: Array<{
+      country: string
+      count: number
+      lat: number
+      lon: number
+      min_lat: number
+      max_lat: number
+      min_lon: number
+      max_lon: number
+      cover_media_id: number
+    }>
+    years: Array<{ year: number; count: number }>
+  }
 }
