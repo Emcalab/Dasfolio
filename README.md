@@ -10,7 +10,7 @@
 
 <p>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon%20(arm64)-111113?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+ Apple Silicon" />
-  <img src="https://img.shields.io/badge/Originals-100%25%20Read--Only-30D158?style=flat-square" alt="Read-Only Safe" />
+  <img src="https://img.shields.io/badge/Originals-Read--Only%20by%20Default-30D158?style=flat-square" alt="Read-only by default" />
   <img src="https://img.shields.io/badge/Local%20AI-CoreML%20%2F%20MPS-0A84FF?style=flat-square" alt="Local AI" />
   <img src="https://img.shields.io/badge/Geo-4--Tier%20EXIF%20%2B%20Folder%20%2B%20GeoCLIP-BF5AF2?style=flat-square" alt="4-Tier Location Resolution" />
   <img src="https://img.shields.io/badge/Formats-RAW%20%2B%20JPG%20%2B%20HEIC%20%2B%20Video-FF9F0A?style=flat-square" alt="Supported Formats" />
@@ -26,7 +26,7 @@
 **Dasfolio**는 NAS 없이 **외장 DAS 스토리지**에 수십만 장의 사진·RAW·동영상을 보관하는 사용자를 위해 설계된 Apple Silicon macOS 전용 로컬 우선 아카이브 매니저입니다.
 
 - **DAS가 연결되지 않아도 검색 가능**: 가벼운 SQLite(WAL+FTS5) DB와 썸네일은 Mac 로컬에 저장하고, 대용량 원본과 고해상도 캐시·백업은 DAS에 분리 보관하는 **3계층 스토리지 구조**를 사용합니다.
-- **원본 100% Read-Only**: 인덱싱, 태그, 앨범, 별점, 선별(Pick/Reject), AI 추정 위치 등 모든 관리 데이터는 Dasfolio DB에만 기록되며 DAS 원본 파일은 절대 수정·이동·삭제하지 않습니다.
+- **원본은 기본 읽기 전용** — 편집 내용은 Dasfolio에 저장합니다. 별도 권한을 받은 소유자가 직접 선택하면 원본을 백업한 뒤 JPEG에도 촬영일과 장소명을 기록합니다.
 - **중단·재개 인덱싱 & 원클릭 안전 분리**: 대용량 아카이브 인덱싱 중 언제든 일시정지 후 이어서 작업할 수 있으며, `안전 분리` 클릭 한 번으로 진행 중인 작업 정지 → DB 체크포인트 및 백업 → macOS `diskutil eject` 자동 분리까지 안전하게 처리합니다.
 - **Apple Silicon 로컬 AI 3종 (선택 설치)**: Apple Neural Engine(CoreML) 기반 고정밀 **얼굴 Re-ID(InsightFace)**, Metal(MPS) 기반 **장면 검색·자동 태깅(SigLIP 2)**, 그리고 GPS 없는 옛날 사진·필름 스캔용 **로컬 위치 추정(GeoCLIP)**을 클라우드 전송 없이 100% 온디바이스로 실행합니다.
 
@@ -103,7 +103,10 @@ Apple Neural Engine(CoreML) 기반 Face Re-ID에서 자동 확정 기준에는 �
 | **4단계 위치 자동 복원** | `1순위 EXIF 오프라인 역지오코딩` → `2순위 ±2h 시간 보간` → `3순위 폴더 GPS 다수결 & 130+ 폴더명 사전` → `4순위 로컬 GeoCLIP AI 추정(엄격 임계값 + 폴더 아웃라이어 정제)` |
 | **앨범 & 스마트 카테고리** | 필터/선택 결과 일괄 앨범 생성·추가 · 원본 안전 앨범 제거(3경로) · 동적 스마트 필터 저장 및 한글 조건 칩 시각화 |
 | **폴더명 자동 태그 상속** | 상위 폴더 키워드 규칙 등록 시 모든 하위 폴더 사진에 자동 태그 상속 (macOS APFS NFD/NFC 유니코드 정규화 지원) |
-| **로컬 Face Re-ID (CoreML)** | 품질 게이팅 → 대표 얼굴 제안 → 다중 프로토타입 + 2위 후보 마진 + 동일 사진 상호 배타성 + "이 사람이 맞나요?" 검토 큐 |
+| **로컬 Face Re-ID (CoreML)** | 대표 얼굴을 등록하면 백그라운드에서 같은 인물을 찾습니다. 진행률을 확인하며 다음 인물을 바로 정리할 수 있습니다. |
+| **[모바일 앱](docs/MOBILE_CLIENT.md)** | iOS·Android에서 Mac 보관함에 연결 · 사진과 영상은 탭 한 번으로 전체 화면 · 촬영일과 장소명 일괄 수정 |
+| **유사 사진 묶음** | 비슷한 사진은 대표 한 장과 묶음 개수로 표시 · 뷰어에서 다른 컷을 골라 비교 |
+| **지도·폴더·타임라인** | 지도와 폴더 트리로 탐색 · 촬영일이 없으면 파일명과 직속 폴더명에서 날짜 추정 · 날짜 미상은 맨 뒤로 |
 | **장면 검색 & 피처 태그 (MPS)** | SigLIP 2 다국어(한국어) 자연어 장면 검색 및 최소 신뢰도(기본 78%) 이상만 반영하는 엄격한 자동 피처 태깅 |
 | **중단·재개 & 안전 분리** | 체크포인트 기반 일시정지/재개 · 하단 상태바 실시간 `%` · 원클릭 작업 정지 + DB 백업 + `diskutil eject` · 회색 아이콘 & 종료 HUD |
 | **인덱싱 무결성 검사** | 원본 누락, 메타데이터 변경, 중복 파일, 고아 캐시 스캔 및 일괄 복구 |

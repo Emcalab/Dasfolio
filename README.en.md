@@ -10,7 +10,7 @@
 
 <p>
   <img src="https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon%20(arm64)-111113?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+ Apple Silicon" />
-  <img src="https://img.shields.io/badge/Originals-100%25%20Read--Only-30D158?style=flat-square" alt="Read-Only Safe" />
+  <img src="https://img.shields.io/badge/Originals-Read--Only%20by%20Default-30D158?style=flat-square" alt="Read-only by default" />
   <img src="https://img.shields.io/badge/Local%20AI-CoreML%20%2F%20MPS-0A84FF?style=flat-square" alt="Local AI" />
   <img src="https://img.shields.io/badge/Geo-4--Tier%20EXIF%20%2B%20Folder%20%2B%20GeoCLIP-BF5AF2?style=flat-square" alt="4-Tier Location Resolution" />
   <img src="https://img.shields.io/badge/Formats-RAW%20%2B%20JPG%20%2B%20HEIC%20%2B%20Video-FF9F0A?style=flat-square" alt="Supported Formats" />
@@ -26,7 +26,7 @@
 **Dasfolio** brings a fast, NAS-like browsing, tagging, and local AI curation experience to photographers and archivists who store tens or hundreds of thousands of photos, RAW files, and videos on **external DAS drives** connected to an Apple Silicon Mac.
 
 - **Browse & Search Even When Your DAS Is Disconnected**: Uses a **3-tier storage architecture** — lightweight SQLite (WAL + FTS5) index and thumbnails stay on your Mac for instant offline browsing, while originals, high-resolution caches, and rotating backups live on your DAS.
-- **100% Read-Only on Originals**: Indexing, tags, ratings, Pick/Reject flags, albums, and AI-inferred metadata are stored strictly in Dasfolio's own database. Your original files on the DAS are never modified, moved, or deleted.
+- **Read-only originals by default** — Edits stay in the catalog. Owners with explicit permission can also save capture dates and place names to JPEGs after an automatic backup.
 - **Resumable Indexing & One-Click Safe Eject**: Pause and resume massive library scans at any time with live percentage progress. Clicking **Safe Eject** gracefully quiesces workers, checkpoints the SQLite DB, writes a rotating backup to the DAS, and automatically unmounts the volume via macOS `diskutil eject`.
 - **Three Optional On-Device Apple Silicon AI Engines**: Run high-precision **Face Re-ID (InsightFace on CoreML/ANE)**, **multilingual semantic scene search & auto-tagging (SigLIP 2 on Metal/MPS)**, and **GPS-less photo geolocation (GeoCLIP on Metal/MPS)** — 100% locally with zero cloud uploads.
 
@@ -103,7 +103,10 @@ Compare accuracy, speed, disk footprint, and RAM usage across all three local AI
 | **4-Tier Location Pipeline** | `1. Offline EXIF Reverse Geocoding` → `2. ±2h Time Interpolation` → `3. Folder GPS Consensus & 130+ Place Dictionary` → `4. Strict Local GeoCLIP AI + Outlier Pruning` |
 | **Albums & Smart Categories** | Create/append static albums from any filter or selection · Safe 3-way removal without touching originals · Dynamic Smart Categories with readable condition chips |
 | **Folder Auto-Tag Rules** | Automatic tag inheritance from ancestor folder keywords with full macOS APFS NFD/NFC Unicode normalization |
-| **Local Face Re-ID (CoreML/ANE)** | Face quality gating → representative face proposals → multi-prototype matching + margin check + same-photo mutual exclusion + Needs Review queue |
+| **Local Face Re-ID (CoreML/ANE)** | Register a face and move straight to the next person. Dasfolio finds matches in the background and shows progress as it goes. |
+| **[Mobile app](docs/MOBILE_CLIENT.md)** | Browse your Mac library on iOS and Android, tap for full-screen photos and videos, and edit dates and places in batches. |
+| **Similar photo stacks** | See one cover and a count for each stack. Open the viewer to compare shots and choose a favorite. |
+| **Maps, folders & timeline** | Explore by map or folder tree. Missing dates are estimated from filenames or the immediate folder. Undated items come last. |
 | **Scene Search & Tagging (MPS)** | Multilingual SigLIP 2 natural-language search and strict confidence-threshold auto-tagging (default ≥78%) |
 | **Resumable Sync & Safe Eject** | Checkpoint-based Pause/Resume · Live `%` status bar · One-click worker quiesce, DB backup & `diskutil eject` · Gray icon & Shutdown HUD |
 | **Library Integrity Audit** | Detects missing files, changed metadata, duplicates, and orphan caches with one-click cleanup |

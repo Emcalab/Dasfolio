@@ -68,6 +68,12 @@ backend/.venv/bin/python scripts/export_mobile_openapi.py
 
 ---
 
+## Mobile metadata edits
+
+Bulk edits update the catalog by default. Only an owner paired with the optional `metadata:write` scope can also write JPEG capture dates and XMP location labels. The app asks for confirmation each time. GPS coordinates stay unchanged.
+
+Original edits require ExifTool, a writable volume with hard links, and an idle indexer. Each batch accepts up to 20 JPEGs. A hidden `.dasfolio-<media ID>-<unique ID>.bak` beside each image retains its previous contents and uses disk space until removed. Strict read-only mode blocks these edits.
+
 ## 4. Future Extension: Mobile Photo Upload
 
-The security store already reserves the `upload:append` scope for a future upload phase. To preserve Dasfolio's 100% Read-Only guarantee for existing DAS archives, future mobile uploads will target only an explicitly registered separate upload inbox directory using chunked uploads, SHA-256 verification, and same-volume atomic rename.
+The security store already reserves the `upload:append` scope for a future upload phase. Future mobile uploads will target only an explicitly registered separate upload inbox directory using chunked uploads, SHA-256 verification, and same-volume atomic rename.
