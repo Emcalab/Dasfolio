@@ -23,10 +23,12 @@ import {
   FolderPlus,
   Heart,
   Layers,
+  Pencil,
   X,
 } from 'lucide-react-native'
 import type { MobileFilter, MobileMediaItem } from '@contracts/types'
 import { mobileApi } from '@/api/client'
+import { MetadataEditor } from '@/components/MetadataEditor'
 import { MediaTile } from '@/components/MediaTile'
 import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
 import { useSessionStore } from '@/store/sessionStore'
@@ -57,6 +59,7 @@ export default function TimelineScreen() {
 
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const [editing, setEditing] = useState(false)
   const [albumModalOpen, setAlbumModalOpen] = useState(false)
   const [newAlbumName, setNewAlbumName] = useState('')
   const [smartModalOpen, setSmartModalOpen] = useState(false)
@@ -118,6 +121,18 @@ export default function TimelineScreen() {
       if (next.size === 0) setSelectionMode(false)
       return next
     })
+  }
+
+  function openMetadataEditor() {
+    const visible = new Set(items.map((item) => item.id))
+    const remaining = Array.from(selectedIds).filter((id) => visible.has(id))
+    if (remaining.length !== selectedIds.size) {
+      setSelectedIds(new Set(remaining))
+      setSelectionMode(remaining.length > 0)
+      Alert.alert('목록이 변경되었습니다', '현재 목록에서 빠진 항목을 제외했습니다. 선택을 다시 확인해 주세요.')
+      return
+    }
+    setEditing(true)
   }
 
   function handleTilePress(item: MobileMediaItem) {
@@ -333,7 +348,7 @@ export default function TimelineScreen() {
                 <ActivityIndicator size="small" color={colors.textMuted} />
               </View>
             ) : (
-              <View style={{ height: selectionMode ? 84 : 24 }} />
+              <View style={{ height: selectionMode ? 100 : 24 }} />
             )
           }
         />
@@ -370,12 +385,29 @@ export default function TimelineScreen() {
             <Flag size={16} color={colors.positive} />
             <Text style={[styles.batchLabel, { color: colors.text }]}>선별</Text>
           </Pressable>
+          <Pressable accessibilityRole="button" onPress={openMetadataEditor} style={styles.batchBtn}>
+            <Pencil size={16} color={colors.text} />
+            <Text style={[styles.batchLabel, { color: colors.text }]}>정보 수정</Text>
+          </Pressable>
           <Pressable onPress={() => setAlbumModalOpen(true)} style={styles.batchBtn}>
             <FolderPlus size={16} color={colors.text} />
             <Text style={[styles.batchLabel, { color: colors.text }]}>앨범</Text>
           </Pressable>
         </View>
       ) : null}
+
+      {editing && canCurate && selectedIds.size > 0 && (
+        <MetadataEditor ids={Array.from(selectedIds)} onClose={() => setEditing(false)}
+          onSaved={(count) => {
+            setEditing(false)
+            setSelectedIds(new Set())
+            setSelectionMode(false)
+            for (const key of ['mobile-timeline', 'mobile-media-detail', 'mobile-buckets', 'mobile-map-clusters']) {
+              void queryClient.invalidateQueries({ queryKey: [key] })
+            }
+            Alert.alert('저장 완료', `${count}개 항목의 정보를 수정했습니다.`)
+          }} />
+      )}
 
       {/* Year Quick Jump Modal */}
       <Modal visible={yearModalOpen} transparent animationType="fade" onRequestClose={() => setYearModalOpen(false)}>
@@ -524,11 +556,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   batchBtn: {
-    flexDirection: 'row',
+    flex: 1,
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    justifyContent: 'center',
+    gap: 4,
+    minHeight: 44,
   },
   batchLabel: {
     fontSize: 12,

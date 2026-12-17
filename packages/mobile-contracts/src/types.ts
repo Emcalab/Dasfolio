@@ -9,6 +9,7 @@ export interface MobileMediaItem {
   media_type: 'photo' | 'raw' | 'video' | string
   file_size?: number
   captured_at: string | null
+  date_estimated?: boolean
   width: number | null
   height: number | null
   duration_sec: number | null

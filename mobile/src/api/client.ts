@@ -242,7 +242,7 @@ export const mobileApi = {
     }),
 
   getPhotoStack: (id: number) =>
-    request<Array<{ id: number; filename: string; kind: 'original' | 'exact' | 'similar' }>>(
+    request<{ id: number; filename: string; kind: 'original' | 'exact' | 'similar' }[]>(
       `/media/${id}/similar`,
     ),
   getMediaDetail: async (
@@ -264,6 +264,12 @@ export const mobileApi = {
     request<{ ok: boolean }>(`/media/${mediaId}`, {
       method: 'PATCH',
       headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
+      body: JSON.stringify(payload),
+    }),
+
+  editMetadata: (payload: { media_ids: number[]; capture_date?: string; place_name?: string; write_originals?: boolean }) =>
+    request<{ updated: number }>('/media/metadata', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 
@@ -322,8 +328,10 @@ export const mobileApi = {
 
   // People & Face Review
   listPeople: () => request<{ people: MobilePersonItem[] }>('/people'),
-  getFaceProposals: (maxProposals = 30) =>
-    request<{ proposals: MobileFaceProposalItem[] }>(`/faces/proposals?max_proposals=${maxProposals}`),
+  getReIDStatus: () =>
+    request<import('../../../packages/shared/faceQueue').ReIDStatus>('/faces/reid/status'),
+  getFaceProposals: (maxProposals = 100, offset = 0) =>
+    request<{ proposals: MobileFaceProposalItem[]; total?: number; refreshing?: boolean; paused?: boolean }>(`/faces/proposals?cached=true&max_proposals=${maxProposals}&offset=${offset}`),
   ignoreFaceProposal: (face_ids: number[]) =>
     request<{ ok: boolean; processed: number; skipped: number }>('/faces/proposals/ignore', {
       method: 'POST',
@@ -339,7 +347,7 @@ export const mobileApi = {
   }) =>
     request<{ ok: boolean; person_id: number | null }>('/faces/label', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, background_reid: true }),
     }),
   reviewFace: (
     faceId: number,
@@ -348,7 +356,7 @@ export const mobileApi = {
   ) =>
     request<{ ok: boolean }>(`/faces/${faceId}/review`, {
       method: 'POST',
-      body: JSON.stringify({ action, expected_person_id }),
+      body: JSON.stringify({ action, expected_person_id, background_reid: true }),
     }),
   reviewFacesBatch: (
     face_ids: number[],
@@ -356,7 +364,7 @@ export const mobileApi = {
   ) =>
     request<{ ok: boolean; processed: number }>('/faces/review/batch', {
       method: 'POST',
-      body: JSON.stringify({ face_ids, action }),
+      body: JSON.stringify({ face_ids, action, background_reid: true }),
     }),
 
   // Indexer controls (owner)

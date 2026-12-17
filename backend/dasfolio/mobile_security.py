@@ -38,6 +38,7 @@ ALL_SCOPES: tuple[str, ...] = (
     "indexer:control",
     "audit:read",
     "original:read",
+    "metadata:write",
     "upload:append",  # Reserved for future append-only mobile upload folder
 )
 
@@ -469,7 +470,7 @@ class MobileSecurityStore:
         allowed = set(ALL_SCOPES)
         scopes = set(PRESET_SCOPES[preset])
         for sc in extra_scopes or []:
-            if sc in allowed:
+            if sc in allowed and (sc != "metadata:write" or preset == "owner"):
                 scopes.add(sc)
         return sorted(scopes)
 

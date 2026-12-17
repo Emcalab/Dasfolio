@@ -41,6 +41,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
 
   const [pairPreset, setPairPreset] = useState<MobilePreset>('owner')
   const [pairLabel, setPairLabel] = useState('')
+  const [allowMetadata, setAllowMetadata] = useState(false)
   const [allowOriginal, setAllowOriginal] = useState(false)
   const [creatingPair, setCreatingPair] = useState(false)
   const [activeInvite, setActiveInvite] = useState<MobilePairingCreated | null>(null)
@@ -146,7 +147,10 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   async function handleCreatePairing() {
     setCreatingPair(true)
     try {
-      const extra_scopes = allowOriginal && pairPreset === 'owner' ? ['original:read'] : []
+      const extra_scopes = pairPreset === 'owner' ? [
+        ...(allowOriginal ? ['original:read'] : []),
+        ...(allowMetadata ? ['metadata:write'] : []),
+      ] : []
       const created = await api.createMobilePairing({
         preset: pairPreset,
         extra_scopes,
@@ -154,6 +158,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         ttl_seconds: 120,
       })
       setActiveInvite(created)
+      setAllowMetadata(false)
       setPairLabel('')
       onNotify('120초 유효 1회용 페어링 코드를 발급했습니다.')
       await loadStatus()
@@ -479,6 +484,13 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
               className="accent-[#0A84FF]"
             />
             원본 RAW/JPG 다운로드 권한(`original:read`) 함께 허용
+          </label>
+        )}
+
+        {pairPreset === 'owner' && (
+          <label className="flex items-center gap-2 text-[11px] text-[#AEAEB2] cursor-pointer">
+            <input type="checkbox" checked={allowMetadata} onChange={(e) => setAllowMetadata(e.target.checked)} />
+            JPEG 원본의 촬영일·장소명 수정 허용 (변경 전 파일 백업)
           </label>
         )}
 

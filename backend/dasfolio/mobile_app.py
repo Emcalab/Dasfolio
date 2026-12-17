@@ -2,6 +2,7 @@
 import mimetypes
 import sqlite3
 from contextlib import ExitStack, contextmanager
+from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -19,7 +20,9 @@ from .ai_face import (
 from .ai_scene import semantic_search_db
 from .app import (AlbumCreateReq, AlbumSaveFromFilterReq, AppState, BatchMediaReq,
                   FaceBatchReviewReq, FaceLabelReq, FaceReviewReq, IgnoreProposalReq, MediaUpdateReq, SmartCategoryReq)
+from .similar import timeline_key
 from .db import utcnow_iso
+from .face_directory import MOBILE_VISIBLE as VISIBLE
 from .media_utils import generate_webp_image
 from .mobile_security import AuthenticatedDevice, AuthError
 from .search_expand import expand_search_token, normalize_query_text
@@ -33,8 +36,8 @@ MOBILE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         "GET": """health session dashboard timeline/buckets media media/{media_id}
             media/{media_id}/similar media/{media_id}/thumb media/{media_id}/preview media/{media_id}/stream
             media/{media_id}/original facets tags map/clusters raw/summary directories albums smart-categories
-            people faces/{face_id}/crop faces/proposals faces/review-queue status audit/summary changes""",
-        "POST": """pair/submit pair/poll session/rotate media/batch search search/semantic
+            people faces/{face_id}/crop faces/proposals faces/review-queue faces/reid/status status audit/summary changes""",
+        "POST": """pair/submit pair/poll session/rotate media/batch media/metadata search search/semantic
             albums albums/save-from-filter smart-categories faces/label faces/proposals/ignore faces/review/batch faces/{face_id}/review
             indexer/pause indexer/resume indexer/sync""",
         "PATCH": "media/{media_id}",
@@ -44,8 +47,6 @@ MOBILE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
     }.items() for path in paths.split()
 )
 
-VISIBLE = """m.is_missing = 0 AND m.hidden = 0 AND m.index_stage = 'geocoded'
-             AND m.index_error IS NULL"""
 FACES = f"""FROM face_detections f JOIN media_items m ON f.media_id=m.id
             LEFT JOIN people p ON p.id=f.person_id WHERE {VISIBLE} AND coalesce(p.hidden,0)=0"""
 
@@ -73,6 +74,7 @@ class Media(BaseModel):
     media_type: str
     file_size: int = 0
     captured_at: str | None
+    date_estimated: bool | None = None
     width: int | None
     height: int | None
     duration_sec: float | None
@@ -131,6 +133,14 @@ class MediaDetail(Media):
     tags: list[MediaTagDTO] = Field(default_factory=list)
     albums: list[MediaAlbumDTO] = Field(default_factory=list)
     faces: list[MediaFaceDTO] = Field(default_factory=list)
+
+
+class MetadataEdit(BaseModel):
+    write_originals: bool = Field(default=False, strict=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    media_ids: list[int] = Field(min_length=1, max_length=1000)
+    capture_date: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    place_name: str | None = Field(default=None, min_length=1, max_length=150)
 
 
 class MediaPage(BaseModel):
@@ -192,14 +202,23 @@ def require(device, scope):
 
 def media_dto(row, device, score=None, online_storages: set[int] | None = None):
     data = dict(row)
+    if data.get("date_source") in ("filename", "folder"):
+        data["date_estimated"] = True
+    if data.get("date_source") == "mtime":
+        data["captured_at"] = None
     if "search:folders" not in device.scopes:
         data.pop("dir_path", None)
+        # The catalog pair key embeds a folder path. Only the badge is needed here.
+        if data.get("pair_group_id"):
+            data["pair_group_id"] = f"paired-{data['id']}"
     is_online = (int(data["storage_id"]) in online_storages) if online_storages is not None else False
     return Media(**data, is_online=is_online, ai_score=score)
 
 
 def conditions(filters, device):
     clauses, args = [VISIBLE], []
+    if filters.year is not None or filters.month is not None:
+        clauses.append("m.date_source IS NOT 'mtime'")
     if filters.dir_path is not None:
         require(device, "search:folders")
     if filters.person_id is not None:
@@ -391,7 +410,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                 return {"items": [media_dto(r, device, online_storages=online_ids) for r in items], "total": total}
             total = conn.execute("SELECT count(*)" + source, args).fetchone()[0]
             items = conn.execute(
-                f"SELECT m.*{source} ORDER BY COALESCE(captured_at, '') {order_dir}, id {order_dir} LIMIT ? OFFSET ?",
+                f"SELECT m.*{source} ORDER BY {timeline_key(order_dir)} {order_dir}, id {order_dir} LIMIT ? OFFSET ?",
                 (*args, req.limit, req.offset),
             )
             return {"items": [media_dto(r, device, online_storages=online_ids) for r in items], "total": total}
@@ -522,6 +541,83 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             conn.execute("INSERT OR IGNORE INTO album_items VALUES (?,?,?)", (aid, mid, utcnow_iso()))
         else:
             conn.execute("DELETE FROM album_items WHERE album_id=? AND media_id=?", (aid, mid))
+
+    @app.post(BASE + "/media/metadata", dependencies=[Depends(state.face_admission.register)])
+    def edit_metadata(req: MetadataEdit, request: Request, device=curate):
+        if not req.capture_date and not req.place_name:
+            raise HTTPException(422, "수정할 날짜나 장소명을 입력해 주세요.")
+        try:
+            day = date.fromisoformat(req.capture_date) if req.capture_date else None
+        except ValueError as exc:
+            raise HTTPException(422, "올바른 날짜를 입력해 주세요.") from exc
+        ids = set(req.media_ids)
+        db = state.db
+        def timestamp(row):
+            if not day:
+                return None
+            stamp = day.isoformat() + "T00:00:00"
+            if row["captured_at"] and row["date_source"] not in ("mtime", "folder", "filename"):
+                try:
+                    prior = datetime.fromisoformat(row["captured_at"])
+                    stamp = datetime.combine(day, prior.timetz()).isoformat()
+                except ValueError:
+                    pass
+            return stamp
+
+        def writable():
+            if device.preset != "owner" or "metadata:write" not in device.scopes:
+                raise HTTPException(403, "원본 수정 권한이 없습니다.")
+            if db.get_runtime_settings().strict_das_readonly:
+                raise HTTPException(403, "저장소가 읽기 전용입니다.")
+            if state.indexer.is_running():
+                raise HTTPException(409, "인덱싱 완료 후 원본을 수정해 주세요.")
+
+        with ExitStack() as stack:
+            plans = {}
+            if req.write_originals:
+                from .original_metadata import staged
+                writable()
+                if len(ids) > 20:
+                    raise HTTPException(422, "원본 수정은 한 번에 20개까지 가능합니다.")
+                mounts = {}
+                for mid in ids:
+                    row, storage = source(mid)
+                    sid = row["storage_id"]
+                    if sid not in mounts:
+                        cancelled = stack.enter_context(coord.track_read(sid, device.device_id))
+                        online, root, _ = resolve_storage_mount(storage)
+                        if not online:
+                            raise HTTPException(409, "저장소 연결을 확인해 주세요.")
+                        mounts[sid] = root, cancelled
+                    root, cancelled = mounts[sid]
+                    plans[mid] = stack.enter_context(staged(root, row, timestamp(row), req.place_name, cancelled))
+            rollback = stack.enter_context(ExitStack())
+            with db.write() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                recheck(request, device)
+                if plans:
+                    writable()
+                now = utcnow_iso()
+                for mid in ids:
+                    row = visible(conn, mid)
+                    if plans:
+                        plans[mid](conn, row, rollback)
+                    if day:
+                        stamp = timestamp(row)
+                        conn.execute("""UPDATE media_items SET captured_at=?,date_source='manual',
+                            capture_year=?,capture_month=?,capture_day=?,updated_at=? WHERE id=?""",
+                            (stamp, day.year, day.month, day.day, now, mid))
+                        conn.execute("""DELETE FROM media_tags WHERE media_id=? AND source='auto'
+                            AND tag_id IN (SELECT id FROM tags WHERE category='date')""", (mid,))
+                        db.attach_date_tags(conn, mid, day.year, day.month)
+                    if req.place_name:
+                        conn.execute("""INSERT INTO media_place_overrides(media_id,label) VALUES (?,?)
+                            ON CONFLICT(media_id) DO UPDATE SET label=excluded.label""", (mid, req.place_name))
+                        conn.execute("UPDATE media_items SET place_display=?,updated_at=? WHERE id=?",
+                                     (req.place_name, now, mid))
+                    db.refresh_fts_for_media(conn, mid)
+            rollback.pop_all()
+        return {"updated": len(ids)}
 
     @app.post(BASE + "/media/batch")
     def batch(req: BatchMediaReq, device=curate):
@@ -782,7 +878,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                 SELECT m.capture_year AS year, COUNT(*) AS count
                 FROM media_items m
                 WHERE {VISIBLE} AND m.gps_lat IS NOT NULL AND m.gps_lon IS NOT NULL
-                  AND m.capture_year IS NOT NULL
+                  AND m.capture_year IS NOT NULL AND m.date_source IS NOT 'mtime'
                 GROUP BY m.capture_year
                 ORDER BY m.capture_year DESC
                 """
@@ -966,7 +1062,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             smart_cnt = conn.execute("SELECT count(*) FROM smart_categories").fetchone()[0]
             featured_rows = conn.execute(
                 f"""SELECT m.* FROM media_items m WHERE {VISIBLE}
-                    ORDER BY favorite DESC, rating DESC, captured_at DESC, id DESC LIMIT 8"""
+                    ORDER BY favorite DESC, rating DESC, {timeline_key("DESC")} DESC, id DESC LIMIT 8"""
             ).fetchall()
             summary["storages_online"] = len(online_ids)
             summary["storages_total"] = int(st_tot)
@@ -981,7 +1077,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
     @app.get(BASE + "/timeline/buckets")
     def timeline(device=library):
         return {"buckets": rows(f"""SELECT capture_year year,capture_month month,count(*) count
-            FROM media_items m WHERE {VISIBLE} AND capture_year IS NOT NULL
+            FROM media_items m WHERE {VISIBLE} AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
             GROUP BY year,month ORDER BY year DESC,month DESC""")}
 
     @app.get(BASE + "/facets")
@@ -989,9 +1085,10 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         out = {}
         for key in ("media_type", "capture_year", "camera_model", "lens_model", "place_country"):
             order = "value DESC" if key == "capture_year" else "count DESC"
+            date_filter = "AND m.date_source IS NOT 'mtime'" if key == "capture_year" else ""
             out[key] = rows(
                 f"SELECT {key} value,count(*) count FROM media_items m "
-                f"WHERE {VISIBLE} AND {key} IS NOT NULL GROUP BY {key} ORDER BY {order}"
+                f"WHERE {VISIBLE} {date_filter} AND {key} IS NOT NULL GROUP BY {key} ORDER BY {order}"
             )
         return out
 
@@ -1131,10 +1228,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     @app.get(BASE + "/people")
     def people(device=scoped("people:read")):
-        return {"people": rows(f"""SELECT p.id,p.name,count(DISTINCT f.media_id) photo_count,
-            coalesce(max(f.id) FILTER (WHERE f.id=p.cover_face_id),min(f.id)) cover_face_id
-            {FACES} AND p.id IS NOT NULL AND f.match_state IN ('auto_confirmed','user_confirmed')
-            GROUP BY p.id ORDER BY photo_count DESC,p.name""")}
+        return {"people": state.db.face_directory.people(mobile=True)}
 
     def face(conn, fid):
         return one(conn, f"SELECT m.*,f.person_id {FACES} AND f.id=?", (fid,))
@@ -1146,14 +1240,25 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         path = inside(state.bootstrap.local_thumb_dir, f"faces/{face_id}.webp")
         return webp(path, device, row, f"face-{face_id}")
 
+    @app.get(BASE + "/faces/reid/status")
+    def reid_status(device=review):
+        return state.ai_worker.reid.status()
+
     @app.get(BASE + "/faces/proposals")
-    def proposals(max_proposals: int = Query(40, ge=1, le=100), device=review):
-        groups = build_representative_face_proposals(VisibleCatalog(), max_proposals=max_proposals)
+    def proposals(max_proposals: int = Query(100, ge=1, le=1000),
+                  offset: int = Query(0, ge=0), cached: bool = False, device=review):
+        if cached:
+            result = state.db.face_directory.cached_response(max_proposals, mobile=True, offset=offset)
+            groups = result["proposals"]
+        else:
+            groups = build_representative_face_proposals(
+                state.db, max_proposals=offset + max_proposals, mobile=True
+            )[offset:]
         for group in groups:
             group["crop_url"] = BASE + f'/faces/{group["representative_face_id"]}/crop'
             for sample in group["samples"]:
                 sample["crop_url"] = BASE + f'/faces/{sample["face_id"]}/crop'
-        return {"proposals": groups}
+        return result if cached else {"proposals": groups}
 
     @app.get(BASE + "/faces/review-queue")
     def queue(limit: int = Query(100, ge=1, le=300), device=review):
@@ -1241,9 +1346,10 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                         result.append((dfid, int(dr["mid"]), dr["person_id"]))
         return result
 
-    @app.post(BASE + "/faces/label")
+    @app.post(BASE + "/faces/label", dependencies=[Depends(state.face_admission.register)])
     def label(req: FaceLabelReq, device=review):
-        with state.db.write() as conn:
+        db = state.db
+        with db.write() as conn:
             row = face(conn, req.face_id)
             pid = req.person_id
             if pid is None:
@@ -1258,7 +1364,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                     pid = conn.execute("""INSERT INTO people(name,cover_face_id,created_at,updated_at)
                         VALUES (?,?,?,?)""", (name, req.face_id, now, now)).lastrowid
             res = assign(conn, req.face_id, row["id"], pid, req.add_as_prototype)
-        if req.run_reid_now:
+        if req.background_reid and req.run_reid_now:
+            state.ai_worker.queue_reid(db)
+        elif req.run_reid_now:
             settings = state.db.get_runtime_settings()
             run_high_precision_reid(
                 state.db,
@@ -1268,7 +1376,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             )
         return res
 
-    @app.post(BASE + "/faces/proposals/ignore")
+    @app.post(BASE + "/faces/proposals/ignore", dependencies=[Depends(state.face_admission.register)])
     def ignore_proposal(req: IgnoreProposalReq, device=review):
         ids = set(req.face_ids)
         with state.db.write() as conn:
@@ -1282,10 +1390,11 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             """, [(fid,) for fid in ids]).rowcount
         return {"ok": True, "processed": processed, "skipped": len(ids) - processed}
 
-    @app.post(BASE + "/faces/review/batch")
+    @app.post(BASE + "/faces/review/batch", dependencies=[Depends(state.face_admission.register)])
     def review_faces_batch(req: FaceBatchReviewReq, device=review):
         processed = 0
-        with state.db.write() as conn:
+        db = state.db
+        with db.write() as conn:
             targets = _expand_duplicate_review_faces(conn, req.face_ids)
             for fid, mid, existing_pid in targets:
                 pid = None
@@ -1295,7 +1404,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                         continue
                 assign(conn, fid, mid, pid, req.action == "confirm_as_prototype", req.action == "ignore")
                 processed += 1
-        if req.action == "confirm_as_prototype" and processed > 0:
+        if req.background_reid and req.action == "confirm_as_prototype" and processed > 0:
+            state.ai_worker.queue_reid(db)
+        elif req.action == "confirm_as_prototype" and processed > 0:
             settings = state.db.get_runtime_settings()
             run_high_precision_reid(
                 state.db,
@@ -1305,9 +1416,10 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             )
         return {"ok": True, "processed": processed}
 
-    @app.post(BASE + "/faces/{face_id}/review")
+    @app.post(BASE + "/faces/{face_id}/review", dependencies=[Depends(state.face_admission.register)])
     def review_face(face_id: int, req: FaceReviewReq, device=review):
-        with state.db.write() as conn:
+        db = state.db
+        with db.write() as conn:
             row = face(conn, face_id)
             if req.expected_person_id is not None and row["person_id"] != req.expected_person_id:
                 raise HTTPException(409, detail="후보 인물이 바뀌었습니다. 다시 확인해 주세요.")
@@ -1318,7 +1430,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             for fid, mid, existing_pid in targets:
                 pid = existing_pid if req.action.startswith("confirm") else None
                 last_res = assign(conn, fid, mid, pid, req.action == "confirm_as_prototype", req.action == "ignore")
-        if req.action == "confirm_as_prototype":
+        if req.background_reid and req.action == "confirm_as_prototype":
+            state.ai_worker.queue_reid(db)
+        elif req.action == "confirm_as_prototype":
             settings = state.db.get_runtime_settings()
             run_high_precision_reid(
                 state.db,

@@ -498,7 +498,7 @@ export default function MediaViewerScreen() {
           </Text>
           {item?.captured_at ? (
             <Text style={[styles.topSub, TABULAR_NUMS]} numberOfLines={1}>
-              {new Date(item.captured_at).toLocaleString('ko-KR')}
+              {new Date(item.captured_at).toLocaleString('ko-KR')}{item.date_estimated ? ' (추정)' : ''}
             </Text>
           ) : null}
         </View>

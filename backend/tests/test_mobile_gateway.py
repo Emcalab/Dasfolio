@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from dasfolio.app import create_app
+from dasfolio.app import FaceAdmission, create_app
 from dasfolio.config import BootstrapConfig
 from dasfolio.db import Database, utcnow_iso
 from dasfolio.mobile_app import MOBILE_ALLOWED_ROUTES, create_mobile_app
@@ -47,7 +47,7 @@ def env(tmp_path, monkeypatch):
     security.set_personal_passphrase(phrase)
     cfg = BootstrapConfig(db_path=str(db.db_path), local_thumb_dir=str(thumbs),
                           local_preview_dir=str(tmp_path / "previews"))
-    state = SimpleNamespace(bootstrap=cfg, db=db, mobile_security=security,
+    state = SimpleNamespace(face_admission=FaceAdmission(), bootstrap=cfg, db=db, mobile_security=security,
                             storage_coord=StorageOperationCoordinator(), indexer=Mock(), model_lifecycle=Mock())
     state.indexer.get_status.return_value = {"state": "idle", "current_file": str(root)}
     app = create_mobile_app(state)
@@ -80,7 +80,7 @@ def login(env, preset="owner", extra=None):
 
 def test_route_whitelist(env):
     actual = [(method, route.path) for route in env.app.routes for method in route.methods]
-    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 48
+    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 50
     assert set(actual) == MOBILE_ALLOWED_ROUTES
     assert all(path.startswith(API + "/") for _, path in actual)
     for path in ("/docs", "/redoc", "/openapi.json", API + "/openapi.json", "/api/mobile-admin/status"):
@@ -140,8 +140,10 @@ def test_visibility(env, change):
 
 
 def test_dto_and_search(env):
+    with env.state.db.write() as conn:
+        conn.execute("UPDATE media_items SET pair_group_id='1:restrictedfolder:photo' WHERE id=2")
     login(env, "friend_readonly")
-    for path in ("media", "media/1", "changes", "dashboard", "status", "facets", "raw/summary", "timeline/buckets"):
+    for path in ("media", "media/1", "media/2", "changes", "dashboard", "status", "facets", "raw/summary", "timeline/buckets"):
         r = env.client.get(API + "/" + path)
         assert r.status_code == 200, r.text
         for value in ("rel_path", "root_abs_path", "fast_hash", "full_sha256", "index_error", "dir_path",
@@ -422,3 +424,356 @@ def test_mobile_ignore_proposal(env):
     with env.state.db.read() as conn:
         assert conn.execute("SELECT person_id FROM face_detections WHERE id=1").fetchone()[0]
         assert conn.execute("SELECT match_state FROM face_detections WHERE id=11").fetchone()[0] == "unassigned"
+
+
+def test_background_registration_shared_progress_and_followup(env, monkeypatch):
+    import threading
+    from dasfolio.ai_worker import ResumableAIWorker
+
+    events = Mock()
+    worker = ResumableAIWorker(env.state.db, env.state.bootstrap, events)
+    env.state.ai_worker = worker
+    running, release = threading.Event(), threading.Event()
+    calls = []
+
+    def blocked(db, **kwargs):
+        calls.append(db)
+        kwargs["on_progress"](1, 2, "matching")
+        running.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr("dasfolio.ai_worker.run_high_precision_reid", blocked)
+    status = API + "/faces/reid/status"
+    login(env, "friend_readonly")
+    assert env.client.get(status).status_code == 403
+    login(env)
+    payload = {"face_id": 1, "name": "Test", "background_reid": True}
+    try:
+        assert env.client.post(API + "/faces/label", json=payload).is_success
+        with env.state.db.read() as conn:
+            assert conn.execute("SELECT match_state FROM face_detections WHERE id=1").fetchone()[0] == "user_confirmed"
+        assert running.wait(3)
+        assert env.client.get(status).json()["percent"] == 50
+        assert worker.get_status()["reid"]["state"] == "running"
+        assert env.desktop.post("/api/ai/faces/label", json=payload).json()["reid"] is None
+        assert env.client.post(API + "/faces/label", json=payload).is_success
+        assert not worker.stop_and_wait(0.01)
+        assert len(calls) == 1
+    finally:
+        release.set()
+    assert worker.stop_and_wait(5)
+    assert calls == [env.state.db, env.state.db]
+    assert env.client.get(status).json() == {"state": "completed", "percent": 100, "revision": 3}
+    events.publish.assert_any_call("reid_status", {"state": "running", "percent": 50, "revision": 1})
+
+    monkeypatch.setattr("dasfolio.ai_worker.run_high_precision_reid", Mock(side_effect=RuntimeError("failure")))
+    assert env.client.post(API + "/faces/label", json=payload).is_success
+    assert worker.stop_and_wait(5)
+    assert env.client.get(status).json()["state"] == "error"
+
+
+def test_face_registration_blocked_during_catalog_change(env):
+    from contextlib import contextmanager
+
+    login(env)
+    with contextmanager(env.state.face_admission.change)():
+        payload = {"face_id": 1, "name": "Test", "background_reid": True}
+        for client, prefix in [(env.client, API), (env.desktop, "/api/ai")]:
+            assert client.post(prefix + "/faces/label", json=payload).status_code == 409
+    with env.state.db.read() as conn:
+        assert not conn.execute("SELECT 1 FROM people").fetchone()
+
+
+def test_background_match_respects_confirmation_on_other_face(env):
+    import numpy as np
+    from dasfolio.ai_face import run_high_precision_reid, embedding_to_blob
+
+    login(env)
+    db = env.state.db
+    vector = embedding_to_blob(np.ones(512, dtype=np.float32))
+    with db.write() as conn:
+        conn.execute("UPDATE face_detections SET embedding_blob=? WHERE id=1", (vector,))
+        conn.executemany("""INSERT INTO face_detections
+            (media_id,bbox_x,bbox_y,bbox_w,bbox_h,embedding_blob,created_at)
+            VALUES (2,?,0,.2,.2,?,?)""", [(x, vector, utcnow_iso()) for x in (.1, .5)])
+    payload = {"face_id": 1, "name": "Test", "run_reid_now": False}
+    assert env.client.post(API + "/faces/label", json=payload).is_success
+    saved = False
+
+    def save_during_scoring(done, total, label):
+        nonlocal saved
+        if done and not saved:
+            saved = True
+            assert env.client.post(API + "/faces/label", json={**payload, "face_id": 3}).is_success
+
+    run_high_precision_reid(db, on_progress=save_during_scoring)
+    with db.read() as conn:
+        assert [r[0] for r in conn.execute(
+            "SELECT match_state FROM face_detections WHERE media_id=2 ORDER BY id"
+        )] == ["unassigned", "user_confirmed"]
+
+
+def test_directory_cache_scopes_invalidation_and_persistence(env, monkeypatch):
+    import numpy as np
+    from dasfolio import ai_face
+
+    login(env)
+    db = env.state.db
+    directory = db.face_directory
+    url = API + "/faces/proposals?cached=true"
+    web = "/api/ai/faces/proposals?cached=true"
+    with db.write() as conn:
+        conn.execute("UPDATE face_detections SET embedding_blob=?",
+                     (ai_face.embedding_to_blob(np.ones(512, dtype=np.float32)),))
+        conn.execute("UPDATE media_items SET index_stage='pending' WHERE id=1")
+    original = ai_face.build_representative_face_proposals
+    build = Mock(wraps=original)
+    monkeypatch.setattr(ai_face, "build_representative_face_proposals", build)
+    assert env.client.get(url).json()["refreshing"]
+    assert env.desktop.get(web).json()["proposals"] == []
+    build.assert_not_called()
+    directory.refresh()
+    assert build.call_count == 2
+    assert env.client.get(url).json()["proposals"] == []
+    assert env.desktop.get(web).json()["proposals"][0]["face_ids"] == [1]
+    with db.write() as conn:
+        conn.execute("UPDATE media_items SET index_stage='geocoded' WHERE id=1")
+    directory.refresh()
+    build.reset_mock()
+    reopened = Database(db.db_path)
+    assert reopened.face_directory.proposals(40, True)[0][0]["face_ids"] == [1]
+    assert env.client.get(url).json()["proposals"][0]["crop_url"].startswith(API)
+    assert env.desktop.get(web).json()["proposals"][0]["crop_url"].startswith("/api/ai/")
+    directory.refresh()
+    build.assert_not_called()
+    with db.write() as conn:
+        conn.execute("UPDATE media_items SET hidden=1 WHERE id=1")
+    assert env.client.get(url).json()["proposals"] == []
+    directory.stop()
+    assert env.client.get(url).json() == {"proposals": [], "total": 0, "paused": True, "refreshing": False}
+
+
+def test_directory_discards_stale_build_and_updates_people(env, monkeypatch):
+    import numpy as np
+    from dasfolio import ai_face
+
+    login(env)
+    db = env.state.db
+    directory = db.face_directory
+    with db.write() as conn:
+        conn.execute("UPDATE face_detections SET embedding_blob=?",
+                     (ai_face.embedding_to_blob(np.ones(512, dtype=np.float32)),))
+    original = ai_face.build_representative_face_proposals
+
+    def race(*args, **kwargs):
+        groups = original(*args, **kwargs)
+        assert env.client.post(API + "/faces/label", json={
+            "face_id": 1, "name": "Test", "run_reid_now": False,
+        }).is_success
+        return groups
+
+    monkeypatch.setattr(ai_face, "build_representative_face_proposals", race)
+    directory.refresh()
+    assert directory.proposals(40) == ([], True)
+    monkeypatch.setattr(ai_face, "build_representative_face_proposals", original)
+    directory.refresh()
+    assert directory.proposals(40) == ([], False)
+    assert env.client.get(API + "/people").json()["people"][0]["photo_count"] == 1
+    with db.write() as conn:
+        conn.execute("UPDATE people SET hidden=1")
+    assert env.client.get(API + "/people").json()["people"] == []
+    assert env.desktop.get("/api/ai/people").json()["people"] == []
+
+
+def test_cached_proposal_page_sizes_and_offsets(env, monkeypatch):
+    from dasfolio import ai_face
+
+    login(env)
+    def groups(db, *, max_proposals, mobile):
+        return [
+            {"representative_face_id": i, "face_ids": [i], "crop_url": "/crop", "samples": []}
+            for i in range(1, min(1117, max_proposals) + 1)
+        ]
+
+    build = Mock(side_effect=groups)
+    monkeypatch.setattr(ai_face, "build_representative_face_proposals", build)
+    env.state.db.face_directory.refresh()
+    for client, prefix in [(env.client, API), (env.desktop, "/api/ai")]:
+        url = prefix + "/faces/proposals?cached=true"
+        assert len(client.get(url).json()["proposals"]) == 100
+        for size in (100, 500, 1000):
+            ids = []
+            for start in range(0, 1117, size):
+                page = client.get(url, params={"cached": True, "max_proposals": size, "offset": start}).json()
+                assert page["total"] == 1117
+                assert len(page["proposals"]) == min(size, 1117 - start)
+                ids.extend(g["representative_face_id"] for g in page["proposals"])
+            assert ids == list(range(1, 1118))
+        assert client.get(url + "&max_proposals=1001").status_code == 422
+        assert client.get(url + "&offset=-1").status_code == 422
+    assert build.call_count == 2
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+@pytest.mark.parametrize("order", ["newest", "oldest"])
+def test_undated_items_last_across_timeline_pages(env, order, stacked):
+    login(env)
+    now = utcnow_iso()
+    db = env.state.db
+    with db.write() as conn:
+        conn.execute("UPDATE media_items SET captured_at='2023-01-01',date_source='exif' WHERE id=1")
+        conn.execute("UPDATE media_items SET captured_at='2024-02-01',date_source='exif' WHERE id=2")
+        for mid, source in [(3, "filename"), (4, "filename"), (5, "mtime"), (6, None), (7, "folder")]:
+            # ID 3 shares a stack with ID 2. ID 4 sorts between the two EXIF dates.
+            name = f"asset{mid}"
+            conn.execute("""INSERT INTO media_items(id,storage_id,rel_path,filename,dir_path,stem,ext,
+                media_type,full_sha256,index_stage,created_at,updated_at,date_source,captured_at)
+                VALUES (?,1,?,?,'',?,'jpg','photo',?,'geocoded',?,?,?,?)""",
+                (mid, name, name, name, "digestB" if mid == 3 else name,
+                 now, now, source, {3: "2025-01-01", 4: "2023-06-01", 5: "2099-01-01", 7: "2026-01-01"}.get(mid)))
+    db.photo_stacks.process()
+    if order == "oldest":
+        expected = [1, 4, 2, 7, 5, 6] if stacked else [1, 4, 2, 3, 7, 5, 6]
+    else:
+        expected = [7, 3, 4, 1, 6, 5] if stacked else [7, 3, 2, 4, 1, 6, 5]
+    opts = {"limit": 1, "sort": order, "stack_similar": stacked}
+    cursor = {}
+    for offset, mid in enumerate(expected):
+        web = env.desktop.get("/api/media", params={**opts, **cursor}).json()
+        mobile = env.client.post(API + "/search", json={**opts, "offset": offset}).json()
+        for page in (web, mobile):
+            assert [row["id"] for row in page["items"]] == [mid]
+            assert "timeline_key" not in page["items"][0]
+            if mid == 5:
+                assert page["items"][0].get("captured_at") is None
+        if mid == 4:
+            assert mobile["items"][0]["date_estimated"] is True
+        if web["has_more"]:
+            cursor = {"cursor_id": mid, "cursor_captured_at": web["next_cursor"]["captured_at"]}
+    assert not web["has_more"]
+
+
+def test_missing_capture_date_does_not_use_mtime(tmp_path):
+    from dasfolio.media_utils import build_extracted_metadata
+
+    meta = build_extracted_metadata(tmp_path / "test.jpg", "test.jpg", "photo",
+                                    mtime_ns=1700000000000000000, exif_dict={"Make": "Test"})
+    assert meta.captured_at is None and meta.date_source is None
+    assert meta.capture_year is None and meta.capture_month is None and meta.capture_day is None
+
+
+def test_legacy_mtime_is_not_a_capture_bucket(env):
+    login(env)
+    with env.state.db.write() as conn:
+        conn.execute("""UPDATE media_items SET capture_year=2099, capture_month=1,
+                     captured_at='2099-01-01', date_source='mtime' WHERE id=2""")
+    for client, base in [(env.desktop, "/api"), (env.client, API)]:
+        assert client.get(base + "/timeline/buckets").json()["buckets"] == []
+    assert env.desktop.get("/api/media?year=2099").json()["total"] == 0
+    assert env.client.post(API + "/search", json={"year": 2099}).json()["total"] == 0
+
+
+def test_mobile_metadata_batch_and_reindex(env):
+    from dasfolio.indexer import ResumableIndexer
+
+    url = API + "/media/metadata"
+    payload = {"media_ids": [1, 2, 2], "capture_date": "2024-02-29", "place_name": "  Riverside  "}
+    login(env, "friend_readonly")
+    assert env.client.post(url, json=payload).status_code == 403
+    login(env)
+    original = (env.root / "photo.jpg").read_bytes()
+    db = env.state.db
+    with db.write() as conn:
+        conn.execute("""UPDATE media_items SET captured_at='2020-07-16T14:21:36+09:00',
+                     date_source='exif', gps_lat=35, gps_lon=129 WHERE id=2""")
+        db.attach_date_tags(conn, 2, 2020, 7)
+    response = env.client.post(url, json=payload)
+    assert response.json() == {"updated": 2}, response.text
+    assert env.client.post(API + "/search", json={"q": "Riverside", "year": 2024}).json()["total"] == 2
+    assert env.desktop.get("/api/media", params={"q": "Riverside"}).json()["total"] == 2
+    assert env.client.get(API + "/timeline/buckets").json()["buckets"] == [{"year": 2024, "month": 2, "count": 2}]
+    assert env.client.post(url, json={"media_ids": [1], "capture_date": "2025-03-01"}).is_success
+    assert env.client.get(API + "/media/1").json()["place_display"] == "Riverside"
+    assert env.client.post(url, json={"media_ids": [2], "place_name": "Museum"}).is_success
+    with db.read() as conn:
+        photo = dict(conn.execute("SELECT * FROM media_items WHERE id=2").fetchone())
+        storage = dict(conn.execute("SELECT * FROM storages WHERE id=1").fetchone())
+        assert photo["captured_at"] == "2024-02-29T14:21:36+09:00"
+        assert (photo["gps_lat"], photo["gps_lon"]) == (35, 129)
+        assert {r[0] for r in conn.execute("""SELECT name FROM tags JOIN media_tags ON tags.id=tag_id
+            WHERE media_id=2 AND category='date'""")} == {"2024년", "2024-02"}
+    indexer = ResumableIndexer(db, env.state.bootstrap, Mock())
+    assert indexer._process_batch([photo], {1: storage}, db.get_runtime_settings(), 1) == (1, 0)
+    detail = env.client.get(API + "/media/2").json()
+    assert detail["captured_at"] == photo["captured_at"]
+    assert detail["place_display"] == "Museum"
+    assert (env.root / "photo.jpg").read_bytes() == original
+
+
+def test_mobile_metadata_atomic_and_validated(env):
+    login(env)
+    url = API + "/media/metadata"
+    for patch in [{}, {"capture_date": "2025-02-29"}, {"place_name": "   "}, {"gps_lat": 1}]:
+        assert env.client.post(url, json={"media_ids": [1], **patch}).status_code == 422
+    with env.state.db.write() as conn:
+        conn.execute("UPDATE media_items SET hidden=1 WHERE id=2")
+    assert env.client.post(url, json={"media_ids": [1, 2], "place_name": "Test"}).status_code == 404
+    with env.state.db.read() as conn:
+        assert conn.execute("SELECT place_display FROM media_items WHERE id=1").fetchone()[0] is None
+        assert not conn.execute("SELECT 1 FROM media_place_overrides").fetchone()
+
+
+def test_original_permissions(env):
+    url = API + "/media/metadata"
+    payload = {"media_ids": [2], "place_name": "서울", "write_originals": True}
+    for preset, extra in [("owner", ["original:read"]), ("friend_curate", ["metadata:write"])]:
+        login(env, preset, extra)
+        assert env.client.post(url, json=payload).status_code == 403
+    login(env, extra=["metadata:write"])
+    env.state.indexer.is_running.return_value = False
+    env.state.db.save_runtime_settings({"strict_das_readonly": True})
+    assert env.client.post(url, json=payload).status_code == 403
+    env.state.db.save_runtime_settings({"strict_das_readonly": False})
+    assert env.client.post(url, json=payload).status_code == 409
+    assert env.client.post(url, json={**payload, "media_ids": [1]}).status_code == 422
+
+
+def test_original_metadata(env, monkeypatch):
+    from dasfolio.media_utils import find_binary, compute_fast_hash, compute_full_sha256
+    import subprocess
+    import json
+    tool = find_binary("exiftool")
+    if not tool:
+        pytest.skip("Requires ExifTool")
+    login(env, extra=["metadata:write"])
+    env.state.indexer.is_running.return_value = False
+    path = env.root / "photo.jpg"
+    import sys
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/xattr", "-w", "com.dasfolio.test", "example", str(path)], check=True)
+    before = path.read_bytes()
+    db = env.state.db
+    with db.write() as conn:
+        conn.execute("""UPDATE media_items SET file_size=?,mtime_ns=?,fast_hash=?,full_sha256=?,
+                     captured_at='2015-12-01T14:21:36+09:00',date_source='exif' WHERE id=2""",
+                     (path.stat().st_size, path.stat().st_mtime_ns, compute_fast_hash(path), compute_full_sha256(path)))
+    url = API + "/media/metadata"
+    payload = {"media_ids": [2], "place_name": "한강공원", "capture_date": "2024-02-29", "write_originals": True}
+    with monkeypatch.context() as m:
+        m.setattr(db, "refresh_fts_for_media", Mock(side_effect=OSError("failure")))
+        assert env.client.post(url, json=payload).status_code == 409
+    assert path.read_bytes() == before
+    with db.read() as conn:
+        assert conn.execute("SELECT captured_at FROM media_items WHERE id=2").fetchone()[0].startswith("2015")
+    result = env.client.post(url, json=payload)
+    assert result.status_code == 200, result.text
+    assert [b.read_bytes() for b in env.root.glob(".dasfolio-*.bak")] == [before]
+    tags = json.loads(subprocess.check_output([tool, "-j", "-DateTimeOriginal", "-Location", str(path)]))[0]
+    assert tags["DateTimeOriginal"] == "2024:02:29 14:21:36"
+    assert tags["Location"] == "한강공원"
+    if sys.platform == "darwin":
+        assert subprocess.check_output(["/usr/bin/xattr", "-p", "com.dasfolio.test", str(path)]).strip() == b"example"
+    with db.read() as conn:
+        row = conn.execute("SELECT * FROM media_items WHERE id=2").fetchone()
+        assert row["full_sha256"] == compute_full_sha256(path)
+        assert row["fast_hash"] == compute_fast_hash(path)

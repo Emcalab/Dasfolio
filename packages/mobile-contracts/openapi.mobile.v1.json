@@ -1018,6 +1018,54 @@
         }
       }
     },
+    "/api/mobile/v1/media/metadata": {
+      "post": {
+        "summary": "Edit Metadata",
+        "operationId": "edit_metadata_api_mobile_v1_media_metadata_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataEdit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mobile/v1/media/batch": {
       "post": {
         "summary": "Batch",
@@ -2300,6 +2348,44 @@
         }
       }
     },
+    "/api/mobile/v1/faces/reid/status": {
+      "get": {
+        "summary": "Reid Status",
+        "operationId": "reid_status_api_mobile_v1_faces_reid_status_get",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mobile/v1/faces/proposals": {
       "get": {
         "summary": "Proposals",
@@ -2311,10 +2397,31 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "maximum": 100,
+              "maximum": 1000,
               "minimum": 1,
-              "default": 40,
+              "default": 100,
               "title": "Max Proposals"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "cached",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Cached"
             }
           },
           {
@@ -3022,6 +3129,11 @@
       },
       "FaceBatchReviewReq": {
         "properties": {
+          "background_reid": {
+            "type": "boolean",
+            "title": "Background Reid",
+            "default": false
+          },
           "face_ids": {
             "items": {
               "type": "integer"
@@ -3051,6 +3163,11 @@
       },
       "FaceLabelReq": {
         "properties": {
+          "background_reid": {
+            "type": "boolean",
+            "title": "Background Reid",
+            "default": false
+          },
           "face_id": {
             "type": "integer",
             "title": "Face Id"
@@ -3096,6 +3213,11 @@
       },
       "FaceReviewReq": {
         "properties": {
+          "background_reid": {
+            "type": "boolean",
+            "title": "Background Reid",
+            "default": false
+          },
           "expected_person_id": {
             "anyOf": [
               {
@@ -3421,7 +3543,7 @@
               "type": "integer"
             },
             "type": "array",
-            "maxItems": 4000,
+            "maxItems": 8000,
             "minItems": 1,
             "title": "Face Ids"
           }
@@ -3481,6 +3603,17 @@
               }
             ],
             "title": "Captured At"
+          },
+          "date_estimated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date Estimated"
           },
           "width": {
             "anyOf": [
@@ -3766,6 +3899,17 @@
               }
             ],
             "title": "Captured At"
+          },
+          "date_estimated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date Estimated"
           },
           "width": {
             "anyOf": [
@@ -4186,6 +4330,55 @@
         },
         "type": "object",
         "title": "MediaUpdateReq"
+      },
+      "MetadataEdit": {
+        "properties": {
+          "write_originals": {
+            "type": "boolean",
+            "title": "Write Originals",
+            "default": false
+          },
+          "media_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "minItems": 1,
+            "title": "Media Ids"
+          },
+          "capture_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capture Date"
+          },
+          "place_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 150,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Place Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "media_ids"
+        ],
+        "title": "MetadataEdit"
       },
       "Pair": {
         "properties": {
