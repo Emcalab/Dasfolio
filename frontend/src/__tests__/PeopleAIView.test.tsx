@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { api } from '../api'
+import { ReIDProgress } from '../components/ReIDProgress'
 import { PeopleAIView } from '../components/PeopleAIView'
 import type { AIReadiness, AIWorkerStatus } from '../types'
 
@@ -32,6 +33,7 @@ it('queues distinct cards, ignores duplicates and continues after a failure', as
   expect(screen.getByText('대기 중')).toBeDisabled()
   fireEvent.keyDown(inputs[1], { key: 'Enter' })
   expect(label).toHaveBeenCalledTimes(1)
+  expect(label.mock.calls[0][0].background_reid).toBe(true)
   fail()
   await waitFor(() => expect(label).toHaveBeenCalledTimes(2))
   expect(label.mock.calls[1][0]).toMatchObject({ face_id: 2, name: 'second' })
@@ -60,5 +62,50 @@ it('ignores the entire proposal, including faces outside the preview', async () 
   expect(ignore).toHaveBeenCalledWith(ids)
   await waitFor(() => expect(notify).toHaveBeenCalledWith('유사 얼굴 11건 무시 완료'))
   expect(screen.queryByText('유사 얼굴 11건')).toBeNull()
+  vi.restoreAllMocks()
+})
+
+it('shows progress separately from registration and preserves the saved state on failure', () => {
+  const { rerender } = render(<ReIDProgress status={{ state: 'running', percent: 42, revision: 1 }} />)
+  expect(screen.getByRole('progressbar')).toHaveAttribute('value', '42')
+  rerender(<ReIDProgress status={{ state: 'error', percent: 0, revision: 1 }} />)
+  expect(screen.getByRole('status')).toHaveTextContent('등록은 저장됐지만 Re-ID에 실패했습니다.')
+  expect(screen.queryByRole('progressbar')).toBeNull()
+})
+
+it('renders a saved proposal immediately and replaces it without waiting for other tabs', async () => {
+  vi.spyOn(api, 'listPeople').mockImplementation(() => new Promise(() => {}))
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  const group = { cluster_id: 'old', representative_face_id: 1, representative_media_id: 1,
+    crop_url: '/crop', count: 2, face_ids: [1, 2], quality_score: 1, samples: [] }
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({ proposals: [{ ...group, count: 3, face_ids: [1, 2, 3] }] })
+  render(<PeopleAIView aiStatus={{ state: 'idle' } as AIWorkerStatus}
+    snapshot={{ current: { people: [], proposals: [group], reviewItems: [], subTab: 'proposals' } }}
+    aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+    storages={[]} onRefreshAI={vi.fn()} onOpenInstallProgress={vi.fn()}
+    onJumpToPerson={vi.fn()} onOpenPhoto={vi.fn()} onNotify={vi.fn()} />)
+  expect(screen.getByTitle('유사 얼굴 2건 전체 무시')).toBeEnabled()
+  expect(await screen.findByTitle('유사 얼굴 3건 전체 무시')).toBeEnabled()
+  vi.restoreAllMocks()
+})
+
+it('loads the selected proposal page size and resets the offset on a size change', async () => {
+  vi.spyOn(api, 'listPeople').mockResolvedValue({ people: [] })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  const request = vi.spyOn(api, 'getFaceProposals').mockResolvedValue({ proposals: [], total: 1117 })
+  render(<PeopleAIView aiStatus={{ state: 'idle' } as AIWorkerStatus}
+    aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+    storages={[]} onRefreshAI={vi.fn()} onOpenInstallProgress={vi.fn()}
+    onJumpToPerson={vi.fn()} onOpenPhoto={vi.fn()} onNotify={vi.fn()} />)
+  await screen.findByText('1 / 12')
+  expect(request).toHaveBeenCalledWith(0.56, 100, 0)
+  const select = screen.getByRole('combobox', { name: /페이지당 제안/ })
+  fireEvent.change(select, { target: { value: '500' } })
+  await screen.findByText('1 / 3')
+  fireEvent.click(screen.getByText('다음'))
+  await waitFor(() => expect(request).toHaveBeenLastCalledWith(0.56, 500, 500))
+  fireEvent.change(select, { target: { value: '1000' } })
+  await waitFor(() => expect(request).toHaveBeenLastCalledWith(0.56, 1000, 0))
+  expect(screen.getByText('이전')).toBeDisabled()
   vi.restoreAllMocks()
 })

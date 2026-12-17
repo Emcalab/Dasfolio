@@ -14,7 +14,8 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { faceQueue } from '../../../packages/shared/faceQueue'
+import { faceQueue, proposalPages, proposalSizes } from '../../../packages/shared/faceQueue'
+import { ReIDProgress } from './ReIDProgress'
 import { api, formatEta } from '../api'
 import type {
   AIReadiness,
@@ -26,7 +27,18 @@ import type {
   StorageItem,
 } from '../types'
 
+export interface PeopleSnapshot {
+  size?: number
+  page?: number
+  total?: number
+  people: PersonItem[]
+  proposals: FaceProposal[]
+  reviewItems: FaceReviewItem[]
+  subTab: SubTab
+}
+
 interface Props {
+  snapshot?: { current?: PeopleSnapshot }
   aiStatus: AIWorkerStatus
   aiReadiness: AIReadiness
   storages: StorageItem[]
@@ -39,7 +51,31 @@ interface Props {
 
 type SubTab = 'people' | 'proposals' | 'review' | 'engine'
 
+// Keep offscreen cards (especially the person selectors) out of the DOM.
+function ProposalBlock({ groups, renderCard }: {
+  groups: FaceProposal[]
+  renderCard: (group: FaceProposal) => React.ReactNode
+}) {
+  const root = useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = useState(typeof IntersectionObserver === 'undefined')
+  useEffect(() => {
+    const el = root.current
+    if (!el || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting),
+      { rootMargin: '900px' })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+  return (
+    <div ref={root} className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+      {groups.map((group) => visible ? renderCard(group) :
+        <div key={group.cluster_id} aria-hidden="true" className="h-[214px]" />)}
+    </div>
+  )
+}
+
 export function PeopleAIView({
+  snapshot,
   aiStatus,
   aiReadiness,
   storages,
@@ -49,11 +85,23 @@ export function PeopleAIView({
   onOpenPhoto,
   onNotify,
 }: Props) {
-  const [subTab, setSubTab] = useState<SubTab>('proposals')
-  const [people, setPeople] = useState<PersonItem[]>([])
-  const [proposals, setProposals] = useState<FaceProposal[]>([])
-  const [reviewItems, setReviewItems] = useState<FaceReviewItem[]>([])
+  const [subTab, setSubTab] = useState<SubTab>(snapshot?.current?.subTab ?? 'proposals')
+  const [people, setPeople] = useState<PersonItem[]>(snapshot?.current?.people ?? [])
+  const [proposals, setProposals] = useState<FaceProposal[]>(snapshot?.current?.proposals ?? [])
+  const [reviewItems, setReviewItems] = useState<FaceReviewItem[]>(snapshot?.current?.reviewItems ?? [])
   const [loading, setLoading] = useState(false)
+  const [size, setSize] = useState(snapshot?.current?.size ?? 100)
+  const [page, setPage] = useState(snapshot?.current?.page ?? 0)
+  const [total, setTotal] = useState(snapshot?.current?.total ?? proposals.length)
+  const pages = proposalPages(total, size)
+  function changePage(nextPage: number, nextSize = size) {
+    if (nextPage === page && nextSize === size) return
+    loadVersion.current++
+    setLoading(true)
+    setProposals([])
+    setPage(nextPage)
+    setSize(nextSize)
+  }
 
   const labelLock = useRef(false)
   const jobs = useSyncExternalStore(faceQueue.subscribe, faceQueue.getSnapshot)
@@ -87,44 +135,83 @@ export function PeopleAIView({
   const [scopeStorageId, setScopeStorageId] = useState<string>('')
   const [scopeYear, setScopeYear] = useState<string>('')
 
+  const [refreshing, setRefreshing] = useState(false)
+  const [paused, setPaused] = useState(false)
+  const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    if (snapshot) snapshot.current = { people, proposals, reviewItems, subTab, size, page, total }
+  }, [snapshot, people, proposals, reviewItems, subTab, size, page, total])
+
+  useEffect(() => () => {
+    loadVersion.current++
+    clearTimeout(retry.current)
+  }, [])
+
   async function loadAll() {
+    clearTimeout(retry.current)
     const version = ++loadVersion.current
+    const current = () => version === loadVersion.current && !faceQueue.getSnapshot().length
     setLoading(true)
+    let retries = 0
+    async function loadProposals() {
+      const result = await api.getFaceProposals(0.56, size, page * size)
+      if (!current()) return
+      const count = result.total ?? result.proposals.length
+      setTotal(count)
+      const last = proposalPages(count, size) - 1
+      if (page > last) {
+        changePage(last)
+        return
+      }
+      setProposals(result.proposals)
+      const deferred = !!result.paused || (!!result.refreshing && retries >= 10)
+      setPaused(deferred)
+      setRefreshing(!!result.refreshing && !deferred)
+      if (result.refreshing && !deferred) {
+        retries++
+        retry.current = setTimeout(() => {
+          if (current()) void loadProposals().catch(() => {
+            if (current()) {
+              setRefreshing(false)
+              onNotify('대표 얼굴 제안을 갱신하지 못했습니다.')
+            }
+          })
+        }, Math.min(retries * 1000, 5000))
+      }
+      return result
+    }
     try {
-      const [pRes, propRes, revRes] = await Promise.all([
-        api.listPeople(),
-        api.getFaceProposals(0.56),
-        api.getFaceReviewQueue(),
+      // Render each tab as soon as its response arrives.
+      const [peopleResult, proposalResult] = await Promise.all([
+        api.listPeople().then((result) => {
+          if (current()) setPeople(result.people)
+          return result
+        }),
+        loadProposals(),
+        api.getFaceReviewQueue().then(({ items }) => {
+          if (!current()) return
+          setReviewItems(items)
+          const valid = new Set(items.map((r) => r.face_id))
+          setSelectedReviewIds((prev) => new Set([...prev].filter((id) => valid.has(id))))
+        }),
       ])
-      if (version !== loadVersion.current || faceQueue.getSnapshot().length) return
-      setPeople(pRes.people)
-      setProposals(propRes.proposals)
-      setReviewItems(revRes.items)
-      setSelectedReviewIds((prev) => {
-        const valid = new Set(revRes.items.map((r) => r.face_id))
-        const next = new Set<number>()
-        prev.forEach((id) => {
-          if (valid.has(id)) next.add(id)
-        })
-        return next
-      })
-      if (pRes.people.length > 0 && propRes.proposals.length === 0 && subTab === 'proposals') {
-        setSubTab('people')
+      if (current() && peopleResult.people.length && proposalResult &&
+          !proposalResult.refreshing && !proposalResult.paused && !proposalResult.proposals.length) {
+        setSubTab((tab) => tab === 'proposals' ? 'people' : tab)
       }
     } catch {
-      onNotify('인물 목록을 새로 불러오지 못했습니다.')
+      if (current()) onNotify('인물 목록을 새로 불러오지 못했습니다.')
     } finally {
       if (version === loadVersion.current) setLoading(false)
     }
   }
 
-  // M3: Avoid re-running heavy 4,000-face clustering on every face count tick during active AI runs
   useEffect(() => {
-    if (queued || labelLock.current || aiStatus.state === 'running' || aiStatus.state === 'loading_models') {
-      return
-    }
-    loadAll()
-  }, [queued, aiStatus.state, aiStatus.named_people_count])
+    if (!queued && !labelLock.current) void loadAll()
+  }, [queued, size, page, aiStatus.state, aiStatus.named_people_count,
+    aiStatus.reid?.state === 'completed' ? aiStatus.reid.revision : 0])
+  const matching = aiStatus.reid?.state === 'queued' || aiStatus.reid?.state === 'running'
 
   const isRunning =
     aiStatus.state === 'running' ||
@@ -170,14 +257,14 @@ export function PeopleAIView({
       return
     }
     queueFace(faceId, 'label', async () => {
-      const res = await api.labelFace({
+      await api.labelFace({
         face_id: faceId,
         name: selectedPid ? undefined : typedName,
         person_id: selectedPid ? Number(selectedPid) : undefined,
         add_as_prototype: true,
-        run_reid_now: true,
+        background_reid: true,
       })
-      onNotify(`대표 얼굴 등록 및 Re-ID 완료 (자동 확정 ${res.reid?.auto_confirmed ?? 0} · 확인 필요 ${res.reid?.needs_review ?? 0})`)
+      onNotify('대표 얼굴을 등록했습니다. Re-ID는 백그라운드에서 진행됩니다.')
       setNameInputs((m) => ({ ...m, [faceId]: '' }))
       setLinkPersonIds((m) => ({ ...m, [faceId]: '' }))
     })
@@ -191,7 +278,7 @@ export function PeopleAIView({
     queueFace(faceId, action, async () => {
       await api.reviewFace(faceId, action, expectedPerson)
       onNotify({
-        confirm_as_prototype: '대표 얼굴로 추가하고 Re-ID를 보강했습니다.',
+        confirm_as_prototype: '대표 얼굴을 추가했습니다. Re-ID는 백그라운드에서 진행됩니다.',
         confirm: '인물 태그를 확정했습니다.',
         reject: '매칭을 해제했습니다.',
         ignore: '해당 얼굴을 무시 처리했습니다.',
@@ -214,7 +301,7 @@ export function PeopleAIView({
         action === 'confirm'
           ? `선택한 ${res.processed}건의 인물 태그를 일괄 확정했습니다.`
           : action === 'confirm_as_prototype'
-            ? `${res.processed}건을 대표 얼굴로 일괄 추가하고 Re-ID를 보강했습니다.`
+            ? `${res.processed}건을 대표 얼굴로 추가했습니다. Re-ID는 백그라운드에서 진행됩니다.`
             : action === 'reject'
               ? `${res.processed}건의 매칭을 일괄 해제했습니다.`
               : `${res.processed}건을 일괄 무시 처리했습니다.`,
@@ -265,6 +352,113 @@ export function PeopleAIView({
       ? Math.round((aiStatus.scene_done_count / aiStatus.total_eligible) * 1000) / 10
       : 0
 
+  function renderProposal(prop: FaceProposal) {
+    const fid = prop.representative_face_id
+    const job = jobs.find((j) => j.id === fid)
+    const pending = !!job || operation !== null
+    const waiting = job && jobs[0] !== job
+    const proposalPoolIds =
+      prop.media_ids && prop.media_ids.length > 0
+        ? prop.media_ids
+        : Array.from(
+            new Set([prop.representative_media_id, ...prop.samples.map((s) => s.media_id)]),
+          )
+    return (
+      <div
+        key={prop.cluster_id}
+        className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-4 space-y-3"
+      >
+        <div className="flex items-start gap-3">
+          <img loading="lazy" decoding="async"
+            src={prop.crop_url}
+            alt="대표 얼굴"
+            onClick={() => onOpenPhoto(prop.representative_media_id, proposalPoolIds)}
+            className="w-16 h-16 rounded-full object-cover bg-[#111113] border border-white/[0.12] cursor-pointer hover:opacity-90 transition shrink-0"
+          />
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#F5F5F7]">
+                유사 얼굴 {prop.count}건
+              </span>
+              <span className="text-[11px] text-[#636366] tabular-nums">
+                품질 {(prop.quality_score * 100).toFixed(0)}
+              </span>
+            </div>
+            <div className="flex gap-1 overflow-x-auto">
+              {prop.samples.slice(1, 6).map((s) => (
+                <img loading="lazy" decoding="async"
+                  key={s.face_id}
+                  src={s.crop_url}
+                  alt="샘플"
+                  onClick={() => onOpenPhoto(s.media_id, proposalPoolIds)}
+                  className="w-7 h-7 rounded-full object-cover bg-[#111113] cursor-pointer opacity-80 hover:opacity-100"
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <input
+            disabled={pending}
+            value={nameInputs[fid] || ''}
+            onChange={(e) => {
+              setNameInputs((m) => ({ ...m, [fid]: e.target.value }))
+              if (e.target.value) setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
+            }}
+            onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && handleLabelProposal(prop)}
+            placeholder="인물 이름 입력"
+            className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366]"
+          />
+          {people.length > 0 && (
+            <select
+              disabled={pending}
+              value={linkPersonIds[fid] || ''}
+              onChange={(e) => {
+                setLinkPersonIds((m) => ({ ...m, [fid]: e.target.value }))
+                if (e.target.value) setNameInputs((m) => ({ ...m, [fid]: '' }))
+              }}
+              className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
+            >
+              <option value="">또는 기존 인물 대표 얼굴로 추가...</option>
+              {people.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} (대표 {p.prototype_count})
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="flex gap-1.5">
+            <button
+              disabled={pending}
+              aria-busy={job?.action === 'label'}
+              onClick={() => handleLabelProposal(prop)}
+              className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs font-medium"
+            >
+              {job?.action === 'label' ? (
+                <><Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> {waiting ? '대기 중' : '처리 중…'}</>
+              ) : (
+                <><Check className="w-3.5 h-3.5" /> 지정 & Re-ID</>
+              )}
+            </button>
+            <button
+              disabled={pending}
+              onClick={() => queueFace(fid, 'ignore', async () => {
+                const { processed, skipped } = await api.ignoreFaceProposal(prop.face_ids)
+                onNotify(`유사 얼굴 ${processed}건 무시 완료` +
+                  (skipped ? ` · 상태가 바뀐 ${skipped}건 제외` : ''))
+              })}
+              className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[#98989D] hover:text-white text-xs"
+              title={`유사 얼굴 ${prop.count}건 전체 무시`}
+            >
+              {job?.action === 'ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="max-w-6xl mx-auto w-full px-7 py-6 pb-20 space-y-6">
       {/* Quiet Header */}
@@ -292,6 +486,7 @@ export function PeopleAIView({
             <>
               {aiStatus.state === 'paused' && (
                 <button
+                  disabled={matching}
                   onClick={() => api.resumeAI().then(onRefreshAI)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium"
                 >
@@ -300,7 +495,7 @@ export function PeopleAIView({
                 </button>
               )}
               <button
-                disabled={!canRunSelectedMode}
+                disabled={!canRunSelectedMode || matching}
                 title={
                   canRunSelectedMode
                     ? 'AI 분석 시작'
@@ -326,7 +521,7 @@ export function PeopleAIView({
             </>
           )}
           <button
-            disabled={labeling || !aiReadiness.face.ready || aiReadiness.any_busy}
+            disabled={labeling || matching || !aiReadiness.face.ready || aiReadiness.any_busy}
             onClick={() => runOperation('reid', async () => {
               const res = await api.runReID()
               onNotify(
@@ -371,6 +566,7 @@ export function PeopleAIView({
         </div>
       </header>
 
+      <ReIDProgress status={aiStatus.reid} />
       {/* Live Progress Strip */}
       {isRunning && (
         <div className="rounded-xl border border-white/[0.08] bg-[#1B1B1F] p-3.5 space-y-2 text-xs">
@@ -397,7 +593,7 @@ export function PeopleAIView({
       <div className="inline-flex items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
         {(
           [
-            ['proposals', `대표 얼굴 제안 (${proposals.length})`],
+            ['proposals', `대표 얼굴 제안 (${total.toLocaleString()})`],
             ['people', `등록된 인물 (${people.length})`],
             ['review', `확인 필요 (${reviewItems.length})`],
             ['engine', '분석 범위 · 제어'],
@@ -420,118 +616,33 @@ export function PeopleAIView({
       {/* Proposals */}
       {subTab === 'proposals' && (
         <section>
-          {proposals.length === 0 ? (
+          <div className="mb-3 flex flex-wrap items-center gap-3 text-xs text-[#B9B9C0]">
+            <label className="flex items-center gap-2">페이지당 제안
+              <select className="rounded-lg bg-white/10 px-2 py-1.5 text-white"
+                disabled={operation !== null} value={size} onChange={(event) => changePage(0, Number(event.target.value))}>
+                {proposalSizes.map((n) => <option key={n} value={n}>{n.toLocaleString()}개</option>)}
+              </select>
+            </label>
+            <span>현재 제안 {total.toLocaleString()}개</span>
+            <button className="ml-auto disabled:opacity-40" disabled={operation !== null || !page}
+              onClick={() => changePage(page - 1)}>이전</button>
+            <span className="tabular-nums">{page + 1} / {pages}</span>
+            <button className="disabled:opacity-40" disabled={operation !== null || page + 1 >= pages}
+              onClick={() => changePage(page + 1)}>다음</button>
+          </div>
+          {loading && !proposals.length && <div role="status" className="text-xs">제안 불러오는 중…</div>}
+          {refreshing && <div role="status" className="mb-2 text-xs text-[#98989D]">대표 얼굴 제안 갱신 중…</div>}
+          {paused && <button className="text-xs text-[#0A84FF]" onClick={loadAll}>제안 갱신 대기 중 · 다시 확인</button>}
+          {proposals.length === 0 && (loading || refreshing || paused) ? null : proposals.length === 0 ? (
             <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-xs text-[#636366]">
               제안할 미분류 대표 얼굴이 없습니다. 상단의 「AI 분석 시작」으로 얼굴 임베딩을 먼저 추출해 주세요.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-              {proposals.map((prop) => {
-                const fid = prop.representative_face_id
-                const job = jobs.find((j) => j.id === fid)
-                const pending = !!job || operation !== null
-                const waiting = job && jobs[0] !== job
-                const proposalPoolIds =
-                  prop.media_ids && prop.media_ids.length > 0
-                    ? prop.media_ids
-                    : Array.from(
-                        new Set([prop.representative_media_id, ...prop.samples.map((s) => s.media_id)]),
-                      )
-                return (
-                  <div
-                    key={prop.cluster_id}
-                    className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-4 space-y-3"
-                  >
-                    <div className="flex items-start gap-3">
-                      <img
-                        src={prop.crop_url}
-                        alt="대표 얼굴"
-                        onClick={() => onOpenPhoto(prop.representative_media_id, proposalPoolIds)}
-                        className="w-16 h-16 rounded-full object-cover bg-[#111113] border border-white/[0.12] cursor-pointer hover:opacity-90 transition shrink-0"
-                      />
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-semibold text-[#F5F5F7]">
-                            유사 얼굴 {prop.count}건
-                          </span>
-                          <span className="text-[11px] text-[#636366] tabular-nums">
-                            품질 {(prop.quality_score * 100).toFixed(0)}
-                          </span>
-                        </div>
-                        <div className="flex gap-1 overflow-x-auto">
-                          {prop.samples.slice(1, 6).map((s) => (
-                            <img
-                              key={s.face_id}
-                              src={s.crop_url}
-                              alt="샘플"
-                              onClick={() => onOpenPhoto(s.media_id, proposalPoolIds)}
-                              className="w-7 h-7 rounded-full object-cover bg-[#111113] cursor-pointer opacity-80 hover:opacity-100"
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="space-y-2">
-                      <input
-                        disabled={pending}
-                        value={nameInputs[fid] || ''}
-                        onChange={(e) => {
-                          setNameInputs((m) => ({ ...m, [fid]: e.target.value }))
-                          if (e.target.value) setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
-                        }}
-                        onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && handleLabelProposal(prop)}
-                        placeholder="인물 이름 입력"
-                        className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366]"
-                      />
-                      {people.length > 0 && (
-                        <select
-                          disabled={pending}
-                          value={linkPersonIds[fid] || ''}
-                          onChange={(e) => {
-                            setLinkPersonIds((m) => ({ ...m, [fid]: e.target.value }))
-                            if (e.target.value) setNameInputs((m) => ({ ...m, [fid]: '' }))
-                          }}
-                          className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
-                        >
-                          <option value="">또는 기존 인물 대표 얼굴로 추가...</option>
-                          {people.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name} (대표 {p.prototype_count})
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      <div className="flex gap-1.5">
-                        <button
-                          disabled={pending}
-                          aria-busy={job?.action === 'label'}
-                          onClick={() => handleLabelProposal(prop)}
-                          className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs font-medium"
-                        >
-                          {job?.action === 'label' ? (
-                            <><Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> {waiting ? '대기 중' : '처리 중…'}</>
-                          ) : (
-                            <><Check className="w-3.5 h-3.5" /> 지정 & Re-ID</>
-                          )}
-                        </button>
-                        <button
-                          disabled={pending}
-                          onClick={() => queueFace(fid, 'ignore', async () => {
-                            const { processed, skipped } = await api.ignoreFaceProposal(prop.face_ids)
-                            onNotify(`유사 얼굴 ${processed}건 무시 완료` +
-                              (skipped ? ` · 상태가 바뀐 ${skipped}건 제외` : ''))
-                          })}
-                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[#98989D] hover:text-white text-xs"
-                          title={`유사 얼굴 ${prop.count}건 전체 무시`}
-                        >
-                          {job?.action === 'ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
+            <div className="space-y-3.5">
+              {Array.from({ length: Math.ceil(proposals.length / 12) }, (_, block) => (
+                <ProposalBlock key={block} groups={proposals.slice(block * 12, block * 12 + 12)}
+                  renderCard={renderProposal} />
+              ))}
             </div>
           )}
         </section>
@@ -592,7 +703,7 @@ export function PeopleAIView({
                     className="w-28 h-28 rounded-full overflow-hidden bg-[#1C1C20] border border-white/[0.1] group-hover:border-[#0A84FF] cursor-pointer transition"
                   >
                     {p.crop_url ? (
-                      <img src={p.crop_url} alt={p.name} className="w-full h-full object-cover" />
+                      <img loading="lazy" decoding="async" src={p.crop_url} alt={p.name} className="w-full h-full object-cover" />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-[#636366]">
                         <Users className="w-8 h-8" />
@@ -761,7 +872,7 @@ export function PeopleAIView({
                           }}
                           className="accent-[#0A84FF] w-4 h-4 shrink-0 cursor-pointer"
                         />
-                        <img
+                        <img loading="lazy" decoding="async"
                           src={it.face_crop_url}
                           alt="후보 얼굴"
                           onClick={() => onOpenPhoto(it.media_id, reviewPoolIds)}
@@ -769,7 +880,7 @@ export function PeopleAIView({
                         />
                         <span className="text-[#636366] text-xs">≈</span>
                         {it.person_crop_url && (
-                          <img
+                          <img loading="lazy" decoding="async"
                             src={it.person_crop_url}
                             alt={it.person_name}
                             className="w-12 h-12 rounded-full object-cover bg-[#111113] border border-white/[0.08] shrink-0"

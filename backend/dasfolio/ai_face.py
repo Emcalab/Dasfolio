@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .db import Database, utcnow_iso
+from .face_directory import CANDIDATE_LIMIT, MOBILE_VISIBLE
 
 
 @dataclass
@@ -322,16 +323,18 @@ def build_representative_face_proposals(
     db: Database,
     sim_threshold: float = 0.56,
     max_proposals: int = 40,
+    *, mobile: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Cluster unassigned high-quality faces using vectorized cosine similarity graph
     and propose the best representative face for each cluster, sorted by cluster size.
     """
     with db.read() as conn:
+        visible = MOBILE_VISIBLE if mobile else "m.is_missing = 0 AND m.hidden = 0"
         raw_rows = [
             dict(r)
             for r in conn.execute(
-                """
+                f"""
                 SELECT f.id, f.media_id, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
                        f.det_score, f.blur_score, f.pose_yaw, f.quality_pass, f.embedding_blob,
                        m.filename, m.file_size, m.captured_at
@@ -340,9 +343,9 @@ def build_representative_face_proposals(
                 WHERE f.match_state = 'unassigned'
                   AND f.person_id IS NULL
                   AND f.embedding_blob IS NOT NULL
-                  AND m.is_missing = 0 AND m.hidden = 0
-                ORDER BY f.quality_pass DESC, f.det_score DESC
-                LIMIT 4000
+                  AND {visible}
+                ORDER BY f.quality_pass DESC, f.det_score DESC, f.id
+                LIMIT {CANDIDATE_LIMIT}
                 """
             ).fetchall()
         ]
@@ -485,6 +488,18 @@ def run_high_precision_reid(
     margin_threshold: float = 0.08,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, int]:
+    # Serialize background and manual passes without blocking registration writes.
+    with db.reid_lock:
+        return _match_faces(db, auto_threshold, review_threshold, margin_threshold, on_progress)
+
+
+def _match_faces(
+    db: Database,
+    auto_threshold: float = 0.65,
+    review_threshold: float = 0.45,
+    margin_threshold: float = 0.08,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, int]:
     """
     High-precision Multi-Prototype Face Re-ID:
     1) Uses all registered representative prototypes per person (0.72 * max_proto + 0.28 * centroid)
@@ -577,39 +592,42 @@ def run_high_precision_reid(
         on_progress(0, total_faces, "인물 Re-ID 유사도 계산 중...")
 
     scored: list[dict[str, Any]] = []
-    for idx, f in enumerate(target_faces, start=1):
-        if on_progress is not None and (idx % 2000 == 0 or idx == total_faces):
-            on_progress(idx, total_faces, "인물 Re-ID 유사도 계산 중...")
-        e = blob_to_embedding(f["embedding_blob"])
-        en = float(np.linalg.norm(e))
-        if en > 1e-8:
-            e = e / en
+    # Group prototype columns by person, then reduce each group in one pass.
+    prototypes = np.concatenate([proto_mats[pid] for pid in active_pids])
+    centers = np.stack([centroids[pid] for pid in active_pids])
+    starts = np.cumsum([0] + [len(proto_mats[pid]) for pid in active_pids[:-1]])
+    batch_size = max(1, min(2048, 2_000_000 // len(prototypes)))
+    for start in range(0, total_faces, batch_size):
+        chunk = target_faces[start:start + batch_size]
+        vectors = np.stack([np.frombuffer(f["embedding_blob"], dtype=np.float32) for f in chunk])
+        vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-8)
+        best = np.maximum.reduceat(vectors @ prototypes.T, starts, axis=1)
+        scores = 0.72 * best.astype(np.float64) + 0.28 * (vectors @ centers.T).astype(np.float64)
+        winners = np.argmax(scores, axis=1)
+        indices = np.arange(len(chunk))
+        first = scores[indices, winners]
+        scores[indices, winners] = -np.inf
+        margins = first - scores.max(axis=1) if len(active_pids) > 1 else np.ones(len(chunk))
+        for idx, f in enumerate(chunk):
+            top1_pid = active_pids[winners[idx]]
+            top1_score = float(first[idx])
+            margin = float(margins[idx])
+            scored.append(
+                {
+                    "face_id": int(f["id"]),
+                    "media_id": int(f["media_id"]),
+                    "prior": (f["person_id"], f["match_state"], f["match_score"], f["margin_score"]),
+                    "quality_pass": bool(f["quality_pass"]),
+                    "top1_pid": top1_pid,
+                    "top1_score": round(top1_score, 4),
+                    "margin": round(margin, 4),
+                    "final_state": "unassigned",
+                    "final_pid": None,
+                }
+            )
 
-        person_scores: list[tuple[float, int]] = []
-        for pid in active_pids:
-            max_proto = float(np.max(proto_mats[pid] @ e))
-            cent_sim = float(centroids[pid] @ e)
-            combined = 0.72 * max_proto + 0.28 * cent_sim
-            person_scores.append((combined, pid))
-
-        person_scores.sort(key=lambda x: x[0], reverse=True)
-        top1_score, top1_pid = person_scores[0]
-        top2_score = person_scores[1][0] if len(person_scores) > 1 else 0.0
-        margin = top1_score - top2_score if len(person_scores) > 1 else 1.0
-
-        scored.append(
-            {
-                "face_id": int(f["id"]),
-                "media_id": int(f["media_id"]),
-                "prior": (f["person_id"], f["match_state"], f["match_score"], f["margin_score"]),
-                "quality_pass": bool(f["quality_pass"]),
-                "top1_pid": top1_pid,
-                "top1_score": round(top1_score, 4),
-                "margin": round(margin, 4),
-                "final_state": "unassigned",
-                "final_pid": None,
-            }
-        )
+        if on_progress is not None:
+            on_progress(start + len(chunk), total_faces, "인물 Re-ID 유사도 계산 중...")
 
     # Apply 3-tier threshold + same-photo mutual exclusion
     # Sort highest score first so strongest match in a photo claims the person first
@@ -670,6 +688,11 @@ def run_high_precision_reid(
             SET person_id = ?, match_state = ?, match_score = ?, margin_score = ?
             WHERE id = ? AND person_id IS ? AND match_state = ?
               AND match_score IS ? AND margin_score IS ?
+              AND (? IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM face_detections AS locked
+                  WHERE locked.media_id = ? AND locked.person_id = ?
+                    AND locked.match_state = 'user_confirmed'
+              ))
             """,
             [
                 (
@@ -679,6 +702,7 @@ def run_high_precision_reid(
                     it["margin"],
                     it["face_id"],
                     *it["prior"],
+                    it["final_pid"], it["media_id"], it["final_pid"],
                 )
                 for it in changed
             ],

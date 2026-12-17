@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import Counter
@@ -83,6 +84,80 @@ def _bbox_iou(
     return inter / union if union > 1e-9 else 0.0
 
 
+class ReIDQueue:
+    """One background pass per burst. New saves during a pass request one follow-up."""
+
+    def __init__(self, broadcaster: EventBroadcaster):
+        self._events = broadcaster
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._requested = 0
+        self._status = {"state": "idle", "percent": 0, "revision": 0}
+
+    def status(self):
+        with self._lock:
+            return self._status.copy()
+
+    def _publish(self, state, percent, revision):
+        self._status = dict(state=state, percent=percent, revision=revision)
+        self._events.publish("reid_status", self._status.copy())
+
+    def enqueue(self, db, analysis):
+        with self._lock:
+            self._requested += 1
+            if self._thread is None:
+                self._publish("queued", 0, self._requested)
+                self._thread = threading.Thread(target=self._drain, args=(db, analysis),
+                                                name="dasfolio-reid", daemon=True)
+                self._thread.start()
+            return self._requested
+
+    def active(self):
+        with self._lock:
+            return self._thread is not None
+
+    def wait(self, timeout):
+        with self._lock:
+            thread = self._thread
+        if thread:
+            thread.join(timeout)
+        return not self.active()
+
+    def _drain(self, db, analysis):
+        if analysis is not None:
+            analysis.join()
+        while True:
+            time.sleep(0.45)
+            with self._lock:
+                revision = self._requested
+                self._publish("running", 0, revision)
+
+            def progress(done, total, label):
+                percent = min(99, int(100 * done / max(total, 1)))
+                with self._lock:
+                    if percent != self._status["percent"]:
+                        self._publish("running", percent, revision)
+
+            try:
+                settings = db.get_runtime_settings()
+                run_high_precision_reid(
+                    db, auto_threshold=settings.face_reid_auto_threshold,
+                    review_threshold=settings.face_reid_review_threshold,
+                    margin_threshold=settings.face_reid_margin_threshold,
+                    on_progress=progress,
+                )
+                result = "completed"
+            except Exception:
+                logging.getLogger(__name__).exception("Background face matching failed")
+                result = "error"
+            with self._lock:
+                if revision == self._requested:
+                    self._thread = None
+                    self._publish(result, 100 if result == "completed" else 0, revision)
+                    return
+                self._publish("queued", 0, self._requested)
+
+
 class ResumableAIWorker:
     """Decoupled background worker for Apple Silicon Face Re-ID & SigLIP 2 analysis."""
 
@@ -101,11 +176,13 @@ class ResumableAIWorker:
         self._status = AIWorkerStatus()
         self._last_scope: dict[str, Any] = {}
         self._generation: int = 0
+        self.reid = ReIDQueue(broadcaster)
         self._last_totals_ts: float = 0.0
         self._refresh_totals()
 
     def update_dependencies(self, db: Database, bootstrap: BootstrapConfig) -> None:
         with self._lock:
+            self.reid = ReIDQueue(self.broadcaster)
             self._generation += 1
             self.db = db
             self.bootstrap = bootstrap
@@ -114,20 +191,31 @@ class ResumableAIWorker:
 
     def stop_and_wait(self, timeout: float = 10.0) -> bool:
         """Request pause and block until background AI thread actually exits (returns True if stopped)."""
+        deadline = time.monotonic() + timeout
         with self._lock:
             thread = self._thread
-            if thread is None or not thread.is_alive():
-                return True
-            self._pause_event.set()
-            self._status.state = "pausing"
-            self._status.stage_label = "AI 작업 안전 정지 대기 중..."
-            self._emit()
-        thread.join(timeout=timeout)
-        return not thread.is_alive()
+            queue = self.reid
+            if thread and thread.is_alive():
+                self._pause_event.set()
+                self._status.state = "pausing"
+                self._status.stage_label = "AI 작업 안전 정지 대기 중..."
+                self._emit()
+        # A progress callback may need the worker lock while draining.
+        if thread and thread.is_alive():
+            thread.join(max(0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
+        return queue.wait(max(0, deadline - time.monotonic()))
+
+    def queue_reid(self, db):
+        with self._lock:
+            if db is not self.db:
+                raise RuntimeError("Catalog changed during face registration")
+            return self.reid.enqueue(db, self._thread)
 
     def is_running(self) -> bool:
         with self._lock:
-            return (self._thread is not None and self._thread.is_alive()) or self._status.state in (
+            return self.reid.active() or (self._thread is not None and self._thread.is_alive()) or self._status.state in (
                 "running",
                 "loading_models",
                 "pausing",
@@ -197,6 +285,7 @@ class ResumableAIWorker:
         with self._lock:
             self._refresh_totals()
             out = self._status.to_dict()
+            out["reid"] = self.reid.status()
             out["hardware"] = {
                 "face": get_face_runtime_info(),
                 "scene": get_scene_runtime_info(),
@@ -312,6 +401,8 @@ class ResumableAIWorker:
 
     def pause(self) -> dict[str, Any]:
         with self._lock:
+            if self.reid.active() and not (self._thread and self._thread.is_alive()):
+                return self.get_status()
             if not self.is_running():
                 if self._status.state not in ("paused", "completed"):
                     self._status.state = "paused"
