@@ -20,6 +20,7 @@ export interface StorageItem {
   root_abs_path: string
   preview_cache_dir: string | null
   thumb_location: 'local' | 'das'
+  mobile_backup_base_rel_path?: string | null
   exclude_patterns: string[]
   status: 'online' | 'offline'
   auto_sync_enabled: number
@@ -57,6 +58,53 @@ export interface IndexerStatus {
   last_completed_at: string | null
   total_library_items: number
   total_failed_items: number
+}
+
+export interface MobileBackupActiveUpload {
+  upload_id: string
+  device_id: string
+  device_name?: string | null
+  storage_id: number
+  storage_name: string
+  target_subdir: string
+  filename: string
+  file_size: number
+  accepted_offset: number
+  percent: number
+  phase: 'reserved' | 'receiving' | 'publishing'
+  updated_at: string
+}
+
+export interface MobileBackupLogEntry {
+  id: number
+  at: string
+  event:
+    | 'upload_started'
+    | 'upload_resumed'
+    | 'uploaded'
+    | 'dedup_skipped'
+    | 'aborted'
+    | 'folder_created'
+    | string
+  device_id?: string | null
+  device_name?: string | null
+  storage_id?: number | null
+  storage_name?: string | null
+  filename?: string | null
+  rel_path?: string | null
+  file_size?: number | null
+  detail?: string | null
+}
+
+export interface MobileBackupActivity {
+  active_count: number
+  active_uploads: MobileBackupActiveUpload[]
+  sha_backfill: {
+    hashed_files: number
+    total_files: number
+    percent: number
+  }
+  recent_logs: MobileBackupLogEntry[]
 }
 
 export interface MediaItem {
@@ -298,11 +346,12 @@ export interface MediaFilter {
   q?: string
   storage_id?: number
   dir_path?: string
-  media_type?: 'photo' | 'raw' | 'video'
+  media_type?: string
   raw_ext?: string
   raw_pair_filter?: 'paired' | 'raw_only'
   stack_pairs?: boolean
   tag_ids?: number[]
+  tag_match?: 'and' | 'or'
   album_id?: number
   person_id?: number
   place_country?: string
@@ -324,6 +373,7 @@ export interface MediaFilter {
 }
 
 export interface Album {
+  rules?: { id: number; filter: MediaFilter; recursive: boolean }[]
   id: number
   name: string
   description: string
@@ -464,6 +514,7 @@ export interface SettingsPayload {
     preview_cache_max_gb: number
     auto_backup_to_das: boolean
     backup_keep_count: number
+    album_scan_hours?: number
     on_das_connect: 'auto_sync' | 'notify_only' | 'manual'
     indexer_workers: number
     indexer_batch_size: number

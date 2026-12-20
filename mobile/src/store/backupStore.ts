@@ -1,0 +1,287 @@
+import { create } from 'zustand'
+import type {
+  MobileBackupTargetsPayload,
+  MobileMediaItem,
+} from '@contracts/types'
+import { mobileApi } from '@/api/client'
+import type { StoredSessionMeta } from '@/security/secureStorage'
+import {
+  type BackupEngineProgress,
+  INITIAL_ENGINE_PROGRESS,
+  type LibraryPermissionState,
+  checkWifiSafe,
+  mobileBackupEngine,
+} from '@/backup/backupEngine'
+import type {
+  LedgerResourceRow,
+  LedgerSummaryCounts,
+} from '@/backup/backupLedger'
+import {
+  type BackupScopeKey,
+  DEFAULT_DEVICE_BACKUP_PREFS,
+  type DeviceBackupPrefs,
+  buildBackupScopeFromMeta,
+  clearAllDeviceBackupPrefs,
+  isTargetSubdirUnderBase,
+  loadDeviceBackupPrefs,
+  saveDeviceBackupPrefs,
+  serializeBackupScope,
+} from '@/backup/backupPrefs'
+
+export {
+  type BackupUiSummary,
+  type BackupUiTone,
+  deriveBackupUiSummary,
+} from '@/backup/backupPolicy'
+
+const EMPTY_COUNTS: LedgerSummaryCounts = {
+  totalLocal: 0,
+  backedUp: 0,
+  uploaded: 0,
+  verifiedExisting: 0,
+  pendingUpload: 0,
+  verificationPending: 0,
+  icloudOnly: 0,
+  failed: 0,
+}
+
+interface BackupStoreState {
+  scopeKey: BackupScopeKey | null
+  scopeSerialized: string | null
+  prefs: DeviceBackupPrefs
+  permission: LibraryPermissionState
+  isWifi: boolean
+  targets: MobileBackupTargetsPayload | null
+  counts: LedgerSummaryCounts
+  progress: BackupEngineProgress
+  attentionItems: LedgerResourceRow[]
+
+  hydrateForSession: (meta: StoredSessionMeta | null) => Promise<void>
+  refreshNetworkAndPermission: () => Promise<void>
+  requestPhotoPermission: () => Promise<LibraryPermissionState>
+  refreshTargets: () => Promise<MobileBackupTargetsPayload | null>
+  updateBackupPrefs: (patch: Partial<DeviceBackupPrefs>) => Promise<void>
+  triggerSyncNow: () => Promise<void>
+  abortCurrentSync: () => Promise<void>
+  triggerBadgeScan: () => Promise<void>
+  syncPresenceOnly: () => Promise<void>
+  retryPendingOrFailed: (states: Array<'failed' | 'verification_pending' | 'icloud_only'>) => Promise<void>
+  loadAttentionItems: () => Promise<void>
+  resolvePageBadges: (items: MobileMediaItem[]) => Promise<void>
+  resolveDetailBadge: (item: MobileMediaItem) => Promise<void>
+  abortAndResetSession: (opts?: { wipeDb?: boolean; wipePrefs?: boolean }) => Promise<void>
+}
+
+// Monotonic session generation counter prevents stale hydrateForSession/refreshTargets from resurrecting a logged-out session
+let sessionGen = 0
+
+export const useBackupStore = create<BackupStoreState>((set, get) => {
+  mobileBackupEngine.setListeners({
+    onProgress: (progress) => set({ progress }),
+    onCounts: (counts) => set({ counts }),
+    onWifiBlocked: () => set({ isWifi: false }),
+  })
+
+  return {
+    scopeKey: null,
+    scopeSerialized: null,
+    prefs: { ...DEFAULT_DEVICE_BACKUP_PREFS },
+    permission: 'unknown',
+    isWifi: false,
+    targets: null,
+    counts: { ...EMPTY_COUNTS },
+    progress: { ...INITIAL_ENGINE_PROGRESS },
+    attentionItems: [],
+
+    hydrateForSession: async (meta) => {
+      const myGen = ++sessionGen
+      if (!meta || meta.preset !== 'owner') {
+        await get().abortAndResetSession({ wipeDb: false, wipePrefs: false })
+        return
+      }
+      const nextScope = buildBackupScopeFromMeta(meta)
+      const nextSer = serializeBackupScope(nextScope)
+      const prevSer = get().scopeSerialized
+      if (prevSer && prevSer !== nextSer) {
+        await mobileBackupEngine.teardownAndWipe(true)
+        if (myGen !== sessionGen) return
+      }
+      const prefs = await loadDeviceBackupPrefs(nextScope)
+      if (myGen !== sessionGen) return
+      await mobileBackupEngine.openForScope(nextScope)
+      if (myGen !== sessionGen) {
+        await mobileBackupEngine.teardownAndWipe(false)
+        return
+      }
+      const [permission, wifi] = await Promise.all([
+        mobileBackupEngine.checkLibraryPermission(),
+        checkWifiSafe(),
+      ])
+      if (myGen !== sessionGen) return
+      set({
+        scopeKey: nextScope,
+        scopeSerialized: nextSer,
+        prefs,
+        permission,
+        isWifi: wifi,
+      })
+      void get().refreshTargets()
+      void get().syncPresenceOnly()
+      // Auto-start backup on cold app launch when auto-backup is enabled and configured
+      if (
+        prefs.enabled &&
+        prefs.storageId &&
+        prefs.targetSubdir.trim() &&
+        permission !== 'denied' &&
+        (!prefs.wifiOnly || wifi)
+      ) {
+        void get().triggerSyncNow()
+      }
+    },
+
+    refreshNetworkAndPermission: async () => {
+      const myGen = sessionGen
+      const [permission, wifi] = await Promise.all([
+        mobileBackupEngine.checkLibraryPermission(),
+        checkWifiSafe(),
+      ])
+      if (myGen !== sessionGen) return
+      set({ permission, isWifi: wifi })
+    },
+
+    requestPhotoPermission: async () => {
+      const permission = await mobileBackupEngine.requestLibraryPermission()
+      set({ permission })
+      return permission
+    },
+
+    refreshTargets: async () => {
+      const myGen = sessionGen
+      if (!get().scopeKey) return null
+      try {
+        const targets = await mobileApi.getBackupTargets()
+        if (myGen !== sessionGen) return null
+        set({ targets })
+        return targets
+      } catch {
+        return null
+      }
+    },
+
+    updateBackupPrefs: async (patch) => {
+      const scope = get().scopeKey
+      if (!scope) return
+      const prev = get().prefs
+      const next: DeviceBackupPrefs = { ...prev, ...patch }
+      await saveDeviceBackupPrefs(scope, next)
+      set({ prefs: next })
+      const shouldAbort =
+        (prev.enabled && !next.enabled) ||
+        (!prev.wifiOnly && next.wifiOnly) ||
+        prev.storageId !== next.storageId ||
+        prev.targetSubdir !== next.targetSubdir
+      if (shouldAbort) {
+        await mobileBackupEngine.abortCurrentRun()
+      }
+    },
+
+    triggerSyncNow: async () => {
+      const myGen = sessionGen
+      const { scopeKey, prefs, targets } = get()
+      if (!scopeKey || !prefs.enabled) return
+      await get().refreshNetworkAndPermission()
+      if (myGen !== sessionGen) return
+      // Enforce Wi-Fi guard BEFORE touching network for refreshTargets()
+      if (get().prefs.wifiOnly && !get().isWifi) return
+      const freshTargets = (await get().refreshTargets()) ?? targets
+      if (myGen !== sessionGen) return
+      await mobileBackupEngine.run({
+        scope: scopeKey,
+        prefs: get().prefs,
+        targets: freshTargets,
+        mode: 'backup',
+      })
+    },
+
+    abortCurrentSync: async () => {
+      await mobileBackupEngine.abortCurrentRun()
+    },
+
+    triggerBadgeScan: async () => {
+      const myGen = sessionGen
+      const { scopeKey, prefs, targets } = get()
+      if (!scopeKey || !prefs.showBackedUpBadge) return
+      await get().refreshNetworkAndPermission()
+      if (myGen !== sessionGen || get().permission === 'denied') return
+      await mobileBackupEngine.run({
+        scope: scopeKey,
+        prefs: get().prefs,
+        targets,
+        mode: 'badge_only',
+      })
+    },
+
+    syncPresenceOnly: async () => {
+      if (!get().scopeKey) return
+      try {
+        await mobileBackupEngine.syncPresenceCursor()
+      } catch {
+        // offline or transient
+      }
+    },
+
+    retryPendingOrFailed: async (states) => {
+      const { scopeKey, prefs } = get()
+      if (!scopeKey) return
+      await mobileBackupEngine.ledger.resetRetryableStates(states)
+      await get().loadAttentionItems()
+      if (prefs.enabled) {
+        await get().triggerSyncNow()
+      } else {
+        await get().triggerBadgeScan()
+      }
+    },
+
+    loadAttentionItems: async () => {
+      if (!get().scopeKey) {
+        set({ attentionItems: [] })
+        return
+      }
+      try {
+        const items = await mobileBackupEngine.ledger.listAttentionItems(100)
+        set({ attentionItems: items })
+      } catch {
+        set({ attentionItems: [] })
+      }
+    },
+
+    resolvePageBadges: async (items) => {
+      if (!get().scopeKey || !get().prefs.showBackedUpBadge) return
+      await mobileBackupEngine.resolvePageBadges(items)
+    },
+
+    resolveDetailBadge: async (item) => {
+      if (!get().scopeKey || !get().prefs.showBackedUpBadge) return
+      await mobileBackupEngine.resolveDetailBadge(item)
+    },
+
+    abortAndResetSession: async (opts) => {
+      sessionGen += 1
+      const wipeDb = opts?.wipeDb ?? false
+      const wipePrefs = opts?.wipePrefs ?? false
+      await mobileBackupEngine.teardownAndWipe(wipeDb)
+      if (wipePrefs) {
+        await clearAllDeviceBackupPrefs()
+      }
+      set({
+        scopeKey: null,
+        scopeSerialized: null,
+        prefs: { ...DEFAULT_DEVICE_BACKUP_PREFS },
+        targets: null,
+        counts: { ...EMPTY_COUNTS },
+        progress: { ...INITIAL_ENGINE_PROGRESS },
+        attentionItems: [],
+      })
+    },
+  }
+})

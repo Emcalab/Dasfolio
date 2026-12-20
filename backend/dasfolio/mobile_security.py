@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ PRESET_SCOPES: dict[str, tuple[str, ...]] = {
         "search:folders",
         "indexer:control",
         "audit:read",
+        "upload:append",
     ),
     "friend_curate": (
         "library:read",
@@ -82,6 +84,11 @@ CREATE TABLE IF NOT EXISTS installation_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS security_migrations (
+    name TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS mobile_devices (
@@ -325,6 +332,8 @@ class MobileSecurityStore:
 
     TOKEN_PREFIX = "dfm1"
     TOKEN_TTL_DAYS = 180
+    LAST_SEEN_WRITE_INTERVAL_SEC = 60.0
+    DEVICE_NAME_CACHE_TTL_SEC = 30.0
 
     def __init__(self, support_dir: Path | str | None = None) -> None:
         self._support_dir = (
@@ -334,6 +343,11 @@ class MobileSecurityStore:
         self.db_path = self._support_dir / "mobile-security.db"
         self._hmac_key = _load_or_create_hmac_key(self._support_dir)
         self._write_lock = threading.RLock()
+        self._last_seen_lock = threading.Lock()
+        self._token_last_write: dict[str, float] = {}
+        self._device_last_write: dict[str, float] = {}
+        self._device_name_cache: dict[str, str] = {}
+        self._device_name_cache_ts: float | None = None
         # Ephemeral in-memory single-read token handoff after Mac approval (never written plaintext to DB)
         self._approved_handoff: dict[str, tuple[dict[str, Any], float]] = {}
         self._init_db()
@@ -359,6 +373,26 @@ class MobileSecurityStore:
                     "INSERT OR IGNORE INTO installation_meta (key, value, updated_at) VALUES ('catalog_epoch', '1', ?)",
                     (now,),
                 )
+                conn.commit()
+                # One-time migration: grant upload:append to pre-existing active owner devices without
+                # ever resurrecting scopes explicitly revoked after this migration ran.
+                conn.execute("BEGIN IMMEDIATE")
+                migrated = conn.execute(
+                    "SELECT 1 FROM security_migrations WHERE name = 'backfill_owner_upload_append_v1'"
+                ).fetchone()
+                if not migrated:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO mobile_device_scopes (device_id, scope)
+                        SELECT id, 'upload:append'
+                        FROM mobile_devices
+                        WHERE preset = 'owner' AND revoked_at IS NULL
+                        """
+                    )
+                    conn.execute(
+                        "INSERT INTO security_migrations (name, applied_at) VALUES ('backfill_owner_upload_append_v1', ?)",
+                        (now,),
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -470,7 +504,7 @@ class MobileSecurityStore:
         allowed = set(ALL_SCOPES)
         scopes = set(PRESET_SCOPES[preset])
         for sc in extra_scopes or []:
-            if sc in allowed and (sc != "metadata:write" or preset == "owner"):
+            if sc in allowed and (sc not in ("metadata:write", "upload:append") or preset == "owner"):
                 scopes.add(sc)
         return sorted(scopes)
 
@@ -742,6 +776,7 @@ class MobileSecurityStore:
                 for r in conn.execute("SELECT key, value FROM installation_meta").fetchall()
             }
             self._log_event(conn, "pairing_approved", device_id=device_id, detail=f"preset={preset}")
+            self.invalidate_device_name_cache()
 
             handoff_payload = {
                 "status": "approved",
@@ -883,20 +918,42 @@ class MobileSecurityStore:
                 for r in conn.execute("SELECT key, value FROM installation_meta").fetchall()
             }
 
-        # Best-effort async-safe last_seen update
-        try:
-            with self._write() as conn:
-                now_iso = now.isoformat()
-                conn.execute(
-                    "UPDATE mobile_tokens SET last_used_at = ? WHERE token_id = ?",
-                    (now_iso, token_id),
-                )
-                conn.execute(
-                    "UPDATE mobile_devices SET last_seen_at = ? WHERE id = ?",
-                    (now_iso, row["device_id"]),
-                )
-        except Exception:
-            pass
+        # Best-effort throttled last_seen update (NEVER caches auth decision; only throttles write fsyncs)
+        now_mono = time.monotonic()
+        device_id = row["device_id"]
+        with self._last_seen_lock:
+            prev_tok = self._token_last_write.get(token_id)
+            prev_dev = self._device_last_write.get(device_id)
+            update_token = prev_tok is None or (now_mono - prev_tok) >= self.LAST_SEEN_WRITE_INTERVAL_SEC
+            update_device = prev_dev is None or (now_mono - prev_dev) >= self.LAST_SEEN_WRITE_INTERVAL_SEC
+
+        if update_token or update_device:
+            try:
+                with self._write() as conn:
+                    now_iso = now.isoformat()
+                    if update_token:
+                        conn.execute(
+                            "UPDATE mobile_tokens SET last_used_at = ? WHERE token_id = ? AND revoked_at IS NULL",
+                            (now_iso, token_id),
+                        )
+                    if update_device:
+                        conn.execute(
+                            "UPDATE mobile_devices SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
+                            (now_iso, device_id),
+                        )
+                with self._last_seen_lock:
+                    if update_token:
+                        self._token_last_write[token_id] = now_mono
+                    if update_device:
+                        self._device_last_write[device_id] = now_mono
+                    if len(self._token_last_write) > 2048:
+                        cutoff = now_mono - self.LAST_SEEN_WRITE_INTERVAL_SEC * 2
+                        self._token_last_write = {k: v for k, v in self._token_last_write.items() if v >= cutoff}
+                    if len(self._device_last_write) > 1024:
+                        cutoff = now_mono - self.LAST_SEEN_WRITE_INTERVAL_SEC * 2
+                        self._device_last_write = {k: v for k, v in self._device_last_write.items() if v >= cutoff}
+            except Exception:
+                pass
 
         return AuthenticatedDevice(
             device_id=row["device_id"],
@@ -930,6 +987,29 @@ class MobileSecurityStore:
             "expires_at": expires_at,
         }
 
+    def get_device_name(self, device_id: str | None) -> str | None:
+        if not device_id:
+            return None
+        now_mono = time.monotonic()
+        with self._last_seen_lock:
+            if (
+                self._device_name_cache_ts is not None
+                and (now_mono - self._device_name_cache_ts) < self.DEVICE_NAME_CACHE_TTL_SEC
+            ):
+                return self._device_name_cache.get(device_id) or None
+        with self._read() as conn:
+            rows = conn.execute("SELECT id, display_name FROM mobile_devices").fetchall()
+        mapping = {str(r["id"]): str(r["display_name"] or "") for r in rows}
+        with self._last_seen_lock:
+            self._device_name_cache = mapping
+            self._device_name_cache_ts = now_mono
+        return mapping.get(device_id) or None
+
+    def invalidate_device_name_cache(self) -> None:
+        with self._last_seen_lock:
+            self._device_name_cache.clear()
+            self._device_name_cache_ts = None
+
     def list_devices(self, include_revoked: bool = False) -> list[dict[str, Any]]:
         with self._read() as conn:
             where = "" if include_revoked else "WHERE revoked_at IS NULL"
@@ -960,7 +1040,12 @@ class MobileSecurityStore:
             next_preset = preset or row["preset"]
             if scopes is not None:
                 allowed = set(ALL_SCOPES)
-                next_scopes = sorted(s for s in scopes if s in allowed)
+                next_scopes = sorted(
+                    s
+                    for s in scopes
+                    if s in allowed
+                    and (s not in ("metadata:write", "upload:append") or next_preset == "owner")
+                )
             else:
                 next_scopes = self.resolve_scopes(next_preset)
             conn.execute(
@@ -989,6 +1074,7 @@ class MobileSecurityStore:
             )
             if cur.rowcount > 0:
                 self._log_event(conn, "device_revoked", device_id=device_id, detail=reason[:80])
+                self.invalidate_device_name_cache()
                 return True
         return False
 

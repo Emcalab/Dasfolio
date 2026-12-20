@@ -8,6 +8,7 @@ from typing import Any
 
 from .db import Database, utcnow_iso
 from .indexer import EventBroadcaster, ResumableIndexer
+from .mobile_backup import record_presence_event, update_storage_inventory_state
 from .volumes import list_mounted_volumes, resolve_storage_mount
 
 
@@ -20,11 +21,15 @@ class DasMountWatcher:
         indexer: ResumableIndexer,
         broadcaster: EventBroadcaster,
         interval_sec: float = 4.0,
+        storage_coord: Any | None = None,
+        mobile_backup: Any | None = None,
     ) -> None:
         self.db = db
         self.indexer = indexer
         self.broadcaster = broadcaster
         self.interval_sec = interval_sec
+        self.storage_coord = storage_coord
+        self.mobile_backup = mobile_backup
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -86,6 +91,20 @@ class DasMountWatcher:
                             st["id"],
                         ),
                     )
+                    if not was_online and is_online:
+                        update_storage_inventory_state(
+                            conn,
+                            storage_id=st["id"],
+                            complete=False,
+                            error_count=0,
+                            volume_identity=st.get("volume_uuid") or None,
+                        )
+                    record_presence_event(
+                        conn,
+                        media_id=0,
+                        storage_id=st["id"],
+                        event_type="storage_state",
+                    )
                 event = {
                     "storage_id": st["id"],
                     "name": st["name"],
@@ -95,8 +114,18 @@ class DasMountWatcher:
                 transitions.append(event)
                 self.broadcaster.publish("storage_status", event)
 
-                # Newly connected DAS -> resume / auto-sync per settings
+                # Newly connected DAS -> resume quiesced ops, recover interrupted publishes, auto-sync per settings
                 if not was_online and is_online:
+                    if self.storage_coord is not None:
+                        self.storage_coord.resume(
+                            storage_id=st["id"],
+                            volume_uuid=st.get("volume_uuid") or None,
+                        )
+                    if self.mobile_backup is not None:
+                        try:
+                            self.mobile_backup.recover_storage(st["id"])
+                        except Exception:
+                            pass
                     if settings.on_das_connect == "auto_sync" and st.get("auto_sync_enabled", 1):
                         if not self.indexer.is_running():
                             self.indexer.start_scan(

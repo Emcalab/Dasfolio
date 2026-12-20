@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronUp,
+  CloudUpload,
   Cpu,
   FileImage,
   Folder,
@@ -17,13 +18,20 @@ import {
   Unplug,
   X,
 } from 'lucide-react'
-import { api, formatEta } from '../api'
-import type { AIReadiness, AIWorkerStatus, IndexerStatus, StorageItem } from '../types'
+import { api, formatBytes, formatEta } from '../api'
+import type {
+  AIReadiness,
+  AIWorkerStatus,
+  IndexerStatus,
+  MobileBackupActivity,
+  StorageItem,
+} from '../types'
 
 interface Props {
   status: IndexerStatus
   aiStatus: AIWorkerStatus
   aiReadiness: AIReadiness
+  mobileBackupActivity?: MobileBackupActivity | null
   storages: StorageItem[]
   onOpenAudit: () => void
   onOpenPeople: () => void
@@ -31,10 +39,42 @@ interface Props {
   onNotify: (msg: string) => void
 }
 
+function formatLogTime(iso: string): string {
+  try {
+    const d = new Date(iso)
+    if (Number.isNaN(d.getTime())) return ''
+    return d.toLocaleTimeString('ko-KR', { hour12: false })
+  } catch {
+    return ''
+  }
+}
+
+function backupEventLabel(event: string): { label: string; cls: string } {
+  switch (event) {
+    case 'uploaded':
+      return { label: '업로드 완료', cls: 'bg-[#30D158]/15 text-[#30D158]' }
+    case 'dedup_skipped':
+      return { label: '중복 건너뜀', cls: 'bg-[#0A84FF]/15 text-[#64D2FF]' }
+    case 'check_batch':
+      return { label: '중복 확인', cls: 'bg-[#0A84FF]/15 text-[#64D2FF]' }
+    case 'upload_started':
+      return { label: '전송 시작', cls: 'bg-[#0A84FF]/15 text-[#409CFF]' }
+    case 'upload_resumed':
+      return { label: '이어서 전송', cls: 'bg-[#0A84FF]/15 text-[#409CFF]' }
+    case 'folder_created':
+      return { label: '폴더 생성', cls: 'bg-white/[0.09] text-[#E5E5EA]' }
+    case 'aborted':
+      return { label: '취소됨', cls: 'bg-[#FF9F0A]/15 text-[#FF9F0A]' }
+    default:
+      return { label: event, cls: 'bg-white/[0.08] text-[#98989D]' }
+  }
+}
+
 export function FooterStatusBar({
   status,
   aiStatus,
   aiReadiness,
+  mobileBackupActivity,
   storages,
   onOpenAudit,
   onOpenPeople,
@@ -414,6 +454,112 @@ export function FooterStatusBar({
                 </div>
               )}
             </div>
+
+            {/* Mobile Auto Backup Live Status & Recent Logs */}
+            {mobileBackupActivity && (
+              <div className="rounded-xl border border-white/[0.08] bg-[#141417] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CloudUpload className="w-3.5 h-3.5 text-[#30D158]" />
+                    <span className="font-semibold text-[#F5F5F7]">모바일 자동 백업</span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+                      mobileBackupActivity.active_count > 0
+                        ? 'bg-[#30D158]/20 text-[#30D158]'
+                        : 'bg-white/[0.07] text-[#98989D]'
+                    }`}
+                  >
+                    {mobileBackupActivity.active_count > 0
+                      ? `전송 중 ${mobileBackupActivity.active_count}건`
+                      : '대기'}
+                  </span>
+                </div>
+
+                {mobileBackupActivity.active_uploads.length > 0 && (
+                  <div className="space-y-2">
+                    {mobileBackupActivity.active_uploads.map((u) => (
+                      <div
+                        key={u.upload_id}
+                        className="rounded-lg bg-white/[0.04] border border-white/[0.06] px-2.5 py-2 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#F5F5F7] font-mono text-[11px] truncate">
+                            {u.filename}
+                          </span>
+                          <span className="text-[#30D158] font-medium tabular-nums shrink-0">
+                            {u.phase === 'publishing' ? '저장 중' : `${u.percent.toFixed(0)}%`}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[10.5px] text-[#98989D]">
+                          <span className="truncate">
+                            {u.device_name ? `${u.device_name} · ` : ''}
+                            {u.storage_name} / {u.target_subdir}
+                          </span>
+                          <span className="tabular-nums shrink-0">
+                            {formatBytes(u.accepted_offset)} / {formatBytes(u.file_size)}
+                          </span>
+                        </div>
+                        <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                          <div
+                            className="h-full bg-[#30D158] transition-all duration-300"
+                            style={{ width: `${Math.max(4, u.percent)}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {mobileBackupActivity.sha_backfill.total_files > 0 &&
+                  mobileBackupActivity.sha_backfill.percent < 100 && (
+                    <div className="text-[11px] text-[#98989D] tabular-nums">
+                      전체 DAS 중복 판별용 해시 색인:{' '}
+                      <span className="text-[#E5E5EA]">
+                        {mobileBackupActivity.sha_backfill.percent.toFixed(1)}%
+                      </span>{' '}
+                      ({mobileBackupActivity.sha_backfill.hashed_files.toLocaleString()} /{' '}
+                      {mobileBackupActivity.sha_backfill.total_files.toLocaleString()})
+                    </div>
+                  )}
+
+                {mobileBackupActivity.recent_logs.length > 0 ? (
+                  <div className="space-y-1">
+                    <div className="text-[10.5px] text-[#98989D]">최근 백업 로그</div>
+                    <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                      {mobileBackupActivity.recent_logs.slice(0, 20).map((log) => {
+                        const badge = backupEventLabel(log.event)
+                        return (
+                          <div
+                            key={log.id}
+                            className="flex items-center justify-between gap-2 text-[11px] rounded bg-white/[0.03] px-2 py-1"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[10px] font-mono text-[#636366] shrink-0 tabular-nums">
+                                {formatLogTime(log.at)}
+                              </span>
+                              <span className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                              <span className="text-[#E5E5EA] font-mono truncate">
+                                {log.filename || log.rel_path || log.detail}
+                              </span>
+                            </div>
+                            <span className="text-[10px] text-[#636366] shrink-0 truncate max-w-[90px]">
+                              {log.device_name || (log.file_size ? formatBytes(log.file_size) : '')}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-[#636366]">
+                    최근 모바일 백업 기록이 없습니다. 모바일에서 백업을 시작하면 실시간 전송 현황과 로그가 표시됩니다.
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -574,6 +720,26 @@ export function FooterStatusBar({
             >
               <Cpu className="w-3 h-3" />
               <span className="tabular-nums">AI 대기 {pendingAI.toLocaleString()}건</span>
+            </button>
+          )}
+
+          {mobileBackupActivity && mobileBackupActivity.active_count > 0 && (
+            <button
+              type="button"
+              onClick={() => setActivityOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 bg-[#30D158]/18 hover:bg-[#30D158]/28 text-[#E5E5EA] transition shrink-0 max-w-[240px]"
+              title="클릭하여 모바일 백업 실시간 로그 보기"
+            >
+              <Loader2 className="w-3 h-3 animate-spin text-[#30D158] shrink-0" />
+              <span className="truncate font-medium">
+                백업 중 · {mobileBackupActivity.active_uploads[0]?.filename || ''}
+                {mobileBackupActivity.active_uploads[0]
+                  ? ` ${Math.round(mobileBackupActivity.active_uploads[0].percent)}%`
+                  : ''}
+                {mobileBackupActivity.active_count > 1
+                  ? ` 외 ${mobileBackupActivity.active_count - 1}`
+                  : ''}
+              </span>
             </button>
           )}
         </div>

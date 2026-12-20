@@ -2,6 +2,17 @@ import { FaceQueue } from '../../../packages/shared/faceQueue'
 import type {
   MobileAlbumItem,
   MobileAuditSummaryPayload,
+  MobileBackupCheckItem,
+  MobileBackupCheckResponse,
+  MobileBackupChunkResponse,
+  MobileBackupFolderCreateResponse,
+  MobileBackupFoldersResponse,
+  MobileBackupPresenceChangesResponse,
+  MobileBackupTargetsPayload,
+  MobileBackupUploadCompleteResponse,
+  MobileBackupUploadInitRequest,
+  MobileBackupUploadInitResponse,
+  MobileBackupUploadStatusResponse,
   MobileDashboardPayload,
   MobileDirectoryItem,
   MobileFaceProposalItem,
@@ -69,6 +80,12 @@ export function getAuthHeaders(): Record<string, string> {
   return _token ? { Authorization: `Bearer ${_token}` } : {}
 }
 
+export function notifyMobileApiRevoked(code: string | undefined, detail: string): void {
+  if (code === 'DEVICE_REVOKED' || code === 'TOKEN_REVOKED') {
+    _onRevoked?.(detail)
+  }
+}
+
 export function buildMediaImageSource(
   kind: 'thumb' | 'preview' | 'face',
   id: number,
@@ -94,6 +111,10 @@ export function buildVideoStreamSource(mediaId: number) {
 
 export function buildOriginalDownloadUrl(mediaId: number): string {
   return `${_origin}${BASE}/media/${mediaId}/original`
+}
+
+export function buildBackupChunkUrl(uploadId: string, offset: number): string {
+  return `${_origin}${BASE}/backup/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`
 }
 
 async function rawRequest<T>(
@@ -223,22 +244,38 @@ export const mobileApi = {
     return request<MobileMapClustersPayload>(`/map/clusters${suffix ? `?${suffix}` : ''}`)
   },
   getRawSummary: () => request<MobileRawSummaryPayload>('/raw/summary'),
-  getDirectories: (storageId?: number) =>
-    request<{ directories: MobileDirectoryItem[] }>(
-      `/directories${storageId != null ? `?storage_id=${storageId}` : ''}`,
-    ),
+  getDirectories: (storageId?: number, albumId?: number) => {
+    const params = new URLSearchParams()
+    if (storageId != null) params.set('storage_id', String(storageId))
+    if (albumId != null) params.set('album_id', String(albumId))
+    const qs = params.toString()
+    return request<{ directories: MobileDirectoryItem[] }>(`/directories${qs ? `?${qs}` : ''}`)
+  },
   getAuditSummary: () => request<MobileAuditSummaryPayload>('/audit/summary'),
 
-  queryMedia: (filter: MobileFilter, limit = 90, offset = 0, stackSimilar = true) =>
+  queryMedia: (
+    filter: MobileFilter,
+    limit = 90,
+    offset = 0,
+    stackSimilar = true,
+    signal?: AbortSignal,
+  ) =>
     request<MobileMediaPage>('/search', {
       method: 'POST',
       body: JSON.stringify({ ...filter, limit, offset, ...(stackSimilar ? { stack_similar: true } : {}) }),
+      signal,
     }),
 
-  semanticSearch: (q: string, limit = 60, filters?: MobileFilter) =>
+  semanticSearch: (
+    q: string,
+    limit = 60,
+    filters?: MobileFilter,
+    signal?: AbortSignal,
+  ) =>
     request<MobileMediaPage>('/search/semantic', {
       method: 'POST',
       body: JSON.stringify({ q, limit, filters, stack_similar: true }),
+      signal,
     }),
 
   getPhotoStack: (id: number) =>
@@ -299,6 +336,8 @@ export const mobileApi = {
       body: JSON.stringify({ name, description, media_ids }),
     }),
   saveAlbumFromFilter: (payload: {
+    auto_add?: boolean
+    recursive?: boolean
     mode: 'create' | 'append'
     album_id?: number | null
     name?: string | null
@@ -327,6 +366,11 @@ export const mobileApi = {
     request<{ ok: boolean }>(`/smart-categories/${catId}`, { method: 'DELETE' }),
 
   // People & Face Review
+  renamePerson: (id: number, name: string, expectedName: string) =>
+    request<{ ok: boolean }>(`/people/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name, expected_name: expectedName }),
+    }),
   listPeople: () => request<{ people: MobilePersonItem[] }>('/people'),
   getReIDStatus: () =>
     request<import('../../../packages/shared/faceQueue').ReIDStatus>('/faces/reid/status'),
@@ -361,14 +405,122 @@ export const mobileApi = {
   reviewFacesBatch: (
     face_ids: number[],
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+    expected_people?: Record<number, number>,
   ) =>
     request<{ ok: boolean; processed: number }>('/faces/review/batch', {
       method: 'POST',
-      body: JSON.stringify({ face_ids, action, background_reid: true }),
+      body: JSON.stringify({ face_ids, action, expected_people, background_reid: true }),
     }),
 
   // Indexer controls (owner)
   pauseIndexer: () => request<MobileStatusPayload>('/indexer/pause', { method: 'POST' }),
   resumeIndexer: () => request<MobileStatusPayload>('/indexer/resume', { method: 'POST' }),
   syncIndexer: () => request<MobileStatusPayload>('/indexer/sync', { method: 'POST' }),
+
+  // Per-device Auto Photo Backup (owner only)
+  getBackupTargets: (signal?: AbortSignal) =>
+    request<MobileBackupTargetsPayload>('/backup/targets', { signal }),
+
+  listBackupFolders: (storageId: number, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ storage_id: String(storageId) })
+    return request<MobileBackupFoldersResponse>(`/backup/folders?${qs.toString()}`, { signal })
+  },
+
+  createBackupFolder: (
+    payload: { storage_id: number; folder_name: string },
+    signal?: AbortSignal,
+  ) =>
+    request<MobileBackupFolderCreateResponse>('/backup/folders', {
+      method: 'POST',
+      body: JSON.stringify({
+        storage_id: payload.storage_id,
+        folder_name: payload.folder_name,
+      }),
+      signal,
+    }),
+
+  checkBackupBatch: (
+    items: MobileBackupCheckItem[],
+    mode: 'backup' | 'badge_only' = 'backup',
+    signal?: AbortSignal,
+  ) =>
+    request<MobileBackupCheckResponse>('/backup/check', {
+      method: 'POST',
+      body: JSON.stringify({ mode, items }),
+      signal,
+    }),
+
+  initBackupUpload: (payload: MobileBackupUploadInitRequest, signal?: AbortSignal) =>
+    request<MobileBackupUploadInitResponse>('/backup/uploads/init', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  getBackupUploadStatus: (uploadId: string, signal?: AbortSignal) =>
+    request<MobileBackupUploadStatusResponse>(
+      `/backup/uploads/${encodeURIComponent(uploadId)}`,
+      { signal },
+    ),
+
+  putBackupChunk: async (
+    uploadId: string,
+    offset: number,
+    leaseGeneration: number,
+    bytes: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<MobileBackupChunkResponse> => {
+    if (!_origin) {
+      throw new MobileApiError('서버 주소가 설정되지 않았습니다.', 0, 'NO_ORIGIN')
+    }
+    const url = buildBackupChunkUrl(uploadId, offset)
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/octet-stream',
+        'X-Lease-Generation': String(leaseGeneration),
+      },
+      body: bytes as unknown as BodyInit,
+      signal,
+    })
+    if (!res.ok) {
+      let detail = `청크 업로드 실패 (${res.status})`
+      let code: string | undefined
+      try {
+        const body = await res.json()
+        if (body?.detail) detail = String(body.detail)
+        if (body?.code) code = String(body.code)
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 && (code === 'DEVICE_REVOKED' || code === 'TOKEN_REVOKED')) {
+        _onRevoked?.(detail)
+      }
+      throw new MobileApiError(detail, res.status, code)
+    }
+    return (await res.json()) as MobileBackupChunkResponse
+  },
+
+  completeBackupUpload: (uploadId: string, leaseGeneration: number, signal?: AbortSignal) =>
+    request<MobileBackupUploadCompleteResponse>(
+      `/backup/uploads/${encodeURIComponent(uploadId)}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ lease_generation: leaseGeneration }),
+        signal,
+      },
+    ),
+
+  abortBackupUpload: (uploadId: string) =>
+    request<{ ok: boolean; phase: string }>(
+      `/backup/uploads/${encodeURIComponent(uploadId)}`,
+      { method: 'DELETE' },
+    ),
+
+  getBackupPresenceChanges: (sinceRevision = 0, limit = 500, signal?: AbortSignal) =>
+    request<MobileBackupPresenceChangesResponse>(
+      `/backup/presence/changes?since_revision=${sinceRevision}&limit=${limit}`,
+      { signal },
+    ),
 }

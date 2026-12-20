@@ -504,6 +504,39 @@
             }
           },
           {
+            "name": "tag_ids",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tag Ids"
+            }
+          },
+          {
+            "name": "tag_match",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "and",
+                "or"
+              ],
+              "type": "string",
+              "default": "and",
+              "title": "Tag Match"
+            }
+          },
+          {
             "name": "person_id",
             "in": "query",
             "required": false,
@@ -1023,6 +1056,22 @@
         "summary": "Edit Metadata",
         "operationId": "edit_metadata_api_mobile_v1_media_metadata_post",
         "parameters": [
+          {
+            "name": "args",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Args"
+            }
+          },
+          {
+            "name": "kwargs",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Kwargs"
+            }
+          },
           {
             "name": "authorization",
             "in": "header",
@@ -1811,6 +1860,22 @@
             }
           },
           {
+            "name": "album_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Album Id"
+            }
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -2263,6 +2328,79 @@
         }
       }
     },
+    "/api/mobile/v1/people/{person_id}": {
+      "patch": {
+        "summary": "Edit Person",
+        "operationId": "edit_person_api_mobile_v1_people__person_id__patch",
+        "parameters": [
+          {
+            "name": "person_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Person Id"
+            }
+          },
+          {
+            "name": "args",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Args"
+            }
+          },
+          {
+            "name": "kwargs",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Kwargs"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonRename"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mobile/v1/people": {
       "get": {
         "summary": "People",
@@ -2513,6 +2651,22 @@
         "operationId": "label_api_mobile_v1_faces_label_post",
         "parameters": [
           {
+            "name": "args",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Args"
+            }
+          },
+          {
+            "name": "kwargs",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Kwargs"
+            }
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -2561,6 +2715,22 @@
         "operationId": "ignore_proposal_api_mobile_v1_faces_proposals_ignore_post",
         "parameters": [
           {
+            "name": "args",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Args"
+            }
+          },
+          {
+            "name": "kwargs",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Kwargs"
+            }
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -2608,6 +2778,22 @@
         "summary": "Review Faces Batch",
         "operationId": "review_faces_batch_api_mobile_v1_faces_review_batch_post",
         "parameters": [
+          {
+            "name": "args",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Args"
+            }
+          },
+          {
+            "name": "kwargs",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Kwargs"
+            }
+          },
           {
             "name": "authorization",
             "in": "header",
@@ -2663,6 +2849,22 @@
             "schema": {
               "type": "integer",
               "title": "Face Id"
+            }
+          },
+          {
+            "name": "args",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Args"
+            }
+          },
+          {
+            "name": "kwargs",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "title": "Kwargs"
             }
           },
           {
@@ -2913,6 +3115,511 @@
           }
         }
       }
+    },
+    "/api/mobile/v1/backup/targets": {
+      "get": {
+        "summary": "Backup Targets",
+        "operationId": "backup_targets_api_mobile_v1_backup_targets_get",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/backup/folders": {
+      "get": {
+        "summary": "Backup Folders",
+        "operationId": "backup_folders_api_mobile_v1_backup_folders_get",
+        "parameters": [
+          {
+            "name": "storage_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "title": "Storage Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Backup Folder Create",
+        "operationId": "backup_folder_create_api_mobile_v1_backup_folders_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupFolderCreateReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/backup/check": {
+      "post": {
+        "summary": "Backup Check",
+        "operationId": "backup_check_api_mobile_v1_backup_check_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupCheckReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/backup/uploads/init": {
+      "post": {
+        "summary": "Backup Upload Init",
+        "operationId": "backup_upload_init_api_mobile_v1_backup_uploads_init_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupUploadInitReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/backup/uploads/{upload_id}": {
+      "get": {
+        "summary": "Backup Upload Status",
+        "operationId": "backup_upload_status_api_mobile_v1_backup_uploads__upload_id__get",
+        "parameters": [
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Upload Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Backup Upload Abort",
+        "operationId": "backup_upload_abort_api_mobile_v1_backup_uploads__upload_id__delete",
+        "parameters": [
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Upload Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/backup/uploads/{upload_id}/chunk": {
+      "put": {
+        "summary": "Backup Upload Chunk",
+        "operationId": "backup_upload_chunk_api_mobile_v1_backup_uploads__upload_id__chunk_put",
+        "parameters": [
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Upload Id"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "X-Lease-Generation",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "X-Lease-Generation"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/backup/uploads/{upload_id}/complete": {
+      "post": {
+        "summary": "Backup Upload Complete",
+        "operationId": "backup_upload_complete_api_mobile_v1_backup_uploads__upload_id__complete_post",
+        "parameters": [
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Upload Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupUploadCompleteReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/backup/presence/changes": {
+      "get": {
+        "summary": "Backup Presence Changes",
+        "operationId": "backup_presence_changes_api_mobile_v1_backup_presence_changes_get",
+        "parameters": [
+          {
+            "name": "since_revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Since Revision"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 500,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2942,8 +3649,44 @@
         ],
         "title": "AlbumCreateReq"
       },
+      "AlbumFolder": {
+        "properties": {
+          "storage_id": {
+            "type": "integer",
+            "title": "Storage Id"
+          },
+          "dir_path": {
+            "type": "string",
+            "title": "Dir Path"
+          }
+        },
+        "type": "object",
+        "required": [
+          "storage_id",
+          "dir_path"
+        ],
+        "title": "AlbumFolder"
+      },
       "AlbumSaveFromFilterReq": {
         "properties": {
+          "auto_add": {
+            "type": "boolean",
+            "title": "Auto Add",
+            "default": false
+          },
+          "recursive": {
+            "type": "boolean",
+            "title": "Recursive",
+            "default": false
+          },
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/AlbumFolder"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Folders"
+          },
           "mode": {
             "type": "string",
             "enum": [
@@ -3002,6 +3745,243 @@
         },
         "type": "object",
         "title": "AlbumSaveFromFilterReq"
+      },
+      "BackupCheckItemReq": {
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Client Id"
+          },
+          "file_size": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "File Size"
+          },
+          "sha256": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "title": "Sha256"
+          },
+          "resource_type": {
+            "type": "string",
+            "enum": [
+              "primary",
+              "live_video"
+            ],
+            "title": "Resource Type",
+            "default": "primary"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filename"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "client_id",
+          "file_size",
+          "sha256"
+        ],
+        "title": "BackupCheckItemReq"
+      },
+      "BackupCheckReq": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "backup",
+              "badge_only"
+            ],
+            "title": "Mode",
+            "default": "backup"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BackupCheckItemReq"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "BackupCheckReq"
+      },
+      "BackupFolderCreateReq": {
+        "properties": {
+          "storage_id": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Storage Id"
+          },
+          "folder_name": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Folder Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "storage_id",
+          "folder_name"
+        ],
+        "title": "BackupFolderCreateReq"
+      },
+      "BackupMemberDTO": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "storage_id": {
+            "type": "integer",
+            "title": "Storage Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "storage_id"
+        ],
+        "title": "BackupMemberDTO"
+      },
+      "BackupUploadCompleteReq": {
+        "properties": {
+          "lease_generation": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Lease Generation"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "lease_generation"
+        ],
+        "title": "BackupUploadCompleteReq"
+      },
+      "BackupUploadInitReq": {
+        "properties": {
+          "storage_id": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Storage Id"
+          },
+          "target_subdir": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Target Subdir"
+          },
+          "filename": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Filename"
+          },
+          "file_size": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "File Size"
+          },
+          "sha256": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "title": "Sha256"
+          },
+          "resource_type": {
+            "type": "string",
+            "enum": [
+              "primary",
+              "live_video"
+            ],
+            "title": "Resource Type",
+            "default": "primary"
+          },
+          "live_group_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live Group Id"
+          },
+          "captured_local_yymmdd": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9]{6}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Captured Local Yymmdd"
+          },
+          "captured_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Captured At Ms"
+          },
+          "source_mtime_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mtime Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "storage_id",
+          "target_subdir",
+          "filename",
+          "file_size",
+          "sha256"
+        ],
+        "title": "BackupUploadInitReq"
       },
       "BatchMediaReq": {
         "properties": {
@@ -3129,6 +4109,20 @@
       },
       "FaceBatchReviewReq": {
         "properties": {
+          "expected_people": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected People"
+          },
           "background_reid": {
             "type": "boolean",
             "title": "Background Reid",
@@ -3445,6 +4439,29 @@
               }
             ],
             "title": "Tag Id"
+          },
+          "tag_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tag Ids"
+          },
+          "tag_match": {
+            "type": "string",
+            "enum": [
+              "and",
+              "or"
+            ],
+            "title": "Tag Match",
+            "default": "and"
           },
           "person_id": {
             "anyOf": [
@@ -3811,6 +4828,20 @@
               }
             ],
             "title": "Ai Score"
+          },
+          "backup_members": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BackupMemberDTO"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backup Members"
           }
         },
         "type": "object",
@@ -4107,6 +5138,20 @@
               }
             ],
             "title": "Ai Score"
+          },
+          "backup_members": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BackupMemberDTO"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backup Members"
           },
           "tags": {
             "items": {
@@ -4424,6 +5469,27 @@
         ],
         "title": "Pair"
       },
+      "PersonRename": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "expected_name": {
+            "type": "string",
+            "title": "Expected Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "expected_name"
+        ],
+        "title": "PersonRename"
+      },
       "PhotoMatch": {
         "properties": {
           "id": {
@@ -4669,6 +5735,29 @@
               }
             ],
             "title": "Tag Id"
+          },
+          "tag_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tag Ids"
+          },
+          "tag_match": {
+            "type": "string",
+            "enum": [
+              "and",
+              "or"
+            ],
+            "title": "Tag Match",
+            "default": "and"
           },
           "person_id": {
             "anyOf": [

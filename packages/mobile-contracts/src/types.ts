@@ -1,7 +1,14 @@
 export type MobilePreset = 'owner' | 'friend_curate' | 'friend_readonly'
 
+export interface MobileBackupMember {
+  id: number
+  kind: 'photo' | 'raw' | 'video' | string
+  storage_id: number
+}
+
 export interface MobileMediaItem {
   stack_count?: number
+  backup_members?: MobileBackupMember[]
   id: number
   storage_id: number
   filename: string
@@ -69,9 +76,11 @@ export interface MobileMediaPage {
   total: number
 }
 
+export type SingleMediaType = 'photo' | 'raw' | 'video'
+
 export interface MobileFilter {
   q?: string
-  media_type?: 'photo' | 'raw' | 'video'
+  media_type?: string
   raw_ext?: string
   raw_pair_filter?: 'paired' | 'raw_only'
   stack_pairs?: boolean
@@ -89,6 +98,8 @@ export interface MobileFilter {
   dir_path?: string
   album_id?: number
   tag_id?: number
+  tag_ids?: number[]
+  tag_match?: 'and' | 'or'
   person_id?: number
   min_lat?: number
   max_lat?: number
@@ -211,6 +222,7 @@ export interface MobileDirectoryItem {
   storage_id: number
   dir_path: string
   count: number
+  cover_media_id?: number | null
 }
 
 export interface MobileAlbumItem {
@@ -290,6 +302,154 @@ export interface MobileAuditSummaryPayload {
   }
 }
 
+export interface MobileBackupStorageTarget {
+  id: number
+  name: string
+  status: 'online' | 'offline' | string
+  publish_mode: 'rename_excl' | 'exfat_locked_rename' | 'unsupported' | string
+  backup_base_dir: string | null
+  writable: boolean
+  inventory_complete: boolean
+  inventory_generation: number
+  total_files: number
+  hashed_files: number
+  sha_backfill_pct: number
+}
+
+export interface MobileBackupTargetsPayload {
+  readonly_blocked: boolean
+  can_upload?: boolean
+  chunk_size: number
+  max_file_bytes: number
+  sha_backfill: {
+    hashed_files: number
+    total_files: number
+    hashed_bytes: number
+    total_bytes: number
+    pending_count: number
+    failed_count: number
+    paused: boolean
+    percent: number
+  }
+  storages: MobileBackupStorageTarget[]
+}
+
+export interface MobileBackupFolderEntry {
+  name: string
+  rel_path: string
+}
+
+export interface MobileBackupFoldersResponse {
+  storage_id: number
+  configured: boolean
+  base_dir: string | null
+  exists: boolean
+  folders: MobileBackupFolderEntry[]
+}
+
+export interface MobileBackupFolderCreateResponse {
+  ok: boolean
+  storage_id: number
+  base_dir: string
+  name: string
+  rel_path: string
+}
+
+export interface MobileBackupCheckItem {
+  client_id: string
+  file_size: number
+  sha256: string
+  resource_type?: 'primary' | 'live_video'
+  filename?: string
+}
+
+export interface MobileBackupMatchedMedia {
+  id: number
+  storage_id: number
+}
+
+export interface MobileBackupCheckResult {
+  client_id: string
+  status: 'verified_existing' | 'verification_pending' | 'in_progress' | 'upload_required'
+  matched_media_ids: number[]
+  matched_media?: MobileBackupMatchedMedia[]
+  reason: string
+}
+
+export interface MobileBackupCheckResponse {
+  presence_revision: number
+  results: MobileBackupCheckResult[]
+}
+
+export interface MobileBackupUploadInitRequest {
+  storage_id: number
+  target_subdir: string
+  filename: string
+  file_size: number
+  sha256: string
+  resource_type?: 'primary' | 'live_video'
+  live_group_id?: string | null
+  captured_local_yymmdd?: string | null
+  captured_at_ms?: number | null
+  source_mtime_ms?: number | null
+}
+
+export interface MobileBackupUploadInitResponse {
+  status: 'reserved' | 'resumed' | 'verified_existing' | 'verification_pending' | 'in_progress'
+  upload_id?: string
+  chunk_size?: number
+  accepted_offset?: number
+  lease_generation?: number
+  matched_media_ids?: number[]
+  matched_media?: MobileBackupMatchedMedia[]
+  reason?: string
+}
+
+export interface MobileBackupUploadStatusResponse {
+  upload_id: string
+  phase: 'reserved' | 'receiving' | 'publishing' | 'committed' | 'aborted'
+  accepted_offset: number
+  file_size: number
+  chunk_size: number
+  lease_generation: number
+  committed_media_id: number | null
+}
+
+export interface MobileBackupChunkResponse {
+  ok: boolean
+  accepted_offset: number
+  phase: 'receiving' | 'committed'
+  committed_media_id?: number | null
+}
+
+export interface MobileBackupUploadCompleteResponse {
+  ok: boolean
+  status: 'uploaded' | 'verified_existing'
+  media_id: number | null
+  storage_id?: number
+  rel_path?: string | null
+  sha256: string
+  file_size: number
+}
+
+export interface MobileBackupPresenceEvent {
+  revision: number
+  media_id: number
+  storage_id: number
+  event_type: 'sha_confirmed' | 'indexed' | 'deleted' | 'missing' | 'group_changed' | 'storage_state'
+  file_size: number | null
+  full_sha256: string | null
+  created_at: string
+}
+
+export interface MobileBackupPresenceChangesResponse {
+  catalog_epoch?: number
+  latest_revision: number
+  has_more: boolean
+  storages: Array<{ storage_id: number; online: boolean }>
+  events: MobileBackupPresenceEvent[]
+}
+
 export interface PairSubmitResponse {
   pair_id: string
   status: 'pending_approval'
@@ -353,6 +513,44 @@ export function formatDuration(sec: number | null | undefined): string {
   return `${m}:${pad(s % 60)}`
 }
 
+const MEDIA_TYPE_ORDER: SingleMediaType[] = ['photo', 'raw', 'video']
+const MEDIA_TYPE_LABELS: Record<SingleMediaType, string> = {
+  photo: '사진',
+  raw: 'RAW',
+  video: '동영상',
+}
+
+export function parseMediaTypes(value: string | undefined | null): SingleMediaType[] {
+  if (!value) return []
+  const set = new Set<SingleMediaType>()
+  for (const part of value.split(',')) {
+    const trimmed = part.trim().toLowerCase()
+    if (trimmed === 'photo' || trimmed === 'raw' || trimmed === 'video') {
+      set.add(trimmed)
+    }
+  }
+  return MEDIA_TYPE_ORDER.filter((t) => set.has(t))
+}
+
+export function toggleMediaType(
+  current: string | undefined | null,
+  target: SingleMediaType | undefined,
+): string | undefined {
+  if (!target) return undefined
+  const active = new Set(parseMediaTypes(current))
+  if (active.has(target)) active.delete(target)
+  else active.add(target)
+  const next = MEDIA_TYPE_ORDER.filter((t) => active.has(t))
+  if (next.length === 0 || next.length === MEDIA_TYPE_ORDER.length) return undefined
+  return next.join(',')
+}
+
+export function formatMediaTypes(value: string | undefined | null): string {
+  return parseMediaTypes(value)
+    .map((t) => MEDIA_TYPE_LABELS[t])
+    .join(' · ')
+}
+
 export function describeFilterChips(filter: MobileFilter): FilterChipDescriptor[] {
   const chips: FilterChipDescriptor[] = []
   if (filter.year) {
@@ -363,9 +561,8 @@ export function describeFilterChips(filter: MobileFilter): FilterChipDescriptor[
     })
   }
   if (filter.media_type) {
-    const label =
-      filter.media_type === 'raw' ? 'RAW' : filter.media_type === 'video' ? '동영상' : '사진'
-    chips.push({ key: 'type', label, tone: 'accent' })
+    const label = formatMediaTypes(filter.media_type)
+    if (label) chips.push({ key: 'type', label, tone: 'accent' })
   }
   if (filter.place_country) {
     chips.push({ key: 'place', label: `장소: ${filter.place_country}`, tone: 'positive' })

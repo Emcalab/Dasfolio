@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -76,7 +77,16 @@ def classify_media_type(ext: str) -> str | None:
     return None
 
 
+FORCED_EXCLUDE_NAMES: frozenset[str] = frozenset({".dasfolio_uploads"})
+
+
 def matches_exclude(name: str, rel_path: str, patterns: list[str]) -> bool:
+    if name in FORCED_EXCLUDE_NAMES:
+        return True
+    if rel_path:
+        parts = rel_path.replace("\\", "/").split("/")
+        if any(p in FORCED_EXCLUDE_NAMES for p in parts):
+            return True
     for pat in patterns:
         if not pat:
             continue
@@ -103,6 +113,34 @@ def compute_fast_hash(file_path: Path, file_size: int | None = None) -> str:
             f.seek(max(0, size - CHUNK_SIZE))
             h.update(f.read(CHUNK_SIZE))
     return h.hexdigest()
+
+
+def compute_full_sha256_fd(
+    fd: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, os.stat_result]:
+    """Stream full SHA-256 directly from an open file descriptor with generation verification."""
+    st_before = os.fstat(fd)
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("SHA-256 계산이 취소되었습니다.")
+        buf = os.read(fd, 1024 * 1024)
+        if not buf:
+            break
+        h.update(buf)
+    st_after = os.fstat(fd)
+    if (
+        st_before.st_dev != st_after.st_dev
+        or st_before.st_ino != st_after.st_ino
+        or st_before.st_size != st_after.st_size
+        or st_before.st_mtime_ns != st_after.st_mtime_ns
+        or st_before.st_ctime_ns != st_after.st_ctime_ns
+    ):
+        raise OSError("해시 계산 도중 파일이 변경되었습니다.")
+    return h.hexdigest(), st_after
 
 
 def compute_full_sha256(file_path: Path) -> str:

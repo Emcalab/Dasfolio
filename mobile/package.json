@@ -18,10 +18,12 @@
     "expo-linking": "~58.0.17",
     "expo-local-authentication": "~58.0.3",
     "expo-media-library": "~58.0.15",
+    "expo-network": "~58.0.6",
     "expo-router": "~58.1.0",
     "expo-screen-capture": "~58.0.6",
     "expo-secure-store": "~58.0.4",
     "expo-sharing": "~58.0.24",
+    "expo-sqlite": "~58.0.19",
     "expo-status-bar": "~58.0.6",
     "expo-video": "~58.0.14",
     "lucide-react-native": "^1.91.0",
@@ -44,7 +46,8 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/__tests__/*.test.ts"
   },
   "private": true
 }

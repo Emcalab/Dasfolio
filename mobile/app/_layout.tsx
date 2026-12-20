@@ -6,8 +6,10 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import * as ScreenCapture from 'expo-screen-capture'
+import * as Network from 'expo-network'
 import { Lock, ShieldCheck } from 'lucide-react-native'
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider'
+import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { authenticateDeviceOwner, getBiometricCapability } from '@/security/biometricGate'
 import { RADII, SPACING } from '@/theme/tokens'
@@ -80,7 +82,31 @@ function RootNavigator() {
   const lockNow = useSessionStore((s) => s.lockNow)
   const refreshSessionMeta = useSessionStore((s) => s.refreshSessionMeta)
   const [privacyShield, setPrivacyShield] = useState(false)
-  const appStateRef = useRef<AppStateStatus>((AppState.currentState || 'active') as AppStateStatus)
+  const sawBackgroundRef = useRef(false)
+  const lastAutoSyncRef = useRef<number>(0)
+
+  const maybeResumeBackup = React.useCallback((forceImmediate = false) => {
+    if (useSessionStore.getState().phase !== 'ready') return
+    const now = Date.now()
+    const bk = useBackupStore.getState()
+    const hasPending = bk.counts.pendingUpload > 0 || bk.counts.verificationPending > 0
+    const cooldownMs = forceImmediate || hasPending ? 8_000 : 45_000
+    if (now - lastAutoSyncRef.current < cooldownMs) return
+    lastAutoSyncRef.current = now
+    void bk.refreshNetworkAndPermission().then(() => {
+      if (useSessionStore.getState().phase !== 'ready') return
+      const latest = useBackupStore.getState()
+      void latest.syncPresenceOnly()
+      if (
+        latest.prefs.enabled &&
+        latest.prefs.storageId &&
+        latest.prefs.targetSubdir &&
+        !latest.progress.running
+      ) {
+        void latest.triggerSyncNow()
+      }
+    })
+  }, [])
 
   useEffect(() => {
     void hydrate()
@@ -98,18 +124,46 @@ function RootNavigator() {
       if (nextState === 'inactive' || nextState === 'background') {
         setPrivacyShield(true)
         if (nextState === 'background') {
+          sawBackgroundRef.current = true
           lockNow()
         }
       } else if (nextState === 'active') {
         setPrivacyShield(false)
-        if (appStateRef.current !== 'active') {
+        if (sawBackgroundRef.current && useSessionStore.getState().phase === 'ready') {
+          sawBackgroundRef.current = false
           void refreshSessionMeta()
+          maybeResumeBackup(true)
         }
       }
-      appStateRef.current = nextState
     })
     return () => sub.remove()
-  }, [lockNow, refreshSessionMeta])
+  }, [lockNow, refreshSessionMeta, maybeResumeBackup])
+
+  useEffect(() => {
+    if (phase !== 'ready') return
+    const sub = Network.addNetworkStateListener((ev) => {
+      if (useSessionStore.getState().phase !== 'ready') return
+      const bk = useBackupStore.getState()
+      void bk.refreshNetworkAndPermission().then(() => {
+        if (useSessionStore.getState().phase !== 'ready') return
+        const latest = useBackupStore.getState()
+        if (latest.prefs.wifiOnly && !latest.isWifi) {
+          void latest.abortCurrentSync()
+          return
+        }
+        if (
+          ev.isConnected &&
+          latest.prefs.enabled &&
+          latest.prefs.storageId &&
+          latest.prefs.targetSubdir &&
+          (!latest.prefs.wifiOnly || latest.isWifi)
+        ) {
+          void latest.triggerSyncNow()
+        }
+      })
+    })
+    return () => sub.remove()
+  }, [phase])
 
   useEffect(() => {
     if (phase === 'booting') return
@@ -124,8 +178,12 @@ function RootNavigator() {
   useEffect(() => {
     if (phase === 'ready') {
       void refreshSessionMeta()
+      if (sawBackgroundRef.current) {
+        sawBackgroundRef.current = false
+        maybeResumeBackup(true)
+      }
     }
-  }, [phase, refreshSessionMeta])
+  }, [phase, refreshSessionMeta, maybeResumeBackup])
 
   return (
     <View style={[styles.root, { backgroundColor: colors.bg }]}>
@@ -146,7 +204,15 @@ function RootNavigator() {
           <Stack.Screen name="(tabs)" options={{ gestureEnabled: false }} />
           <Stack.Screen name="pair" options={{ gestureEnabled: false }} />
           <Stack.Screen name="collection" options={{ gestureEnabled: true }} />
-          <Stack.Screen name="viewer/[id]" options={{ gestureEnabled: true }} />
+          <Stack.Screen
+            name="viewer/[id]"
+            options={{
+              gestureEnabled: false,
+              presentation: 'transparentModal',
+              animation: 'fade',
+              contentStyle: { backgroundColor: 'transparent' },
+            }}
+          />
         </Stack>
       )}
       {privacyShield ? (

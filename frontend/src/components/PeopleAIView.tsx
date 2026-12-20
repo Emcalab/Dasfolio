@@ -85,7 +85,7 @@ export function PeopleAIView({
   onOpenPhoto,
   onNotify,
 }: Props) {
-  const [subTab, setSubTab] = useState<SubTab>(snapshot?.current?.subTab ?? 'proposals')
+  const [subTab, setSubTab] = useState<SubTab>(snapshot?.current?.subTab ?? 'people')
   const [people, setPeople] = useState<PersonItem[]>(snapshot?.current?.people ?? [])
   const [proposals, setProposals] = useState<FaceProposal[]>(snapshot?.current?.proposals ?? [])
   const [reviewItems, setReviewItems] = useState<FaceReviewItem[]>(snapshot?.current?.reviewItems ?? [])
@@ -125,6 +125,7 @@ export function PeopleAIView({
   const [nameInputs, setNameInputs] = useState<Record<number, string>>({})
   const [linkPersonIds, setLinkPersonIds] = useState<Record<number, string>>({})
   const [editingPersonId, setEditingPersonId] = useState<number | null>(null)
+  const [originalName, setOriginalName] = useState('')
   const [editingPersonName, setEditingPersonName] = useState('')
   const [mergeSource, setMergeSource] = useState('')
   const [mergeTarget, setMergeTarget] = useState('')
@@ -295,7 +296,10 @@ export function PeopleAIView({
     setOperation(`batch:${action}`)
     try {
       const ids = Array.from(selectedReviewIds)
-      const res = await api.reviewFacesBatch(ids, action)
+      const expected = action === 'ignore' ? Object.fromEntries(
+        reviewItems.filter(item => selectedReviewIds.has(item.face_id)).map(item => [item.face_id, item.person_id]),
+      ) : undefined
+      const res = await api.reviewFacesBatch(ids, action, expected)
       setSelectedReviewIds(new Set())
       onNotify(
         action === 'confirm'
@@ -320,7 +324,7 @@ export function PeopleAIView({
     const name = editingPersonName.trim()
     if (!name) return
     return runOperation(`rename:${id}`, async () => {
-      await api.updatePerson(id, { name })
+      await api.updatePerson(id, { name, expected_name: originalName })
       setEditingPersonId(null)
       await loadAll()
     })
@@ -448,10 +452,11 @@ export function PeopleAIView({
                 onNotify(`유사 얼굴 ${processed}건 무시 완료` +
                   (skipped ? ` · 상태가 바뀐 ${skipped}건 제외` : ''))
               })}
-              className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[#98989D] hover:text-white text-xs"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[#D1D1D6] hover:text-white text-xs disabled:opacity-50"
               title={`유사 얼굴 ${prop.count}건 전체 무시`}
             >
               {job?.action === 'ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
+              전체 무시
             </button>
           </div>
         </div>
@@ -593,8 +598,8 @@ export function PeopleAIView({
       <div className="inline-flex items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
         {(
           [
-            ['proposals', `대표 얼굴 제안 (${total.toLocaleString()})`],
             ['people', `등록된 인물 (${people.length})`],
+            ['proposals', `대표 얼굴 제안 (${total.toLocaleString()})`],
             ['review', `확인 필요 (${reviewItems.length})`],
             ['engine', '분석 범위 · 제어'],
           ] as const
@@ -715,6 +720,7 @@ export function PeopleAIView({
                       <div className="flex items-center gap-1">
                         <input
                           autoFocus
+                          aria-label="새 인물 이름" maxLength={100}
                           value={editingPersonName}
                           onChange={(e) => setEditingPersonName(e.target.value)}
                           disabled={labeling}
@@ -723,7 +729,7 @@ export function PeopleAIView({
                             if (e.key === 'Enter') void savePersonName(p.id)
                             else if (e.key === 'Escape') setEditingPersonId(null)
                           }}
-                          className="w-full rounded bg-[#111113] border border-[#0A84FF] px-1.5 py-0.5 text-xs text-white text-center"
+                          className="min-w-0 w-full rounded bg-[#111113] border border-[#0A84FF] px-1.5 py-0.5 text-xs text-white text-center"
                         />
                         <button
                           type="button"
@@ -747,16 +753,19 @@ export function PeopleAIView({
                       {p.photo_count.toLocaleString()}장 · 대표 {p.prototype_count}
                     </div>
                   </div>
-                  <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition">
+                  <div className="flex items-center gap-2">
                     <button
+                      disabled={labeling}
                       onClick={() => {
+                        if (editingPersonId === p.id) return setEditingPersonId(null)
+                        setOriginalName(p.name)
                         setEditingPersonId(p.id)
                         setEditingPersonName(p.name)
                       }}
-                      className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-white"
-                      title="이름 변경"
+                      className="flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] text-xs text-[#64B5FF] hover:bg-white/[0.12] disabled:opacity-50"
                     >
                       <Edit3 className="w-3.5 h-3.5" />
+                      {editingPersonId === p.id ? '취소' : '이름 수정'}
                     </button>
                     <button
                       onClick={async () => {
@@ -766,6 +775,7 @@ export function PeopleAIView({
                         onRefreshAI()
                       }}
                       className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#FF453A]"
+                      disabled={labeling || editingPersonId === p.id}
                       title="삭제"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -853,7 +863,7 @@ export function PeopleAIView({
                   return (
                     <div
                       key={it.face_id}
-                      className={`px-4 py-3.5 flex items-center justify-between gap-4 transition ${
+                      className={`px-4 py-3.5 flex flex-wrap items-center justify-between gap-4 transition ${
                         isChecked ? 'bg-[#0A84FF]/[0.07]' : 'hover:bg-white/[0.02]'
                       }`}
                     >
@@ -933,10 +943,11 @@ export function PeopleAIView({
                         <button
                           disabled={!!job || operation !== null}
                           onClick={() => handleReviewAction(it.face_id, 'ignore', it.person_id)}
-                          className="disabled:opacity-50 disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#636366] hover:text-white text-xs"
+                          className="disabled:opacity-50 disabled:cursor-not-allowed px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#D1D1D6] hover:text-white text-xs inline-flex items-center gap-1"
                           title="무시"
                         >
                           {job?.action === 'ignore' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
+                          무시
                         </button>
                       </div>
                     </div>

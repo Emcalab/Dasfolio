@@ -8,7 +8,12 @@ from typing import Any
 
 from .config import BootstrapConfig
 from .db import Database, utcnow_iso
-from .media_utils import classify_media_type, compute_full_sha256, matches_exclude
+from .media_utils import (
+    classify_media_type,
+    compute_full_sha256_fd,
+    matches_exclude,
+)
+from .mobile_backup import record_presence_event
 from .volumes import get_storage_thumb_dir, resolve_storage_mount
 
 
@@ -69,7 +74,7 @@ def run_integrity_audit(
             dict(r)
             for r in conn.execute(
                 f"""
-                SELECT id, storage_id, rel_path, filename, media_type, file_size,
+                SELECT id, storage_id, rel_path, filename, media_type, file_size, mtime_ns,
                        fast_hash, full_sha256, index_stage, index_error, retry_count,
                        is_missing, thumb_rel_path, thumb_location
                 FROM media_items
@@ -215,7 +220,7 @@ def run_integrity_audit(
     # 2nd-pass exact SHA-256 verification on duplicate candidates
     duplicate_groups: list[dict[str, Any]] = []
     duplicate_extra_bytes = 0
-    sha_updates: list[tuple[str, str, int]] = []
+    sha_updates: list[tuple[str, str, int, int, int, int]] = []
     now = utcnow_iso()
 
     for (fh, fsize), group in fast_hash_groups.items():
@@ -231,8 +236,37 @@ def run_integrity_audit(
                         p = Path(st["root_abs_path"]) / it["rel_path"]
                         if p.exists():
                             try:
-                                sha = compute_full_sha256(p)
-                                sha_updates.append((sha, now, it["id"]))
+                                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                                fd = os.open(str(p), open_flags)
+                                try:
+                                    st_before = os.fstat(fd)
+                                    if (
+                                        st_before.st_size == it["file_size"]
+                                        and st_before.st_mtime_ns == it["mtime_ns"]
+                                    ):
+                                        computed, st_after = compute_full_sha256_fd(fd)
+                                        if (
+                                            computed is not None
+                                            and st_after.st_size == it["file_size"]
+                                            and st_after.st_mtime_ns == it["mtime_ns"]
+                                        ):
+                                            sha = computed
+                                            sha_updates.append(
+                                                (
+                                                    sha,
+                                                    now,
+                                                    it["id"],
+                                                    it["storage_id"],
+                                                    it["file_size"],
+                                                    it["mtime_ns"],
+                                                )
+                                            )
+                                        else:
+                                            sha = f"fast:{fh}"
+                                    else:
+                                        sha = f"fast:{fh}"
+                                finally:
+                                    os.close(fd)
                             except OSError:
                                 sha = f"fast:{fh}"
                         else:
@@ -267,10 +301,24 @@ def run_integrity_audit(
 
     if sha_updates:
         with db.write() as conn:
-            conn.executemany(
-                "UPDATE media_items SET full_sha256 = ?, updated_at = ? WHERE id = ?",
-                sha_updates,
-            )
+            for sha, ts, mid, sid, expected_size, expected_mtime in sha_updates:
+                cur = conn.execute(
+                    """
+                    UPDATE media_items
+                    SET full_sha256 = ?, updated_at = ?
+                    WHERE id = ? AND file_size = ? AND mtime_ns = ? AND is_missing = 0
+                    """,
+                    (sha, ts, mid, expected_size, expected_mtime),
+                )
+                if cur.rowcount > 0:
+                    record_presence_event(
+                        conn,
+                        media_id=mid,
+                        storage_id=sid,
+                        event_type="sha_confirmed",
+                        file_size=expected_size,
+                        full_sha256=sha,
+                    )
 
     return {
         "summary": {
