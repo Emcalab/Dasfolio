@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { faceQueue, proposalPages, proposalSizes } from '../../../packages/shared/faceQueue'
 import { ReIDProgress } from './ReIDProgress'
+import { useConfirmDialog } from './ConfirmDialog'
 import { api, formatEta } from '../api'
 import type {
   AIReadiness,
@@ -90,6 +91,7 @@ export function PeopleAIView({
   const [proposals, setProposals] = useState<FaceProposal[]>(snapshot?.current?.proposals ?? [])
   const [reviewItems, setReviewItems] = useState<FaceReviewItem[]>(snapshot?.current?.reviewItems ?? [])
   const [loading, setLoading] = useState(false)
+  const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
   const [size, setSize] = useState(snapshot?.current?.size ?? 100)
   const [page, setPage] = useState(snapshot?.current?.page ?? 0)
   const [total, setTotal] = useState(snapshot?.current?.total ?? proposals.length)
@@ -768,8 +770,15 @@ export function PeopleAIView({
                       {editingPersonId === p.id ? '취소' : '이름 수정'}
                     </button>
                     <button
+                      type="button"
                       onClick={async () => {
-                        if (!confirm(`'${p.name}' 인물 라벨을 삭제할까요?`)) return
+                        const ok = await confirmAction({
+                          title: '인물 라벨 삭제',
+                          message: `'${p.name}' 인물 라벨을 삭제할까요?`,
+                          confirmLabel: '삭제',
+                          destructive: true,
+                        })
+                        if (!ok) return
                         await api.deletePerson(p.id)
                         loadAll()
                         onRefreshAI()
@@ -1027,6 +1036,7 @@ export function PeopleAIView({
           </button>
         </section>
       )}
+      {confirmDialog}
     </div>
   )
 }

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api'
 import type { MobileAdminStatus, MobilePairingCreated, MobilePreset } from '../types'
+import { useConfirmDialog } from './ConfirmDialog'
 
 interface Props {
   isLocalClient: boolean
@@ -28,6 +29,7 @@ const PRESET_LABEL: Record<MobilePreset, string> = {
 
 export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSettings }: Props) {
   const [status, setStatus] = useState<MobileAdminStatus | null>(null)
+  const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
 
@@ -202,7 +204,13 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   }
 
   async function handleRevoke(deviceId: string, name: string) {
-    if (!window.confirm(`'${name}' 기기의 연결을 즉시 해제하고 토큰을 폐기할까요?`)) return
+    const ok = await confirmAction({
+      title: '기기 연결 해제',
+      message: `'${name}' 기기의 연결을 즉시 해제하고 토큰을 폐기할까요?`,
+      confirmLabel: '연결 해제',
+      destructive: true,
+    })
+    if (!ok) return
     try {
       await api.revokeMobileDevice(deviceId)
       onNotify(`'${name}' 기기 연결을 즉시 차단했습니다.`)
@@ -585,6 +593,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
           </div>
         )}
       </div>
+      {confirmDialog}
     </section>
   )
 }
