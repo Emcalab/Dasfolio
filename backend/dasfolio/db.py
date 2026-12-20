@@ -131,6 +131,15 @@ CREATE INDEX IF NOT EXISTS idx_media_storage_dir ON media_items(storage_id, dir_
 CREATE INDEX IF NOT EXISTS idx_media_pair_lookup ON media_items(storage_id, dir_path, stem);
 CREATE INDEX IF NOT EXISTS idx_media_pair_group ON media_items(pair_group_id);
 CREATE INDEX IF NOT EXISTS idx_media_fast_hash ON media_items(fast_hash, file_size);
+CREATE INDEX IF NOT EXISTS idx_media_storage_missing_sha ON media_items(storage_id, is_missing, full_sha256, file_size);
+CREATE INDEX IF NOT EXISTS idx_media_timeline_desc ON media_items(
+    CASE WHEN date_source = 'mtime' OR captured_at IS NULL OR captured_at = '' THEN '' ELSE captured_at END DESC,
+    id DESC
+) WHERE is_missing = 0 AND hidden = 0;
+CREATE INDEX IF NOT EXISTS idx_media_timeline_asc ON media_items(
+    CASE WHEN date_source = 'mtime' OR captured_at IS NULL OR captured_at = '' THEN '~' ELSE captured_at END ASC,
+    id ASC
+) WHERE is_missing = 0 AND hidden = 0;
 CREATE INDEX IF NOT EXISTS idx_media_full_sha ON media_items(full_sha256);
 CREATE INDEX IF NOT EXISTS idx_media_pending_sha_size ON media_items(file_size) WHERE is_missing = 0 AND full_sha256 IS NULL;
 CREATE INDEX IF NOT EXISTS idx_media_type ON media_items(media_type, captured_at DESC);
@@ -250,6 +259,7 @@ CREATE TABLE IF NOT EXISTS face_detections (
 );
 
 CREATE INDEX IF NOT EXISTS idx_face_det_media ON face_detections(media_id);
+CREATE INDEX IF NOT EXISTS idx_face_det_media_quality_match ON face_detections(media_id, match_state) WHERE quality_pass = 1;
 CREATE INDEX IF NOT EXISTS idx_face_det_person ON face_detections(person_id, match_state);
 CREATE INDEX IF NOT EXISTS idx_face_det_person_media ON face_detections(person_id, match_state, media_id);
 
