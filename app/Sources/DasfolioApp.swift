@@ -142,7 +142,7 @@ final class ShutdownHUDController {
     }
 }
 
-final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
+final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKUIDelegate {
     private static let toolbarReloadID = NSToolbarItem.Identifier("dasfolio.reload")
     private static let toolbarHardReloadID = NSToolbarItem.Identifier("dasfolio.hardReload")
     private static let toolbarOpenBrowserID = NSToolbarItem.Identifier("dasfolio.openBrowser")
@@ -929,6 +929,7 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             win.toolbar = toolbar
 
             let wk = WKWebView(frame: rect)
+            wk.uiDelegate = self
             wk.autoresizingMask = [.width, .height]
             win.contentView = wk
             webView = wk
@@ -1065,6 +1066,56 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     @objc private func quitApp() {
         NSApp.terminate(nil)
+    }
+
+    // MARK: - WKUIDelegate (JavaScript alert / confirm / prompt support)
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "Dasfolio"
+        alert.informativeText = message
+        alert.addButton(withTitle: "확인")
+        alert.runModal()
+        completionHandler()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "Dasfolio"
+        alert.informativeText = message
+        alert.addButton(withTitle: "확인")
+        alert.addButton(withTitle: "취소")
+        let response = alert.runModal()
+        completionHandler(response == .alertFirstButtonReturn)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "Dasfolio"
+        alert.informativeText = prompt
+        alert.addButton(withTitle: "확인")
+        alert.addButton(withTitle: "취소")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        let response = alert.runModal()
+        completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
     }
 }
 

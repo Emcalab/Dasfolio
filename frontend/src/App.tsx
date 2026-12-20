@@ -42,6 +42,7 @@ import { FolderTreeView } from './components/FolderTreeView'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
+import { useConfirmDialog } from './components/ConfirmDialog'
 const DashboardView = lazy(() => import('./components/DashboardView').then((m) => ({ default: m.DashboardView })))
 const DetailModal = lazy(() => import('./components/DetailModal').then((m) => ({ default: m.DetailModal })))
 const MapPlacesView = lazy(() => import('./components/MapPlacesView').then((m) => ({ default: m.MapPlacesView })))
@@ -212,6 +213,7 @@ export default function App() {
   const [aiStatus, setAiStatus] = useState<AIWorkerStatus>(INITIAL_AI_STATUS)
   const [aiReadiness, setAiReadiness] = useState<AIReadiness>(INITIAL_AI_READINESS)
   const [toast, setToast] = useState<string | null>(null)
+  const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
 
   const [filter, setFilter] = useState<MediaFilter>({ stack_pairs: true })
   const [searchInput, setSearchInput] = useState('')
@@ -3141,7 +3143,13 @@ export default function App() {
                                 {describeFilterChips(rule.filter).map(c => c.label).join(' · ') || '필터'}
                                 {rule.recursive && ' (하위 포함)'}
                                 <button className="ml-1 text-[#FF6961]" onClick={async () => {
-                                  if (!confirm('이 조건의 자동 추가를 중단할까요? 기존 사진은 유지됩니다.')) return
+                                  const ok = await confirmAction({
+                                    title: '자동 추가 중단',
+                                    message: '이 조건의 자동 추가를 중단할까요?\n기존 사진은 유지됩니다.',
+                                    confirmLabel: '연동 해제',
+                                    destructive: true,
+                                  })
+                                  if (!ok) return
                                   try { await api.unlinkAlbum(a.id, rule.id); void loadMetaState() }
                                   catch { notify('연동을 해제하지 못했습니다.') }
                                 }}>연동 해제</button>
@@ -3151,8 +3159,15 @@ export default function App() {
                         )}
                       </div>
                       <button
+                        type="button"
                         onClick={async () => {
-                          if (!confirm(`'${a.name}' 앨범을 삭제할까요? (사진은 유지됩니다)`)) return
+                          const ok = await confirmAction({
+                            title: '앨범 삭제',
+                            message: `'${a.name}' 앨범을 삭제할까요?\n사진 파일은 유지됩니다.`,
+                            confirmLabel: '삭제',
+                            destructive: true,
+                          })
+                          if (!ok) return
                           await api.deleteAlbum(a.id)
                           loadMetaState()
                         }}
@@ -3787,6 +3802,7 @@ export default function App() {
         onRefresh={loadMetaState}
         onNotify={notify}
       />
+      {confirmDialog}
     </div>
   )
 }

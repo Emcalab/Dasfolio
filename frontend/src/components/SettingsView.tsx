@@ -3,6 +3,7 @@ import { FolderOpen, MapPin, Plus, RefreshCw, RotateCcw, Save, Sparkles, Tag, Tr
 import { api, formatBytes } from '../api'
 import type { FolderTagRule, SettingsPayload, StorageItem } from '../types'
 import { AIModelManager } from './AIModelManager'
+import { useConfirmDialog } from './ConfirmDialog'
 import { DirPickerModal } from './DirPickerModal'
 import { MobileConnectSettings } from './MobileConnectSettings'
 
@@ -54,6 +55,8 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
   const [newStoragePaths, setNewStoragePaths] = useState<string[]>([])
   const [newStorageThumbLoc, setNewStorageThumbLoc] = useState<'local' | 'das'>('local')
   const [newStorageAutoSync, setNewStorageAutoSync] = useState(true)
+  const [deletingStorageId, setDeletingStorageId] = useState<number | null>(null)
+  const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
 
   const [newRuleKeyword, setNewRuleKeyword] = useState('')
   const [newRuleTagName, setNewRuleTagName] = useState('')
@@ -559,14 +562,36 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                     썸네일→{st.thumb_location === 'local' ? 'DAS' : '로컬'}
                   </button>
                   <button
+                    type="button"
+                    disabled={deletingStorageId === st.id}
+                    title="저장소 등록 해제"
+                    aria-label={`${st.name} 등록 해제`}
                     onClick={async () => {
-                      if (!confirm(`'${st.name}' 등록을 해제할까요? (원본 파일은 유지됩니다)`)) return
-                      await api.deleteStorage(st.id)
-                      onReloadAll()
+                      const ok = await confirmAction({
+                        title: '저장소 등록 해제',
+                        message: `'${st.name}' 등록을 해제할까요?\n원본 파일은 삭제되지 않고 유지됩니다.`,
+                        confirmLabel: '등록 해제',
+                        destructive: true,
+                      })
+                      if (!ok) return
+                      setDeletingStorageId(st.id)
+                      try {
+                        await api.deleteStorage(st.id)
+                        onNotify(`'${st.name}' 등록을 해제했습니다.`)
+                        onReloadAll()
+                      } catch (e) {
+                        onNotify(e instanceof Error ? e.message : `'${st.name}' 등록 해제에 실패했습니다.`)
+                      } finally {
+                        setDeletingStorageId(null)
+                      }
                     }}
-                    className="p-1.5 rounded-md hover:bg-white/[0.08] text-[#636366] hover:text-[#FF453A]"
+                    className="p-1.5 rounded-md hover:bg-white/[0.08] text-[#636366] hover:text-[#FF453A] disabled:opacity-40"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    {deletingStorageId === st.id ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
                   </button>
                 </div>
               </div>
@@ -899,11 +924,22 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                       <span className="text-[#636366]">({formatBytes(b.size_bytes)})</span>
                     </span>
                     <button
+                      type="button"
                       onClick={async () => {
-                        if (!confirm(`이 백업(${b.filename})으로 복원할까요?`)) return
-                        await api.restoreBackup(b.path)
-                        onReloadAll()
-                        onNotify('백업에서 복원했습니다.')
+                        const ok = await confirmAction({
+                          title: '백업 복원',
+                          message: `이 백업(${b.filename})으로 복원할까요?`,
+                          confirmLabel: '복원',
+                          destructive: true,
+                        })
+                        if (!ok) return
+                        try {
+                          await api.restoreBackup(b.path)
+                          onReloadAll()
+                          onNotify('백업에서 복원했습니다.')
+                        } catch (e) {
+                          onNotify(e instanceof Error ? e.message : '백업 복원에 실패했습니다.')
+                        }
                       }}
                       className="inline-flex items-center gap-1 text-[#0A84FF] hover:underline shrink-0"
                     >
@@ -1554,6 +1590,7 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           }}
         />
       )}
+      {confirmDialog}
     </div>
   )
 }

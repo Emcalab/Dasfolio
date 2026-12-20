@@ -263,4 +263,70 @@ describe('SettingsView', () => {
     expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('기준 폴더 지정을 해제'))
     vi.restoreAllMocks()
   })
+
+  it('deletes a storage via in-app confirm dialog without relying on window.confirm', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listAIModels').mockResolvedValue({
+      active: { face_model_id: 'buffalo_l', scene_model_id: 'google/siglip2-base-patch16-256' },
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        any_ready: false,
+        all_ready: false,
+        any_busy: false,
+      },
+      affected_counts: { face: 0, scene: 0 },
+      face_models: [],
+      scene_models: [],
+    })
+    // Simulate macOS WKWebView where window.confirm silently returns false
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const deleteStorageSpy = vi.spyOn(api, 'deleteStorage').mockResolvedValue({ ok: true })
+    const onReloadAll = vi.fn()
+    const onNotify = vi.fn()
+
+    render(
+      <SettingsView
+        settings={MOCK_SETTINGS}
+        storages={[
+          {
+            id: 50,
+            name: '50. 사진',
+            root_abs_path: '/Volumes/LegacyBacku/50. 사진',
+            root_rel_path: '50. 사진',
+            volume_uuid: 'VOL-50',
+            volume_name: 'LegacyBacku',
+            last_mount_path: '/Volumes/LegacyBacku',
+            thumb_location: 'local',
+            preview_cache_dir: null,
+            status: 'online',
+            auto_sync_enabled: 1,
+            item_count: 25060,
+            raw_count: 0,
+            total_bytes: 107_800_000_000,
+            exclude_patterns: [],
+            last_seen_at: null,
+            last_synced_at: null,
+            last_backup_at: null,
+            mobile_backup_base_rel_path: null,
+          },
+        ]}
+        onReloadAll={onReloadAll}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '50. 사진 등록 해제' }))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByText('저장소 등록 해제')).toBeInTheDocument()
+    expect(deleteStorageSpy).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: '등록 해제' }))
+    await waitFor(() => expect(deleteStorageSpy).toHaveBeenCalledWith(50))
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(onReloadAll).toHaveBeenCalledTimes(1)
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('50. 사진'))
+    vi.restoreAllMocks()
+  })
 })
