@@ -338,12 +338,23 @@ class PhotoStacks:
             cmp = ">" if order == "ASC" else "<"
             where += f" AND ({key},m.id) {cmp} (?,?)"
             params.extend(cursor)
-        rows = conn.execute(f"""SELECT m.*, {key} AS timeline_key,
-                (SELECT COUNT(*) FROM media_items p WHERE p.pair_group_id=m.pair_group_id
-                 AND p.is_missing=0) AS pair_count,
+        # Deferred join: sort/paginate only lightweight (timeline_key, id) pairs,
+        # then fetch full media_items rows + pair/stack counts for the final page only.
+        rows = conn.execute(f"""
+            WITH page_ids AS (
+                SELECT m.id, {key} AS timeline_key
+                FROM media_items m
+                WHERE {where}
+                ORDER BY {key} {order}, m.id {order}
+                LIMIT ? OFFSET ?
+            )
+            SELECT m.*, p.timeline_key,
+                (SELECT COUNT(*) FROM media_items pm WHERE pm.pair_group_id=m.pair_group_id
+                 AND pm.is_missing=0) AS pair_count,
                 MAX(1,(SELECT COUNT(*) FROM photo_stack_members s WHERE s.leader_id=
                        (SELECT leader_id FROM photo_stack_members WHERE media_id=m.id))) AS stack_count
-                FROM media_items m WHERE {where}
-                ORDER BY {key} {order},m.id {order} LIMIT ? OFFSET ?""",
-                (*params,limit,offset))
+            FROM page_ids p
+            JOIN media_items m ON m.id = p.id
+            ORDER BY p.timeline_key {order}, p.id {order}""",
+            (*params, limit, offset))
         return [dict(row) for row in rows], total
