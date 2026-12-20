@@ -1435,6 +1435,49 @@ def test_targeted_indexing_invariants_pairs_inventory_and_lease(backup_env, tmp_
         assert q2["lease_until"] is None
 
 
+def test_mount_watcher_drains_all_reconnected_incomplete_storages(backup_env):
+    from unittest.mock import Mock
+    from dasfolio.mount_watcher import DasMountWatcher
+
+    # Mark BOTH storage 1 and storage 2 offline so they reconnect together on one check_once() tick
+    with backup_env.db.write() as conn:
+        conn.execute("UPDATE storages SET status = 'offline' WHERE id IN (1, 2)")
+
+    scanned_ids: list[int] = []
+    busy = {"flag": False}
+
+    mock_indexer = Mock()
+    mock_indexer.is_running.side_effect = lambda: busy["flag"]
+
+    def _start_scan(storage_id=None, job_type="incremental", **kwargs):
+        scanned_ids.append(int(storage_id))
+        busy["flag"] = True
+
+    mock_indexer.start_scan.side_effect = _start_scan
+
+    mw = DasMountWatcher(
+        backup_env.db,
+        mock_indexer,
+        Mock(),
+        storage_coord=backup_env.coord,
+        mobile_backup=backup_env.backup,
+    )
+
+    # Tick 1: both storage 1 & 2 come online -> inventory_complete=0 for both -> storage 1 starts scanning
+    transitions = mw.check_once()
+    assert {t["storage_id"] for t in transitions if t["status"] == "online"} == {1, 2}
+    assert scanned_ids == [1]
+
+    # Storage 1 finishes scan -> inventory_complete=1 for storage 1, indexer idle again
+    with backup_env.db.write() as conn:
+        conn.execute("UPDATE storage_inventory_state SET inventory_complete = 1 WHERE storage_id = 1")
+    busy["flag"] = False
+
+    # Tick 2: DasMountWatcher automatically drains storage 2 (still inventory_complete=0)!
+    mw.check_once()
+    assert scanned_ids == [1, 2]
+
+
 
 
 

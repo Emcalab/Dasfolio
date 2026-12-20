@@ -32,6 +32,7 @@ class DasMountWatcher:
         self.mobile_backup = mobile_backup
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._incomplete_sync_cooldown: dict[int, float] = {}
 
     def update_db(self, db: Database) -> None:
         self.db = db
@@ -61,6 +62,8 @@ class DasMountWatcher:
         settings = self.db.get_runtime_settings()
         transitions: list[dict[str, Any]] = []
         now = utcnow_iso()
+
+        newly_reconnected_auto: list[int] = []
 
         for st in storages:
             was_online = st["status"] == "online"
@@ -127,10 +130,8 @@ class DasMountWatcher:
                         except Exception:
                             pass
                     if settings.on_das_connect == "auto_sync" and st.get("auto_sync_enabled", 1):
-                        if not self.indexer.is_running():
-                            self.indexer.start_scan(
-                                storage_id=st["id"], job_type="incremental"
-                            )
+                        newly_reconnected_auto.append(int(st["id"]))
+                        self._incomplete_sync_cooldown.pop(int(st["id"]), None)
                     elif settings.on_das_connect == "notify_only":
                         self.broadcaster.publish(
                             "das_connected_notice",
@@ -140,6 +141,42 @@ class DasMountWatcher:
                                 "message": f"'{st['name']}' DAS가 연결되었습니다. 변경사항을 동기화할까요?",
                             },
                         )
+
+        # Drain auto-sync for newly reconnected AND any remaining online storages with inventory_complete = 0.
+        # Prevents multi-storage volumes (e.g. 9 folders on one HDD) from leaving storages 2..N stuck at
+        # inventory_complete=0 when storage 1 occupies the indexer during the initial reconnect tick.
+        if settings.on_das_connect == "auto_sync" and not self.indexer.is_running():
+            now_mono = time.monotonic()
+            candidate_ids: list[int] = list(newly_reconnected_auto)
+            try:
+                with self.db.read() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT s.id
+                        FROM storages s
+                        JOIN storage_inventory_state inv ON inv.storage_id = s.id
+                        WHERE s.status = 'online'
+                          AND COALESCE(s.auto_sync_enabled, 1) = 1
+                          AND inv.inventory_complete = 0
+                        ORDER BY s.id ASC
+                        """
+                    ).fetchall()
+                for r in rows:
+                    sid = int(r["id"])
+                    if sid not in candidate_ids:
+                        candidate_ids.append(sid)
+            except Exception:
+                pass
+
+            for sid in candidate_ids:
+                last_try = self._incomplete_sync_cooldown.get(sid)
+                if last_try is not None and (now_mono - last_try) < 120.0:
+                    continue
+                if self.storage_coord is not None and self.storage_coord.is_quiescing(sid):
+                    continue
+                self._incomplete_sync_cooldown[sid] = now_mono
+                self.indexer.start_scan(storage_id=sid, job_type="incremental")
+                break
 
         return transitions
 
