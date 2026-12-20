@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .album_rules import AlbumSync, SCHEMA as ALBUM_SCHEMA
 from .face_directory import CANDIDATE_LIMIT, FaceDirectory, SCHEMA as DIRECTORY_SCHEMA
 from .similar import PhotoStacks, SCHEMA as STACK_SCHEMA
 from .config import RuntimeSettings, merge_settings_dict
@@ -38,6 +39,7 @@ CREATE TABLE IF NOT EXISTS storages (
     root_abs_path TEXT NOT NULL,
     preview_cache_dir TEXT,
     thumb_location TEXT NOT NULL DEFAULT 'local',
+    mobile_backup_base_rel_path TEXT,
     exclude_patterns_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'offline',
     auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
@@ -104,6 +106,7 @@ CREATE TABLE IF NOT EXISTS media_items (
     favorite INTEGER NOT NULL DEFAULT 0,
     rating INTEGER NOT NULL DEFAULT 0,
     pick_flag TEXT NOT NULL DEFAULT 'none',
+    aesthetic_score REAL,
     hidden INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -129,6 +132,7 @@ CREATE INDEX IF NOT EXISTS idx_media_pair_lookup ON media_items(storage_id, dir_
 CREATE INDEX IF NOT EXISTS idx_media_pair_group ON media_items(pair_group_id);
 CREATE INDEX IF NOT EXISTS idx_media_fast_hash ON media_items(fast_hash, file_size);
 CREATE INDEX IF NOT EXISTS idx_media_full_sha ON media_items(full_sha256);
+CREATE INDEX IF NOT EXISTS idx_media_pending_sha_size ON media_items(file_size) WHERE is_missing = 0 AND full_sha256 IS NULL;
 CREATE INDEX IF NOT EXISTS idx_media_type ON media_items(media_type, captured_at DESC);
 CREATE INDEX IF NOT EXISTS idx_media_stage ON media_items(index_stage, is_missing);
 CREATE INDEX IF NOT EXISTS idx_media_place ON media_items(place_country, place_admin1, place_admin2);
@@ -278,6 +282,85 @@ CREATE TABLE IF NOT EXISTS share_links (
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+
+-- Mobile Auto Photo Backup (Step 2.1): storage inventory completeness, chunked upload claims,
+-- persistent post-upload indexing queue, and incremental presence revision log.
+CREATE TABLE IF NOT EXISTS storage_inventory_state (
+    storage_id INTEGER PRIMARY KEY REFERENCES storages(id) ON DELETE CASCADE,
+    inventory_generation INTEGER NOT NULL DEFAULT 0,
+    inventory_complete INTEGER NOT NULL DEFAULT 0,
+    last_successful_inventory_at TEXT,
+    inventory_error_count INTEGER NOT NULL DEFAULT 0,
+    verified_volume_identity TEXT,
+    supports_rename_excl INTEGER,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backup_uploads (
+    upload_id TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL CHECK(length(sha256) = 64),
+    file_size INTEGER NOT NULL CHECK(file_size > 0),
+    catalog_epoch INTEGER NOT NULL,
+    principal_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    storage_id INTEGER NOT NULL REFERENCES storages(id) ON DELETE CASCADE,
+    volume_identity TEXT NOT NULL,
+    root_identity TEXT NOT NULL,
+    target_subdir TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    resource_type TEXT NOT NULL DEFAULT 'primary' CHECK(resource_type IN ('primary','live_video')),
+    live_group_id TEXT,
+    captured_local_yymmdd TEXT,
+    captured_at_ms INTEGER,
+    source_mtime_ms INTEGER,
+    tmp_rel_path TEXT NOT NULL,
+    publish_candidate_rel_path TEXT,
+    accepted_offset INTEGER NOT NULL DEFAULT 0,
+    chunk_size INTEGER NOT NULL DEFAULT 8388608,
+    lease_generation INTEGER NOT NULL DEFAULT 1,
+    phase TEXT NOT NULL CHECK(phase IN ('reserved','receiving','publishing','committed','aborted')),
+    committed_media_id INTEGER REFERENCES media_items(id) ON DELETE SET NULL,
+    committed_rel_path TEXT,
+    lease_until INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_uploads_active_claim
+ON backup_uploads(sha256, file_size)
+WHERE phase IN ('reserved', 'receiving', 'publishing');
+
+CREATE INDEX IF NOT EXISTS idx_backup_uploads_device_phase
+ON backup_uploads(device_id, phase, lease_until);
+
+CREATE TABLE IF NOT EXISTS backup_index_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    storage_id INTEGER NOT NULL REFERENCES storages(id) ON DELETE CASCADE,
+    media_id INTEGER REFERENCES media_items(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','processing','done','failed')),
+    lease_until INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_backup_index_queue_state
+ON backup_index_queue(state, storage_id, id);
+
+CREATE TABLE IF NOT EXISTS backup_presence_events (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL,
+    storage_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL CHECK(event_type IN ('sha_confirmed','indexed','deleted','missing','group_changed','storage_state')),
+    file_size INTEGER,
+    full_sha256 TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_backup_presence_events_media
+ON backup_presence_events(media_id, revision DESC);
 """
 
 
@@ -293,6 +376,7 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
         self.reid_lock = threading.Lock()
+        self.album_sync = AlbumSync(self)
         self.photo_stacks = PhotoStacks(self)
         self.face_directory = FaceDirectory(self)
         self._init_schema()
@@ -300,10 +384,12 @@ class Database:
     def start_background(self, state):
         self.face_directory.start()
         self.photo_stacks.start(state)
+        self.album_sync.start(state)
 
     def stop_background(self):
+        albums = self.album_sync.stop()
         directory = self.face_directory.stop()
-        return self.photo_stacks.stop() and directory
+        return self.photo_stacks.stop() and directory and albums
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
         if readonly and self.db_path.exists():
@@ -324,12 +410,36 @@ class Database:
         with self._write_lock:
             conn = self._connect(readonly=False)
             try:
-                conn.executescript(SCHEMA_SQL + STACK_SCHEMA + DIRECTORY_SCHEMA)
+                conn.executescript(SCHEMA_SQL + STACK_SCHEMA + DIRECTORY_SCHEMA + ALBUM_SCHEMA)
                 # A larger candidate pool needs a new snapshot, not a library rescan.
                 conn.execute("BEGIN IMMEDIATE")
                 columns = {r["name"] for r in conn.execute("PRAGMA table_info(face_directory_state)")}
                 if "candidate_limit" not in columns:
                     conn.execute("ALTER TABLE face_directory_state ADD COLUMN candidate_limit INTEGER DEFAULT 0")
+                storage_cols = {r["name"] for r in conn.execute("PRAGMA table_info(storages)")}
+                if "mobile_backup_base_rel_path" not in storage_cols:
+                    conn.execute("ALTER TABLE storages ADD COLUMN mobile_backup_base_rel_path TEXT")
+                media_cols = {r["name"] for r in conn.execute("PRAGMA table_info(media_items)")}
+                if "aesthetic_score" not in media_cols:
+                    conn.execute("ALTER TABLE media_items ADD COLUMN aesthetic_score REAL")
+                # Seed storage_inventory_state once for pre-existing storages that already completed indexing
+                now_seed = utcnow_iso()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO storage_inventory_state (
+                        storage_id, inventory_generation, inventory_complete,
+                        last_successful_inventory_at, inventory_error_count, updated_at
+                    )
+                    SELECT s.id, 1, 1, COALESCE(s.last_synced_at, s.updated_at), 0, ?
+                    FROM storages s
+                    WHERE s.last_synced_at IS NOT NULL
+                       OR EXISTS (
+                           SELECT 1 FROM media_items m
+                           WHERE m.storage_id = s.id AND m.is_missing = 0
+                       )
+                    """,
+                    (now_seed,),
+                )
                 conn.execute("UPDATE face_directory_state SET dirty=1, candidate_limit=? WHERE candidate_limit<>?",
                              (CANDIDATE_LIMIT, CANDIDATE_LIMIT))
                 conn.commit()

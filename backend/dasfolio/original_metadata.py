@@ -91,6 +91,15 @@ def staged(root_path, row, stamp, place, cancelled):
                 conn.execute("""UPDATE media_items SET file_size=?,mtime_ns=?,fast_hash=?,
                              full_sha256=? WHERE id=?""",
                              (stat.st_size, stat.st_mtime_ns, fast, full, row["id"]))
+                from .mobile_backup import record_presence_event
+                record_presence_event(
+                    conn,
+                    media_id=int(row["id"]),
+                    storage_id=int(row["storage_id"]),
+                    event_type="sha_confirmed",
+                    file_size=stat.st_size,
+                    full_sha256=full,
+                )
 
             yield apply
     except (OSError, subprocess.SubprocessError, ValueError) as exc:

@@ -65,7 +65,12 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
   >([])
 
   const [pickerTarget, setPickerTarget] = useState<
-    null | 'new_storage' | 'db_dir' | 'local_thumb' | 'local_preview'
+    | null
+    | 'new_storage'
+    | 'db_dir'
+    | 'local_thumb'
+    | 'local_preview'
+    | { type: 'mobile_backup_base'; storage: StorageItem }
   >(null)
 
   const hasUnsavedRuntimeChanges = useMemo(() => {
@@ -480,6 +485,41 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                     {formatBytes(st.total_bytes)} · 썸네일:{' '}
                     {st.thumb_location === 'das' ? 'DAS' : '로컬 SSD'}
                   </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                    <span className="text-[#98989D]">모바일 백업 기준 폴더:</span>
+                    {st.mobile_backup_base_rel_path ? (
+                      <span className="font-mono text-[#64D2FF] bg-[#0A84FF]/12 border border-[#0A84FF]/25 px-1.5 py-0.5 rounded">
+                        {st.mobile_backup_base_rel_path}
+                      </span>
+                    ) : (
+                      <span className="text-[#636366]">미지정</span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={st.status !== 'online'}
+                      onClick={() => setPickerTarget({ type: 'mobile_backup_base', storage: st })}
+                      className="px-2 py-0.5 rounded bg-white/[0.07] hover:bg-white/[0.13] text-[#E5E5EA] disabled:opacity-40"
+                    >
+                      {st.mobile_backup_base_rel_path ? '기준 폴더 변경' : '기준 폴더 선택'}
+                    </button>
+                    {st.mobile_backup_base_rel_path && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await api.updateStorage(st.id, { mobile_backup_base_rel_path: '' })
+                            onReloadAll()
+                            onNotify(`'${st.name}' 모바일 백업 기준 폴더 지정을 해제했습니다.`)
+                          } catch (e) {
+                            onNotify(e instanceof Error ? e.message : '기준 폴더 해제 실패')
+                          }
+                        }}
+                        className="px-1.5 py-0.5 rounded text-[#98989D] hover:text-[#FF453A] hover:bg-white/[0.06]"
+                      >
+                        해제
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
@@ -885,6 +925,17 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
         </h2>
         <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-4 space-y-4 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label className="space-y-1">
+              <span className="text-[#98989D]">새 파일 자동 확인 주기</span>
+              <select value={runtime.album_scan_hours ?? 24}
+                onChange={(e) => setRuntime({ ...runtime, album_scan_hours: Number(e.target.value) })}
+                className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]">
+                {[0, 1, 6, 12, 24, 48, 168].map(h => (
+                  <option key={h} value={h}>{h === 0 ? '끄기' : h === 24 ? '하루 한 번' : h === 48 ? '이틀에 한 번' : h === 168 ? '일주일에 한 번' : h + '시간마다'}</option>
+                ))}
+              </select>
+              <span className="block text-[11px] text-[#98989D]">서버 실행 중 연동 앨범·스마트 필터가 사용하는 온라인 저장소를 증분 검사합니다. 저장소의 자동 동기화가 켜져 있어야 합니다.</span>
+            </label>
             <label className="space-y-1">
               <span className="text-[#98989D]">DAS 연결 시 동작</span>
               <select
@@ -1445,17 +1496,37 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
       {pickerTarget && (
         <DirPickerModal
           title={
-            pickerTarget === 'new_storage'
-              ? 'DAS 사진 최상단 폴더 선택 (다중 선택 가능)'
-              : pickerTarget === 'db_dir'
-                ? '코어 DB 저장 폴더 선택'
-                : '캐시 저장 폴더 선택'
+            typeof pickerTarget === 'object' && pickerTarget.type === 'mobile_backup_base'
+              ? `'${pickerTarget.storage.name}' 모바일 백업 기준 폴더 선택`
+              : pickerTarget === 'new_storage'
+                ? 'DAS 사진 최상단 폴더 선택 (다중 선택 가능)'
+                : pickerTarget === 'db_dir'
+                  ? '코어 DB 저장 폴더 선택'
+                  : '캐시 저장 폴더 선택'
+          }
+          initialPath={
+            typeof pickerTarget === 'object' && pickerTarget.type === 'mobile_backup_base'
+              ? pickerTarget.storage.mobile_backup_base_rel_path
+                ? `${pickerTarget.storage.root_abs_path.replace(/\/+$/, '')}/${pickerTarget.storage.mobile_backup_base_rel_path}`
+                : pickerTarget.storage.root_abs_path
+              : undefined
           }
           multiple={pickerTarget === 'new_storage'}
           initialSelected={pickerTarget === 'new_storage' ? newStoragePaths : undefined}
           onClose={() => setPickerTarget(null)}
-          onSelect={(chosen) => {
-            if (pickerTarget === 'new_storage') {
+          onSelect={async (chosen) => {
+            if (typeof pickerTarget === 'object' && pickerTarget.type === 'mobile_backup_base') {
+              const targetStorage = pickerTarget.storage
+              try {
+                await api.updateStorage(targetStorage.id, {
+                  mobile_backup_base_rel_path: chosen,
+                })
+                onReloadAll()
+                onNotify(`'${targetStorage.name}' 모바일 백업 기준 폴더를 지정했습니다.`)
+              } catch (e) {
+                onNotify(e instanceof Error ? e.message : '모바일 백업 기준 폴더 지정 실패')
+              }
+            } else if (pickerTarget === 'new_storage') {
               setNewStoragePaths([])
               setNewStoragePath(chosen)
               if (!newStorageName) setNewStorageName(chosen.split('/').filter(Boolean).pop() || '내 DAS')

@@ -4,7 +4,9 @@ import { Image } from 'expo-image'
 import { router, useFocusEffect } from 'expo-router'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { buildMediaImageSource, mobileApi } from '@/api/client'
+import { AutoBackupSettingsCard } from '@/components/AutoBackupSettingsCard'
 import { EmptyState, FilterPill, ScreenHeader, SectionCard } from '@/components/MinimalPrimitives'
+import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -25,6 +27,8 @@ const states: Record<string, string> = {
 export default function Overview() {
   const { colors, preference, setPreference } = useTheme()
   const { meta, prefs, updatePrefs, hasScope, signOut } = useSessionStore()
+  const refreshBackupTargets = useBackupStore((s) => s.refreshTargets)
+  const refreshBackupNet = useBackupStore((s) => s.refreshNetworkAndPermission)
   const canAudit = hasScope('audit:read')
   const setIds = useViewerStore(s => s.setIds)
   const { width } = useWindowDimensions()
@@ -51,13 +55,17 @@ export default function Overview() {
       mobileApi.queryMedia({ pick_flag: 'pick' }, 1, 0, false).then(value => { if (active) setPicked(value.total) }),
     ]
     if (canAudit) requests.push(mobileApi.getAuditSummary().then(value => { if (active) setAudit(value) }))
+    if (meta?.preset === 'owner') {
+      requests.push(refreshBackupTargets().then(() => undefined))
+      requests.push(refreshBackupNet())
+    }
     Promise.allSettled(requests).then(results => {
       if (!active) return
       setFailed(results.some(result => result.status === 'rejected'))
       setRefreshing(false)
     })
     return () => { active = false }
-  }, [canAudit, revision]))
+  }, [canAudit, revision, meta?.preset, refreshBackupTargets, refreshBackupNet]))
 
   useFocusEffect(useCallback(() => {
     if (pending) return
@@ -167,6 +175,7 @@ export default function Overview() {
           <Text style={heading}>보관함 점검</Text>
           <Text style={detail}>색인 {summary.total_indexed} · 썸네일 누락 {summary.missing_thumbs} · 중복 파일 {summary.duplicate_files}</Text>
         </SectionCard>}
+        <AutoBackupSettingsCard />
         <SectionCard style={styles.card}>
           <Text style={heading}>연결 및 보안</Text>
           <Text selectable style={detail}>Tailscale HTTPS{'\n'}{meta?.origin}</Text>

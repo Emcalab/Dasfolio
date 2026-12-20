@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from 'react'
-import { ActivityIndicator, Alert, FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, Alert, FlatList, Modal, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { useQueryClient } from '@tanstack/react-query'
 import { Image } from 'expo-image'
 import type { MobilePersonItem, MobileFaceReviewItem, MobileFaceProposalItem } from '@contracts/types'
 
@@ -24,8 +25,8 @@ const actions = [
 ] as const
 
 function load(tab: number, size: number, page: number) {
-  if (tab === 1) return mobileApi.getFaceReviewQueue(100)
-  if (tab === 2) return mobileApi.getFaceProposals(size, page * size)
+  if (tab === 1) return mobileApi.getFaceProposals(size, page * size)
+  if (tab === 2) return mobileApi.getFaceReviewQueue(100)
   return mobileApi.listPeople()
 }
 
@@ -50,7 +51,9 @@ export default function People() {
 }
 
 function Directory({ review }: { review: boolean }) {
-  const tabs = review ? ['등록된 인물', '확인 필요', '대표 얼굴 제안'] : ['등록된 인물']
+  const tabs = review ? ['등록된 인물', '대표 얼굴 제안', '확인 필요'] : ['등록된 인물']
+  const queryClient = useQueryClient()
+  const [edit, setEdit] = useState<{ id: number; name: string; draft: string } | null>(null)
   const [names, setNames] = useState<Record<number, string>>({})
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
   const { colors } = useTheme()
@@ -66,6 +69,7 @@ function Directory({ review }: { review: boolean }) {
   const jobs = React.useSyncExternalStore(faceQueue.subscribe, faceQueue.getSnapshot)
   const queued = jobs.length > 0
   const [busy, setBusy] = useState(false)
+  const [ignoringBatch, setIgnoringBatch] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
   type Result = Awaited<ReturnType<typeof load>>
@@ -85,7 +89,7 @@ function Directory({ review }: { review: boolean }) {
   function changePage(nextPage: number, nextSize = size) {
     if (nextPage === page && nextSize === size) return
     scrolled.current = false
-    snapshots.current.delete(2)
+    snapshots.current.delete(1)
     setData(undefined)
     setLoading(true)
     setSize(nextSize)
@@ -119,7 +123,7 @@ function Directory({ review }: { review: boolean }) {
             setTotal(count)
             const last = proposalPages(count, size) - 1
             if (page > last && !result.refreshing && !result.paused) {
-              snapshots.current.delete(2)
+              snapshots.current.delete(1)
               setData(undefined)
               setPage(last)
               return
@@ -225,8 +229,10 @@ function Directory({ review }: { review: boolean }) {
       snapshots.current.clear()
       setData(undefined)
       setSelectedReviewIds(new Set())
-    } catch {
-      Alert.alert('변경하지 못했습니다', '연결 상태를 확인하고 다시 시도해 주세요.')
+    } catch (e) {
+      Alert.alert('변경하지 못했습니다', e instanceof MobileApiError && e.status === 409
+        ? e.message
+        : '연결 상태를 확인하고 다시 시도해 주세요.')
     } finally {
       saveLock.current = false
       setBusy(false)
@@ -264,6 +270,34 @@ function Directory({ review }: { review: boolean }) {
 
   return (
     <>
+      {review && edit && (
+        <Modal transparent animationType="fade" onRequestClose={() => { if (!busy) setEdit(null) }}>
+          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={{ flex: 1, justifyContent: 'center', padding: 24, backgroundColor: colors.scrim }}>
+            <View style={{ padding: 20, gap: 16, borderRadius: 18, backgroundColor: colors.surface }}>
+              <Text style={[title, { fontWeight: '700' }]}>인물 이름 수정</Text>
+              <TextInput autoFocus selectTextOnFocus accessibilityLabel="새 인물 이름"
+                value={edit.draft} maxLength={100} editable={!busy}
+                onChangeText={draft => setEdit({ ...edit, draft })}
+                style={[title, { padding: 12, borderRadius: 10, backgroundColor: colors.surfaceElevated }]} />
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 24 }}>
+                <Pressable hitSlop={10} disabled={busy} onPress={() => setEdit(null)}>
+                  <Text style={title}>취소</Text>
+                </Pressable>
+                <Pressable hitSlop={10} disabled={busy || queued || !edit.draft.trim()}
+                  onPress={() => save(async () => {
+                    await mobileApi.renamePerson(edit.id, edit.draft.trim(), edit.name)
+                    void queryClient.invalidateQueries({ queryKey: ['mobile-media-detail'] })
+                    setEdit(null)
+                  })}>
+                  {busy ? <ActivityIndicator color={colors.accent} /> :
+                    <Text style={{ color: !edit.draft.trim() || queued ? colors.textMuted : colors.accent }}>저장</Text>}
+                </Pressable>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </Modal>
+      )}
       <View>
         <ScrollView
           horizontal
@@ -288,7 +322,7 @@ function Directory({ review }: { review: boolean }) {
         </ScrollView>
       </View>
 
-      {tab === 2 && (
+      {tab === 1 && (
         <View style={{ paddingHorizontal: 16, paddingBottom: 6, gap: 4 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
             <Text style={detail}>페이지당</Text>
@@ -333,7 +367,7 @@ function Directory({ review }: { review: boolean }) {
         </View>
       )}
 
-      {tab === 1 && reviewItems.length > 0 ? (
+      {tab === 2 && reviewItems.length > 0 ? (
         <View
           style={[
             styles.batchBar,
@@ -357,7 +391,7 @@ function Directory({ review }: { review: boolean }) {
             </Text>
           </Pressable>
 
-          <View style={{ flexDirection: 'row', gap: 6 }}>
+          <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
             <Pressable
               disabled={selectedReviewIds.size === 0 || busy || queued}
               onPress={() =>
@@ -392,12 +426,41 @@ function Directory({ review }: { review: boolean }) {
             >
               <Text style={[title, { fontSize: 12 }]}>아님</Text>
             </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={!selectedReviewIds.size || busy || queued}
+              onPress={() => {
+                const ids = Array.from(selectedReviewIds)
+                Alert.alert('선택한 ' + ids.length + '개를 무시할까요?',
+                  '같은 묶음의 얼굴도 함께 무시합니다. 사진은 유지됩니다.', [
+                    { text: '취소', style: 'cancel' },
+                    { text: '일괄 무시', onPress: () => save(async () => {
+                      setIgnoringBatch(true)
+                      try {
+                        const expected = Object.fromEntries(reviewItems
+                          .filter(item => selectedReviewIds.has(item.face_id))
+                          .map(item => [item.face_id, item.person_id]))
+                        await mobileApi.reviewFacesBatch(ids, 'ignore', expected)
+                      } finally {
+                        setIgnoringBatch(false)
+                      }
+                    }) },
+                  ])
+              }}
+              style={[styles.batchSecondaryBtn, {
+                backgroundColor: colors.surfaceElevated, borderColor: colors.borderStrong,
+                opacity: !selectedReviewIds.size || busy || queued ? 0.45 : 1,
+              }]}
+            >
+              {ignoringBatch ? <ActivityIndicator size="small" color={colors.text} /> :
+                <Text style={[title, { fontSize: 12 }]}>일괄 무시</Text>}
+            </Pressable>
           </View>
         </View>
       ) : null}
 
       <FlatList<DirectoryRow>
-        key={tab === 2 ? `proposals-${size}-${page}` : tab}
+        key={tab === 1 ? `proposals-${size}-${page}` : tab}
         data={rows}
         keyExtractor={(row) => 'id' in row ? String(row.id) : 'face_id' in row ? String(row.face_id) : row.cluster_id}
         numColumns={tab === 0 ? 3 : 1}
@@ -406,9 +469,9 @@ function Directory({ review }: { review: boolean }) {
         windowSize={3}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingHorizontal: 16, gap: tab === 0 ? 24 : 12, paddingBottom: 32, paddingTop: 6 }}
-        onScroll={tab === 2 ? (event) => { scrolled.current = event.nativeEvent.contentOffset.y > 0 } : undefined}
+        onScroll={tab === 1 ? (event) => { scrolled.current = event.nativeEvent.contentOffset.y > 0 } : undefined}
         scrollEventThrottle={100}
-        maintainVisibleContentPosition={tab === 2 ? { minIndexForVisible: 0 } : undefined}
+        maintainVisibleContentPosition={tab === 1 ? { minIndexForVisible: 0 } : undefined}
         refreshControl={
           <RefreshControl refreshing={pulling} onRefresh={() => {
             scrolled.current = false
@@ -426,9 +489,9 @@ function Directory({ review }: { review: boolean }) {
           if ('id' in row) {
             const person = row
             return (
+              <View key={person.id} style={{ width: '33.33%', alignItems: 'center' }}>
               <Pressable
-                key={person.id}
-                style={{ width: '33.33%', alignItems: 'center', gap: 5 }}
+                style={{ width: '100%', alignItems: 'center', gap: 5 }}
                 onPress={() => {
                   openCollection(person.name, { person_id: person.id })
                   router.push('/collection')
@@ -440,6 +503,14 @@ function Directory({ review }: { review: boolean }) {
                 </Text>
                 <Text style={detail}>{person.photo_count.toLocaleString()}장</Text>
               </Pressable>
+              {review && (
+                <Pressable accessibilityRole="button" accessibilityLabel={person.name + ' 이름 수정'}
+                  disabled={busy || queued} style={{ padding: 10, opacity: busy || queued ? 0.45 : 1 }}
+                  onPress={() => setEdit({ id: person.id, name: person.name, draft: person.name })}>
+                  <Text style={{ color: colors.accent, fontSize: 13 }}>이름 수정</Text>
+                </Pressable>
+              )}
+              </View>
             )
           }
           if ('face_id' in row) {
@@ -641,6 +712,8 @@ const styles = StyleSheet.create({
   busyText: { color: '#fff', fontSize: 13 },
   batchBar: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,

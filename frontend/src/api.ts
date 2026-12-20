@@ -14,6 +14,7 @@ import type {
   MediaFilter,
   MediaItem,
   MobileAdminStatus,
+  MobileBackupActivity,
   MobilePairingCreated,
   MobilePreset,
   PersonItem,
@@ -152,6 +153,7 @@ export const api = {
     root_abs_path: string
     thumb_location: 'local' | 'das'
     preview_cache_dir?: string | null
+    mobile_backup_base_rel_path?: string | null
     exclude_patterns?: string[]
     auto_sync_enabled?: boolean
     start_scan_now?: boolean
@@ -170,6 +172,8 @@ export const api = {
   refreshStorages: () => apiFetch<{ transitions: unknown[] }>('/api/storages/refresh', { method: 'POST' }),
 
   getIndexerStatus: () => apiFetch<IndexerStatus>('/api/indexer/status'),
+  getMobileBackupActivity: (limit = 50) =>
+    apiFetch<MobileBackupActivity>(`/api/mobile-backup/activity?limit=${limit}`),
   startIndexer: (storage_id?: number, job_type = 'incremental') =>
     apiFetch<IndexerStatus>('/api/indexer/start', {
       method: 'POST',
@@ -209,7 +213,10 @@ export const api = {
     if (filter.raw_ext) p.set('raw_ext', filter.raw_ext)
     if (filter.raw_pair_filter) p.set('raw_pair_filter', filter.raw_pair_filter)
     if (filter.stack_pairs !== undefined) p.set('stack_pairs', String(filter.stack_pairs))
-    if (filter.tag_ids?.length) p.set('tag_ids', filter.tag_ids.join(','))
+    if (filter.tag_ids?.length) {
+      p.set('tag_ids', filter.tag_ids.join(','))
+      if (filter.tag_match === 'or') p.set('tag_match', 'or')
+    }
     if (filter.album_id != null) p.set('album_id', String(filter.album_id))
     if (filter.person_id != null) p.set('person_id', String(filter.person_id))
     if (filter.place_country) p.set('place_country', filter.place_country)
@@ -325,10 +332,13 @@ export const api = {
       by_ext: Array<{ ext: string; count: number; total_bytes: number }>
     }>('/api/raw/summary'),
 
-  getDirectories: (storage_id?: number) =>
-    apiFetch<{ directories: DirectoryEntry[] }>(
-      `/api/directories${storage_id != null ? `?storage_id=${storage_id}` : ''}`,
-    ),
+  getDirectories: (storage_id?: number, album_id?: number) => {
+    const params = new URLSearchParams()
+    if (storage_id != null) params.set('storage_id', String(storage_id))
+    if (album_id != null) params.set('album_id', String(album_id))
+    const qs = params.toString()
+    return apiFetch<{ directories: DirectoryEntry[] }>(`/api/directories${qs ? `?${qs}` : ''}`)
+  },
 
   getFacets: () =>
     apiFetch<{
@@ -345,7 +355,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name, description, media_ids }),
     }),
+  unlinkAlbum: (albumId: number, ruleId: number) =>
+    apiFetch<{ ok: boolean }>(`/api/albums/${albumId}/rules/${ruleId}`, { method: 'DELETE' }),
   saveToAlbumFromFilter: (payload: {
+    auto_add?: boolean
+    recursive?: boolean
+    folders?: { storage_id: number; dir_path: string }[]
     mode: 'create' | 'append'
     album_id?: number | null
     name?: string | null
@@ -412,7 +427,7 @@ export const api = {
   resumeAI: () => apiFetch<AIWorkerStatus>('/api/ai/resume', { method: 'POST' }),
 
   listPeople: () => apiFetch<{ people: PersonItem[] }>('/api/ai/people'),
-  updatePerson: (id: number, payload: { name?: string; cover_face_id?: number }) =>
+  updatePerson: (id: number, payload: { name?: string; expected_name?: string; cover_face_id?: number }) =>
     apiFetch<{ ok: boolean }>(`/api/ai/people/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
@@ -459,6 +474,7 @@ export const api = {
   reviewFacesBatch: (
     face_ids: number[],
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
+    expected_people?: Record<number, number>,
   ) =>
     apiFetch<{
       ok: boolean
@@ -466,7 +482,7 @@ export const api = {
       reid?: { auto_confirmed: number; needs_review: number; unassigned: number } | null
     }>('/api/ai/faces/review/batch', {
       method: 'POST',
-      body: JSON.stringify({ face_ids, action, background_reid: true }),
+      body: JSON.stringify({ face_ids, action, expected_people, background_reid: true }),
     }),
   runReID: () =>
     apiFetch<{ ok: boolean; reid: { auto_confirmed: number; needs_review: number; unassigned: number } }>(

@@ -197,12 +197,28 @@ def build_smart_search_sql(q: str) -> tuple[str, list[str]]:
     params: list[str] = []
 
     for tok in raw_tokens:
-        terms = expand_search_token(tok)
+        is_hashtag = tok.startswith("#")
+        clean_tok = tok.lstrip("#").strip() if is_hashtag else tok
+        if not clean_tok:
+            continue
+        terms = expand_search_token(clean_tok)
         if not terms:
             continue
 
-        fts_expr = " OR ".join(f'"{t}"*' for t in terms)
         terms_delim = "\x1f".join(t.lower() for t in terms)
+        if is_hashtag:
+            token_clauses.append(
+                "("
+                "m.id IN ("
+                "SELECT mt.media_id FROM media_tags mt JOIN tags tg ON tg.id = mt.tag_id "
+                "WHERE dasfolio_contains_any(tg.name, ?) = 1"
+                ")"
+                ")"
+            )
+            params.append(terms_delim)
+            continue
+
+        fts_expr = " OR ".join(f'"{t}"*' for t in terms)
 
         token_clauses.append(
             "("

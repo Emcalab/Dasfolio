@@ -100,6 +100,23 @@ def get_scene_runtime_info() -> dict[str, Any]:
         }
 
 
+AESTHETIC_POSITIVE_PROMPTS: list[str] = [
+    "a stunning, crisp, well-composed photograph with beautiful lighting and vivid natural colors",
+    "a joyful, natural portrait photograph of smiling people in sharp focus",
+    "a breathtaking scenic travel landscape, golden hour sunset, or memorable vacation photograph",
+    "an aesthetic, appetizing food photo or charming cafe moment with pleasing bokeh",
+    "a candid, heartwarming photograph of family, friends, or cute pets",
+]
+
+AESTHETIC_NEGATIVE_PROMPTS: list[str] = [
+    "a blurry, out of focus, shaky, or motion blurred photograph",
+    "a dark, severely underexposed, muddy, or noisy accidental photo",
+    "a plain wall, floor, ceiling, fire hydrant, utility box, sign, or mundane object",
+    "a document, receipt, invoice, paper text, barcode, qr code, or whiteboard",
+    "a phone screenshot, chat message screen, webpage, app interface, or computer monitor",
+]
+
+
 class SigLIP2Engine:
     """Lazy-loaded SigLIP 2 engine running on Apple Silicon MPS (auto BF16 with FP32 fallback)."""
 
@@ -111,6 +128,8 @@ class SigLIP2Engine:
         self._device: Any = None
         self._dtype: Any = None
         self._vocab_embs: np.ndarray | None = None
+        self._aesthetic_pos_embs: np.ndarray | None = None
+        self._aesthetic_neg_embs: np.ndarray | None = None
         self._logit_scale: float = 100.0
         self._logit_bias: float = -10.0
 
@@ -146,9 +165,11 @@ class SigLIP2Engine:
                 self._logit_scale = 110.0
                 self._logit_bias = -12.0
 
-            # Precompute vocabulary text embeddings once
+            # Precompute vocabulary & aesthetic text embeddings once
             prompts = [p for _, p in SCENE_VOCABULARY]
             self._vocab_embs = self._encode_texts_unlocked(prompts)
+            self._aesthetic_pos_embs = self._encode_texts_unlocked(AESTHETIC_POSITIVE_PROMPTS)
+            self._aesthetic_neg_embs = self._encode_texts_unlocked(AESTHETIC_NEGATIVE_PROMPTS)
 
     def _encode_texts_unlocked(self, texts: list[str]) -> np.ndarray:
         import torch
@@ -220,6 +241,111 @@ class SigLIP2Engine:
 
         accepted.sort(key=lambda x: x[1], reverse=True)
         return img_vec, accepted[:max_tags]
+
+    def score_aesthetic_matrix(
+        self,
+        vecs: np.ndarray,
+        model_id: str = MODEL_ID,
+    ) -> np.ndarray:
+        """Compute zero-shot aesthetic best-shot scores (-80..+80) for an (N, D) matrix of L2-normalized SigLIP 2 vectors."""
+        self._ensure_loaded(model_id=model_id)
+        with self._lock:
+            assert self._aesthetic_pos_embs is not None
+            assert self._aesthetic_neg_embs is not None
+            pos_embs = self._aesthetic_pos_embs
+            neg_embs = self._aesthetic_neg_embs
+
+        mat = np.asarray(vecs, dtype=np.float32)
+        if mat.ndim == 1:
+            mat = mat[None, :]
+        # Cosine similarity margin: best positive match + mean positive, minus stronger penalty for best negative match
+        pos_sims = mat @ pos_embs.T
+        neg_sims = mat @ neg_embs.T
+        pos_score = pos_sims.max(axis=1) + 0.35 * pos_sims.mean(axis=1)
+        neg_score = neg_sims.max(axis=1) + 0.35 * neg_sims.mean(axis=1)
+        # Typical SigLIP 2 cosine margins sit in [-0.10, +0.10]; scale cleanly to [-80, +80]
+        scaled = (pos_score - 1.25 * neg_score) * 500.0
+        return np.clip(np.round(scaled, 2), -80.0, 80.0).astype(np.float32)
+
+    def score_aesthetic_vector(
+        self,
+        img_vec: np.ndarray,
+        model_id: str = MODEL_ID,
+    ) -> float:
+        return float(self.score_aesthetic_matrix(img_vec, model_id=model_id)[0])
+
+
+def backfill_aesthetic_scores_db(
+    db: Database,
+    *,
+    model_id: str | None = None,
+    chunk_size: int = 2048,
+    force: bool = False,
+) -> int:
+    """Fast vectorized backfill of media_items.aesthetic_score from stored SigLIP 2 embeddings."""
+    where_clause = (
+        "a.scene_embedding_blob IS NOT NULL AND m.is_missing = 0"
+        if force
+        else "a.scene_embedding_blob IS NOT NULL AND m.aesthetic_score IS NULL AND m.is_missing = 0"
+    )
+    with db.read() as conn:
+        has_any = conn.execute(
+            f"""
+            SELECT 1 FROM ai_media_state a
+            JOIN media_items m ON m.id = a.media_id
+            WHERE {where_clause}
+            LIMIT 1
+            """
+        ).fetchone()
+    if has_any is None:
+        return 0
+
+    engine = get_scene_engine()
+    active_model_id = model_id or db.get_runtime_settings().scene_model_id
+    engine._ensure_loaded(model_id=active_model_id)
+    assert engine._aesthetic_pos_embs is not None
+    expected_dim = int(engine._aesthetic_pos_embs.shape[1])
+    expected_bytes = expected_dim * 4
+
+    updated = 0
+    last_id = 0
+    while True:
+        with db.read() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT a.media_id, a.scene_embedding_blob
+                FROM ai_media_state a
+                JOIN media_items m ON m.id = a.media_id
+                WHERE {where_clause} AND a.media_id > ?
+                ORDER BY a.media_id ASC
+                LIMIT ?
+                """,
+                (last_id, chunk_size),
+            ).fetchall()
+        if not rows:
+            break
+        last_id = int(rows[-1]["media_id"])
+
+        mids: list[int] = []
+        vecs: list[np.ndarray] = []
+        for r in rows:
+            blob = r["scene_embedding_blob"]
+            if blob is None or len(blob) != expected_bytes:
+                continue
+            mids.append(int(r["media_id"]))
+            vecs.append(np.frombuffer(blob, dtype=np.float32))
+        if not vecs:
+            continue
+
+        scores = engine.score_aesthetic_matrix(np.vstack(vecs), model_id=active_model_id)
+        pairs = [(float(sc), mid) for sc, mid in zip(scores.tolist(), mids)]
+        with db.write() as conn:
+            conn.executemany(
+                "UPDATE media_items SET aesthetic_score = ? WHERE id = ?",
+                pairs,
+            )
+        updated += len(pairs)
+    return updated
 
 
 def semantic_search_db(

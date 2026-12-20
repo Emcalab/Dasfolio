@@ -254,6 +254,10 @@ def deduplicate_same_name_people(db: Database) -> int:
         for grp in groups.values():
             if len(grp) < 2:
                 continue
+            # A user may have renamed a candidate since the read snapshot.
+            if any(not conn.execute("SELECT 1 FROM people WHERE id=? AND name=? AND hidden=0",
+                                    (r["id"], r["name"])).fetchone() for r in grp):
+                continue
             primary = grp[0]
             primary_id = int(primary["id"])
             primary_name = normalize_person_name(primary["name"])

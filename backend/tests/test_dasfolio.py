@@ -708,3 +708,35 @@ def test_ignore_face_proposal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert [p["face_ids"] for p in client.get(url).json()["proposals"]] == [[ids[4]]]
         with db.read() as conn:
             assert conn.execute("SELECT person_id FROM face_detections WHERE id=?", (ids[3],)).fetchone()[0]
+
+
+def test_scheduled_folder_album_with_real_incremental_scan(tmp_path, monkeypatch):
+    from dasfolio.album_rules import AlbumSync
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr(AlbumSync, "startup_seconds", 0.05)
+    monkeypatch.setattr(AlbumSync, "poll_seconds", 0.1)
+    root = tmp_path / "library"
+    root.mkdir()
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        settings = client.patch("/api/settings/runtime", json={"album_scan_hours":0, "auto_backup_to_das":False})
+        assert settings.json()["runtime"]["album_scan_hours"] == 0
+        sid = client.post("/api/storages", json={"name":"Album test", "root_abs_path":str(root),
+                          "start_scan_now":False}).json()["id"]
+        result = client.post("/api/albums/save-from-filter",json={"name":"Linked", "auto_add":True,
+            "recursive":True, "filter":{"storage_id":sid,"dir_path":"Photos"}})
+        assert result.json()["added_count"] == 0
+        _make_jpeg(root / "Photos" / "2025" / "sample.jpg", (10,20,30))
+        _make_jpeg(root / "Photos2" / "sample2.jpg", (30,40,50))
+        time.sleep(0.3)
+        assert client.get("/api/indexer/status").json()["state"] == "idle"
+        client.patch("/api/settings/runtime",json={"album_scan_hours":24})
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if client.get("/api/albums").json()["albums"][0]["item_count"] == 1:
+                break
+            time.sleep(0.1)
+        with app.state.dasfolio.db.read() as conn:
+            assert conn.execute("SELECT count(*) FROM index_jobs").fetchone()[0] == 1
+            assert [r[0] for r in conn.execute("""SELECT filename FROM media_items
+                JOIN album_items ON media_id=id""")] == ["sample.jpg"]

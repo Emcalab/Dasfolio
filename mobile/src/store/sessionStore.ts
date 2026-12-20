@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { configureMobileApi, mobileApi } from '@/api/client'
+import { useBackupStore } from '@/store/backupStore'
 import {
   DEFAULT_APP_PREFS,
   StoredAppPrefs,
@@ -59,9 +60,13 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       prefs,
       revokedBanner: null,
     })
+    if (!prefs.biometricLockEnabled) {
+      void useBackupStore.getState().hydrateForSession(creds.meta)
+    }
   },
 
   completePairing: async (token, meta) => {
+    await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: false })
     await saveCredentials(token, meta)
     configureMobileApi({
       origin: meta.origin,
@@ -73,11 +78,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       },
     })
     set({ phase: 'ready', token, meta, revokedBanner: null })
+    void useBackupStore.getState().hydrateForSession(meta)
   },
 
   setUnlocked: () => {
-    if (get().token && get().meta) {
+    const { token, meta } = get()
+    if (token && meta) {
       set({ phase: 'ready' })
+      void useBackupStore.getState().hydrateForSession(meta)
     }
   },
 
@@ -89,6 +97,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   signOut: async () => {
+    // Abort in-flight backup chunks & wipe local backup SQLite/prefs BEFORE clearing session!
+    await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: true })
     try {
       await mobileApi.logout()
     } catch {
@@ -100,6 +110,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   handleRevoked: async (reason) => {
+    await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: true })
     await wipeAllCredentialsAndCache()
     configureMobileApi({ origin: '', token: '', onRevoked: null })
     set({
@@ -119,8 +130,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   refreshSessionMeta: async () => {
     const { token, meta } = get()
     if (!token || !meta) return
+    const startedToken = token
+    const startedDeviceId = meta.deviceId
     try {
       const latest = await mobileApi.getSession()
+      // Guard against logout / revocation / re-pairing while getSession() was in flight
+      const current = get()
+      if (current.token !== startedToken || current.meta?.deviceId !== startedDeviceId) {
+        return
+      }
       const updatedMeta: StoredSessionMeta = {
         ...meta,
         displayName: latest.display_name,
@@ -138,6 +156,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         catalogEpoch: updatedMeta.catalogEpoch,
       })
       set({ meta: updatedMeta })
+      if (get().phase === 'ready') {
+        void useBackupStore.getState().hydrateForSession(updatedMeta)
+      }
     } catch {
       // Offline or transient error: keep cached session meta
     }

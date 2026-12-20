@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, type ErrorInfo, type ReactNode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Calendar,
@@ -10,9 +10,11 @@ import {
   Download,
   Film,
   Flag,
+  Folder,
   FolderOpen,
   FolderTree,
   HardDrive,
+  Hash,
   Heart,
   Image as ImageIcon,
   Layers,
@@ -35,14 +37,55 @@ import {
 import { api, formatBytes, formatDuration } from './api'
 import { AddStorageModal } from './components/AddStorageModal'
 import { AIInstallProgressModal } from './components/AIInstallProgressModal'
-import { AuditView } from './components/AuditView'
-import { DashboardView } from './components/DashboardView'
-import { DetailModal } from './components/DetailModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
-import { MapPlacesView } from './components/MapPlacesView'
 import { FolderTreeView } from './components/FolderTreeView'
-import { PeopleAIView, type PeopleSnapshot } from './components/PeopleAIView'
-import { SettingsView } from './components/SettingsView'
+import type { PeopleSnapshot } from './components/PeopleAIView'
+
+const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
+const DashboardView = lazy(() => import('./components/DashboardView').then((m) => ({ default: m.DashboardView })))
+const DetailModal = lazy(() => import('./components/DetailModal').then((m) => ({ default: m.DetailModal })))
+const MapPlacesView = lazy(() => import('./components/MapPlacesView').then((m) => ({ default: m.MapPlacesView })))
+const PeopleAIView = lazy(() => import('./components/PeopleAIView').then((m) => ({ default: m.PeopleAIView })))
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
+
+function LazyViewFallback() {
+  return (
+    <div className="flex-1 flex items-center justify-center py-24 text-xs text-[#8E8E93]">
+      <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#0A84FF]" />
+      화면을 불러오는 중...
+    </div>
+  )
+}
+
+export class LazyErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false }
+  static getDerivedStateFromError() {
+    return { hasError: true }
+  }
+  componentDidCatch(_err: Error, _info: ErrorInfo) {
+    // Error captured by boundary fallback
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center gap-3 py-24 text-xs text-[#8E8E93]">
+          <p>화면을 불러오는 중 오류가 발생했습니다.</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-3 py-1.5 rounded-lg bg-[#0A84FF] text-white font-medium"
+          >
+            새로고침
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 import type {
   AIReadiness,
   AIWorkerStatus,
@@ -51,6 +94,7 @@ import type {
   IndexerStatus,
   MediaFilter,
   MediaItem,
+  MobileBackupActivity,
   NavTab,
   SettingsPayload,
   SmartCategory,
@@ -123,6 +167,40 @@ const INITIAL_AI_READINESS: AIReadiness = {
   any_busy: false,
 }
 
+const MEDIA_TYPE_ORDER = ['photo', 'raw', 'video'] as const
+type SingleMediaType = (typeof MEDIA_TYPE_ORDER)[number]
+const MEDIA_TYPE_LABELS: Record<SingleMediaType, string> = {
+  photo: '사진',
+  raw: 'RAW',
+  video: '동영상',
+}
+
+function parseMediaTypes(value?: string): SingleMediaType[] {
+  if (!value) return []
+  const set = new Set<SingleMediaType>()
+  for (const part of value.split(',')) {
+    const t = part.trim().toLowerCase()
+    if (t === 'photo' || t === 'raw' || t === 'video') set.add(t)
+  }
+  return MEDIA_TYPE_ORDER.filter((t) => set.has(t))
+}
+
+function toggleMediaType(current: string | undefined, target: SingleMediaType | undefined): string | undefined {
+  if (!target) return undefined
+  const active = new Set(parseMediaTypes(current))
+  if (active.has(target)) active.delete(target)
+  else active.add(target)
+  const next = MEDIA_TYPE_ORDER.filter((t) => active.has(t))
+  if (next.length === 0 || next.length === MEDIA_TYPE_ORDER.length) return undefined
+  return next.join(',')
+}
+
+function formatMediaTypes(value?: string): string {
+  return parseMediaTypes(value)
+    .map((t) => MEDIA_TYPE_LABELS[t])
+    .join(' · ')
+}
+
 export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
@@ -130,6 +208,7 @@ export default function App() {
   const peopleSnapshot = useMemo<{ current?: PeopleSnapshot }>(() => ({}), [settings?.bootstrap?.db_path, settings?.catalog_epoch])
   const [storages, setStorages] = useState<StorageItem[]>([])
   const [indexerStatus, setIndexerStatus] = useState<IndexerStatus>(INITIAL_STATUS)
+  const [mobileBackupActivity, setMobileBackupActivity] = useState<MobileBackupActivity | null>(null)
   const [aiStatus, setAiStatus] = useState<AIWorkerStatus>(INITIAL_AI_STATUS)
   const [aiReadiness, setAiReadiness] = useState<AIReadiness>(INITIAL_AI_READINESS)
   const [toast, setToast] = useState<string | null>(null)
@@ -168,12 +247,17 @@ export default function App() {
     years: Array<{ year: number; count: number }>
   } | null>(null)
   const [albums, setAlbums] = useState<Album[]>([])
+  const [albumInnerView, setAlbumInnerView] = useState<'all' | 'folders'>('all')
+  const [albumFolders, setAlbumFolders] = useState<DirectoryEntry[]>([])
   const [smartCategories, setSmartCategories] = useState<SmartCategory[]>([])
   const [timelineBuckets, setTimelineBuckets] = useState<
     Array<{ year: number; month: number | null; count: number }>
   >([])
   const [expandedSidebarYears, setExpandedSidebarYears] = useState<Record<number, boolean>>({})
   const [expandedExploreYear, setExpandedExploreYear] = useState<number | null>(null)
+  const [showTagPicker, setShowTagPicker] = useState(false)
+  const [tagPickerQuery, setTagPickerQuery] = useState('')
+  const [tagPickerCat, setTagPickerCat] = useState<'all' | 'person' | 'scene' | 'place' | 'user' | 'folder'>('all')
   const [newAlbumName, setNewAlbumName] = useState('')
   const [showCreateAlbumModal, setShowCreateAlbumModal] = useState(false)
   const [modalAlbumName, setModalAlbumName] = useState('')
@@ -184,6 +268,10 @@ export default function App() {
   const [saveAlbumSource, setSaveAlbumSource] = useState<'filter' | 'selection'>('filter')
   const [saveAlbumMode, setSaveAlbumMode] = useState<'create' | 'append'>('create')
   const [saveAlbumName, setSaveAlbumName] = useState('')
+  const [autoAdd, setAutoAdd] = useState(false)
+  const [includeChildren, setIncludeChildren] = useState(true)
+  const [albumFilter, setAlbumFilter] = useState<MediaFilter>({})
+  const [linkedFolders, setLinkedFolders] = useState<{ storage_id: number; dir_path: string }[]>([])
   const [saveAlbumDesc, setSaveAlbumDesc] = useState('')
   const [saveTargetAlbumId, setSaveTargetAlbumId] = useState<string>('')
   const [savingToAlbum, setSavingToAlbum] = useState(false)
@@ -270,6 +358,7 @@ export default function App() {
   )
 
   const reidEvent = useRef(0)
+  const backupEventRef = useRef(0)
   const metaInFlightRef = useRef(false)
   const metaPendingRef = useRef(false)
 
@@ -280,8 +369,9 @@ export default function App() {
     }
     metaInFlightRef.current = true
     const reidAtStart = reidEvent.current
+    const backupAtStart = backupEventRef.current
     try {
-      const [sPayload, stRes, idxRes, aiRes, albRes, smartRes, bucketRes] = await Promise.all([
+      const [sPayload, stRes, idxRes, aiRes, albRes, smartRes, bucketRes, backupActRes] = await Promise.all([
         api.getSettings(),
         api.listStorages(),
         api.getIndexerStatus(),
@@ -289,6 +379,7 @@ export default function App() {
         api.listAlbums(),
         api.listSmartCategories(),
         api.getTimelineBuckets().catch(() => ({ buckets: [] })),
+        api.getMobileBackupActivity(50).catch(() => null),
       ])
       setSettings(sPayload)
       setStorages(stRes.storages)
@@ -298,6 +389,9 @@ export default function App() {
       setAlbums(albRes.albums)
       setSmartCategories(smartRes.smart_categories)
       setTimelineBuckets(bucketRes.buckets || [])
+      if (backupActRes && backupAtStart === backupEventRef.current) {
+        setMobileBackupActivity(backupActRes)
+      }
     } catch {
       // ignore on boot
     } finally {
@@ -319,7 +413,9 @@ export default function App() {
     es.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(ev.data)
-        if (parsed.type === 'indexer_status' && parsed.data) {
+        if (parsed.type === 'albums_updated') {
+          void loadMetaState()
+        } else if (parsed.type === 'indexer_status' && parsed.data) {
           const nextIdx = parsed.data as IndexerStatus
           setIndexerStatus(nextIdx)
           // Only refresh metadata when transitioning into 'completed', not on initial SSE snapshot
@@ -348,6 +444,9 @@ export default function App() {
           prevAiBusy = Boolean(nextReady.any_busy)
         } else if (parsed.type === 'photo_stacks_ready') {
           setStackState('ready')
+        } else if (parsed.type === 'mobile_backup_status' && parsed.data) {
+          backupEventRef.current++
+          setMobileBackupActivity(parsed.data as MobileBackupActivity)
         } else if (parsed.type === 'storage_status') {
           loadMetaState()
         } else if (parsed.type === 'das_connected_notice' && parsed.data?.message) {
@@ -448,6 +547,26 @@ export default function App() {
       api.listSmartCategories().then((r) => setSmartCategories(r.smart_categories)).catch(() => {})
     }
   }, [tab, effectiveFilter, loadMedia])
+
+  useEffect(() => {
+    if (filter.album_id == null) {
+      setAlbumFolders([])
+      setAlbumInnerView('all')
+      return
+    }
+    let cancelled = false
+    api
+      .getDirectories(undefined, filter.album_id)
+      .then((r) => {
+        if (!cancelled) setAlbumFolders(r.directories)
+      })
+      .catch(() => {
+        if (!cancelled) setAlbumFolders([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [filter.album_id])
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -579,11 +698,13 @@ export default function App() {
       chips.push({ label: '지도 선택 영역', className: 'bg-[#FF453A]/15 text-[#FF6961]' })
     }
     if (f.media_type) {
-      const mtLabel = f.media_type === 'raw' ? 'RAW' : f.media_type === 'video' ? '동영상' : '사진'
-      chips.push({
-        label: f.raw_ext ? `${mtLabel} (${f.raw_ext.replace('.', '').toUpperCase()})` : mtLabel,
-        className: 'bg-[#32ADE6]/15 text-[#64D2FF]',
-      })
+      const mtLabel = formatMediaTypes(f.media_type)
+      if (mtLabel) {
+        chips.push({
+          label: f.raw_ext ? `${mtLabel} (${f.raw_ext.replace('.', '').toUpperCase()})` : mtLabel,
+          className: 'bg-[#32ADE6]/15 text-[#64D2FF]',
+        })
+      }
     }
     if (f.raw_pair_filter) {
       chips.push({
@@ -630,7 +751,15 @@ export default function App() {
       chips.push({ label: `검색: "${f.q.trim()}"`, className: 'bg-white/[0.1] text-white' })
     }
     if (f.tag_ids && f.tag_ids.length > 0) {
-      chips.push({ label: `태그 ${f.tag_ids.length}개`, className: 'bg-white/[0.08] text-[#D1D1D6]' })
+      const names = f.tag_ids.map((id) => {
+        const found = facets?.tags.find((t) => t.id === id)
+        return found ? `#${found.name}` : `#${id}`
+      })
+      const modeLabel = f.tag_ids.length > 1 ? (f.tag_match === 'or' ? ' (OR)' : ' (AND)') : ''
+      chips.push({
+        label: `${names.slice(0, 3).join(f.tag_match === 'or' ? ' / ' : ' + ')}${names.length > 3 ? ` 외 ${names.length - 3}` : ''}${modeLabel}`,
+        className: 'bg-[#30D158]/15 text-[#30D158]',
+      })
     }
     return chips
   }
@@ -680,8 +809,10 @@ export default function App() {
     else if (filter.gps_source === 'none') parts.push('GPS 없음')
     if (filter.camera_model) parts.push(filter.camera_model)
     if (filter.lens_model) parts.push(filter.lens_model)
-    if (filter.media_type === 'raw') parts.push('RAW')
-    else if (filter.media_type === 'video') parts.push('동영상')
+    if (filter.media_type) {
+      const mtLabel = formatMediaTypes(filter.media_type)
+      if (mtLabel) parts.push(mtLabel)
+    }
     if (filter.favorite) parts.push('즐겨찾기')
     if (filter.pick_flag === 'pick') parts.push('선별')
     if (filter.min_rating) parts.push(`★${filter.min_rating}+`)
@@ -689,10 +820,19 @@ export default function App() {
     return parts.filter(Boolean).slice(0, 3).join(' · ')
   }
 
-  function openSaveToAlbumModal(source: 'filter' | 'selection' = 'filter') {
+  function openSaveToAlbumModal(source: 'filter' | 'selection' = 'filter',
+    special?: { filter: MediaFilter; name: string; folders?: typeof linkedFolders }) {
+    if (!special && source === 'filter' && semanticMode && effectiveFilter.q) {
+      notify('AI 장면 검색 결과는 사진을 선택해 저장해 주세요. 자동 추가는 일반 검색을 지원합니다.')
+      return
+    }
+    setAutoAdd(!!special)
+    setIncludeChildren(true)
+    setLinkedFolders(special?.folders ?? [])
+    setAlbumFilter(special?.filter ?? effectiveFilter)
     setSaveAlbumSource(source)
     setSaveAlbumError(null)
-    setSaveAlbumName(suggestAlbumNameFromFilter())
+    setSaveAlbumName(special?.name ?? suggestAlbumNameFromFilter())
     setSaveAlbumDesc('')
     setSaveAlbumMode('create')
     setSaveTargetAlbumId(albums[0] ? String(albums[0].id) : '')
@@ -716,7 +856,10 @@ export default function App() {
         album_id: saveAlbumMode === 'append' ? Number(saveTargetAlbumId) : null,
         name: saveAlbumMode === 'create' ? saveAlbumName.trim() : null,
         description: saveAlbumMode === 'create' ? saveAlbumDesc.trim() : '',
-        filter: saveAlbumSource === 'filter' ? effectiveFilter : undefined,
+        filter: saveAlbumSource === 'filter' ? albumFilter : undefined,
+        auto_add: autoAdd,
+        recursive: autoAdd && includeChildren,
+        folders: linkedFolders,
         media_ids: saveAlbumSource === 'selection' ? Array.from(selectedIds) : null,
       })
       setShowSaveAlbumModal(false)
@@ -724,6 +867,7 @@ export default function App() {
       setSaveAlbumDesc('')
       if (saveAlbumSource === 'selection') setSelectedIds(new Set())
       notify(
+        autoAdd ? `'${res.album_name}' 자동 추가 설정 완료 · 지금 ${res.added_count}개 추가` :
         saveAlbumMode === 'create'
           ? `'${res.album_name}' 앨범을 만들고 ${res.total_in_album.toLocaleString()}장을 저장했습니다.`
           : `'${res.album_name}' 앨범에 ${res.added_count.toLocaleString()}장을 추가했습니다. (총 ${res.total_in_album.toLocaleString()}장)`,
@@ -1326,6 +1470,8 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 flex flex-col">
+        <LazyErrorBoundary>
+        <Suspense fallback={<LazyViewFallback />}>
         {tab === 'dashboard' && (
           <DashboardView
             storages={storages}
@@ -1366,30 +1512,192 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-2">
                 {/* macOS Search Field */}
                 <div className="relative flex-1 min-w-[220px] max-w-md">
-                  <Search className="w-3.5 h-3.5 text-[#636366] absolute left-3 top-1/2 -translate-y-1/2" />
+                  {loadingMedia || searchInput.trim() !== (filter.q || '') ? (
+                    <Loader2 className="w-3.5 h-3.5 text-[#0A84FF] animate-spin absolute left-3 top-1/2 -translate-y-1/2" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5 text-[#636366] absolute left-3 top-1/2 -translate-y-1/2" />
+                  )}
                   <input
                     value={searchInput}
                     onChange={(e) => setSearchInput(e.target.value)}
                     placeholder={
                       semanticMode
                         ? 'AI 장면 검색 (바다 노을, 카페, 눈 오는 산...)'
-                        : '검색 (장소, 인물, 카메라, 파일명, 태그)'
+                        : '검색 (#태그, 장소, 인물, 카메라, 파일명)'
                     }
-                    className={`w-full rounded-lg bg-white/[0.06] border pl-8 pr-7 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] transition ${
+                    className={`w-full rounded-lg bg-white/[0.06] border pl-8 pr-16 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] transition ${
                       semanticMode
                         ? 'border-[#0A84FF]/70 bg-[#0A84FF]/[0.07]'
                         : 'border-white/[0.07] focus:border-white/[0.2]'
                     }`}
                   />
-                  {searchInput && (
-                    <button
-                      onClick={() => setSearchInput('')}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#636366] hover:text-white"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+                    {(loadingMedia || searchInput.trim() !== (filter.q || '')) && (
+                      <span className="text-[10px] text-[#64B5FF] font-medium">검색 중…</span>
+                    )}
+                    {searchInput && (
+                      <button
+                        onClick={() => setSearchInput('')}
+                        className="text-[#636366] hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {tab === 'timeline' && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !showTagPicker
+                        setShowTagPicker(next)
+                        if (next && !facets) {
+                          api.getFacets().then(setFacets).catch(() => {})
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs transition ${
+                        (filter.tag_ids?.length ?? 0) > 0 || showTagPicker
+                          ? 'bg-[#30D158]/15 text-[#30D158] font-medium'
+                          : 'bg-white/[0.06] text-[#98989D] hover:text-[#F5F5F7]'
+                      }`}
+                    >
+                      <Hash className="w-3 h-3" />
+                      태그
+                      {(filter.tag_ids?.length ?? 0) > 0 ? ` (${filter.tag_ids!.length})` : ''}
+                    </button>
+                    {showTagPicker && (
+                      <div className="absolute left-0 top-full mt-1.5 w-80 rounded-xl border border-white/[0.12] bg-[#1C1C20] shadow-2xl p-3 space-y-2.5 z-40">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-[#F5F5F7]">
+                            해시태그 다중 선택
+                          </span>
+                          <div className="inline-flex items-center rounded-md bg-white/[0.06] p-[2px] text-[10.5px]">
+                            <button
+                              type="button"
+                              onClick={() => setFilter((f) => ({ ...f, tag_match: 'and' }))}
+                              className={`px-2 py-0.5 rounded-[4px] transition ${
+                                (filter.tag_match || 'and') === 'and'
+                                  ? 'bg-[#0A84FF] text-white font-medium'
+                                  : 'text-[#98989D] hover:text-white'
+                              }`}
+                              title="선택한 태그를 모두 포함하는 사진"
+                            >
+                              AND (모두)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFilter((f) => ({ ...f, tag_match: 'or' }))}
+                              className={`px-2 py-0.5 rounded-[4px] transition ${
+                                filter.tag_match === 'or'
+                                  ? 'bg-[#30D158] text-[#111113] font-medium'
+                                  : 'text-[#98989D] hover:text-white'
+                              }`}
+                              title="선택한 태그 중 하나라도 포함하는 사진"
+                            >
+                              OR (하나 이상)
+                            </button>
+                          </div>
+                        </div>
+                        <input
+                          value={tagPickerQuery}
+                          onChange={(e) => setTagPickerQuery(e.target.value)}
+                          placeholder="인물·장면·장소 태그 검색..."
+                          className="w-full rounded-lg bg-white/[0.06] border border-white/[0.08] px-2.5 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                        />
+                        <div className="flex flex-wrap gap-1 text-[10.5px]">
+                          {(
+                            [
+                              ['all', '전체'],
+                              ['person', '인물'],
+                              ['scene', 'AI 장면'],
+                              ['place', '장소'],
+                              ['user', '사용자'],
+                              ['folder', '폴더'],
+                            ] as const
+                          ).map(([cat, label]) => (
+                            <button
+                              key={cat}
+                              type="button"
+                              onClick={() => setTagPickerCat(cat)}
+                              className={`px-2 py-0.5 rounded-md transition ${
+                                tagPickerCat === cat
+                                  ? 'bg-white/[0.16] text-white font-medium'
+                                  : 'bg-white/[0.05] text-[#98989D] hover:text-white'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="max-h-56 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
+                          {(facets?.tags || [])
+                            .filter((t) => {
+                              if (tagPickerCat !== 'all' && t.category !== tagPickerCat) return false
+                              const q = tagPickerQuery.trim().toLowerCase().replace(/^#/, '')
+                              if (q && !t.name.toLowerCase().includes(q)) return false
+                              return true
+                            })
+                            .slice(0, 120)
+                            .map((t) => {
+                              const selected = filter.tag_ids?.includes(t.id) ?? false
+                              return (
+                                <button
+                                  key={t.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setFilter((prev) => {
+                                      const curr = prev.tag_ids ?? []
+                                      const next = selected
+                                        ? curr.filter((id) => id !== t.id)
+                                        : [...curr, t.id]
+                                      return {
+                                        ...prev,
+                                        tag_ids: next.length > 0 ? next : undefined,
+                                        tag_match: next.length > 1 ? prev.tag_match || 'and' : undefined,
+                                      }
+                                    })
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition ${
+                                    selected
+                                      ? 'bg-[#30D158]/20 text-[#30D158] border border-[#30D158]/40 font-medium'
+                                      : 'bg-white/[0.06] text-[#D1D1D6] hover:bg-white/[0.11] border border-transparent'
+                                  }`}
+                                >
+                                  #{t.name}
+                                  <span className="text-[10px] opacity-70 tabular-nums">{t.count}</span>
+                                </button>
+                              )
+                            })}
+                          {!facets && (
+                            <div className="text-[11px] text-[#98989D] py-3 w-full text-center">
+                              태그 불러오는 중…
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between pt-1 border-t border-white/[0.07] text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFilter((f) => ({ ...f, tag_ids: undefined, tag_match: undefined }))
+                            }
+                            className="text-[#98989D] hover:text-white"
+                          >
+                            선택 초기화
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowTagPicker(false)}
+                            className="px-2.5 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-white font-medium"
+                          >
+                            닫기
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {tab === 'timeline' && (
                   <button
@@ -1413,9 +1721,12 @@ export default function App() {
                   </button>
                 )}
 
-                {/* macOS Segmented Control */}
+                {/* Media Type Multi-Select Filter */}
                 {tab === 'timeline' && (
-                  <div className="flex items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
+                  <div
+                    className="flex items-center rounded-lg bg-white/[0.06] p-[2px] text-xs"
+                    title="사진·RAW·동영상 중복 선택 가능"
+                  >
                     {(
                       [
                         [undefined, '전체'],
@@ -1423,19 +1734,27 @@ export default function App() {
                         ['raw', 'RAW'],
                         ['video', '동영상'],
                       ] as const
-                    ).map(([mt, label]) => (
-                      <button
-                        key={label}
-                        onClick={() => setFilter((f) => ({ ...f, media_type: mt }))}
-                        className={`px-2.5 py-1 rounded-[6px] transition ${
-                          filter.media_type === mt
-                            ? 'bg-white/[0.14] text-white font-medium shadow-sm'
-                            : 'text-[#98989D] hover:text-[#F5F5F7]'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                    ).map(([mt, label]) => {
+                      const activeTypes = parseMediaTypes(filter.media_type)
+                      const isActive = mt === undefined ? activeTypes.length === 0 : activeTypes.includes(mt)
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          aria-pressed={isActive}
+                          onClick={() =>
+                            setFilter((f) => ({ ...f, media_type: toggleMediaType(f.media_type, mt) }))
+                          }
+                          className={`px-2.5 py-1 rounded-[6px] transition ${
+                            isActive
+                              ? 'bg-white/[0.14] text-white font-medium shadow-sm'
+                              : 'text-[#98989D] hover:text-[#F5F5F7]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
 
@@ -1693,6 +2012,7 @@ export default function App() {
               {(filter.storage_id != null && filter.dir_path == null) ||
               filter.album_id != null ||
               filter.person_id != null ||
+              (filter.tag_ids?.length ?? 0) > 0 ||
               filter.place_country ||
               filter.gps_source ||
               filter.camera_model ||
@@ -1711,16 +2031,59 @@ export default function App() {
                     </span>
                   )}
                   {filter.album_id != null && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FF375F]/15 text-[#FF6482]">
-                      앨범: {albums.find((a) => a.id === filter.album_id)?.name || `#${filter.album_id}`}
-                      <button
-                        type="button"
-                        onClick={() => setFilter((f) => ({ ...f, album_id: undefined }))}
-                        className="hover:text-white"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </span>
+                    <>
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FF375F]/15 text-[#FF6482]">
+                        앨범: {albums.find((a) => a.id === filter.album_id)?.name || `#${filter.album_id}`}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAlbumInnerView('all')
+                            setFilter((f) => ({
+                              ...f,
+                              album_id: undefined,
+                              dir_path: undefined,
+                              storage_id: undefined,
+                            }))
+                          }}
+                          className="hover:text-white"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                      {albumFolders.length > 0 && (
+                        <div className="inline-flex items-center rounded-md bg-white/[0.06] p-[2px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAlbumInnerView('all')
+                              setFilter((f) => ({ ...f, dir_path: undefined, storage_id: undefined }))
+                            }}
+                            className={`px-2 py-0.5 rounded-[4px] transition ${
+                              albumInnerView === 'all'
+                                ? 'bg-white/[0.14] text-white font-medium'
+                                : 'text-[#98989D] hover:text-white'
+                            }`}
+                          >
+                            전체 보기
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAlbumInnerView('folders')
+                              setFilter((f) => ({ ...f, dir_path: undefined, storage_id: undefined }))
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] transition ${
+                              albumInnerView === 'folders'
+                                ? 'bg-white/[0.14] text-white font-medium'
+                                : 'text-[#98989D] hover:text-white'
+                            }`}
+                          >
+                            <Folder className="w-3 h-3" />
+                            폴더별 보기 ({albumFolders.length})
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                   {filter.person_id != null && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#BF5AF2]/20 text-[#DA8FFF]">
@@ -1801,6 +2164,56 @@ export default function App() {
                       </button>
                     </span>
                   )}
+                  {(filter.tag_ids?.length ?? 0) > 0 && (
+                    <>
+                      {filter.tag_ids!.map((tid) => {
+                        const tagObj = facets?.tags.find((t) => t.id === tid)
+                        return (
+                          <span
+                            key={`active-tag-${tid}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#30D158]/15 text-[#30D158]"
+                          >
+                            #{tagObj?.name || tid}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFilter((prev) => {
+                                  const next = (prev.tag_ids ?? []).filter((id) => id !== tid)
+                                  return {
+                                    ...prev,
+                                    tag_ids: next.length > 0 ? next : undefined,
+                                    tag_match: next.length > 1 ? prev.tag_match : undefined,
+                                  }
+                                })
+                              }
+                              className="hover:text-white"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        )
+                      })}
+                      {filter.tag_ids!.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFilter((f) => ({
+                              ...f,
+                              tag_match: f.tag_match === 'or' ? 'and' : 'or',
+                            }))
+                          }
+                          className={`px-2 py-0.5 rounded-md font-medium transition ${
+                            filter.tag_match === 'or'
+                              ? 'bg-[#30D158]/25 text-[#30D158]'
+                              : 'bg-[#0A84FF]/20 text-[#64B5FF]'
+                          }`}
+                          title="클릭하여 AND(모두 포함) / OR(하나라도 포함) 전환"
+                        >
+                          {filter.tag_match === 'or' ? 'OR (하나 이상)' : 'AND (모두 포함)'}
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
               ) : null}
 
@@ -1843,10 +2256,23 @@ export default function App() {
               {/* Active Directory Bar with Open in Finder */}
               {filter.dir_path != null && filter.storage_id != null && (
                 <div className="flex items-center justify-between rounded-lg bg-white/[0.05] px-3 py-1.5 text-xs">
-                  <span className="font-mono text-[#E5E5EA] truncate">
-                    /{filter.dir_path || '루트'}{' '}
-                    <span className="text-[#636366]">({total.toLocaleString()})</span>
-                  </span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    {filter.album_id != null && albumInnerView === 'folders' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFilter((f) => ({ ...f, dir_path: undefined, storage_id: undefined }))
+                        }
+                        className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] text-[11px] font-medium transition"
+                      >
+                        ← 폴더 목록
+                      </button>
+                    )}
+                    <span className="font-mono text-[#E5E5EA] truncate">
+                      /{filter.dir_path || '루트'}{' '}
+                      <span className="text-[#636366]">({total.toLocaleString()})</span>
+                    </span>
+                  </div>
                   <div className="flex items-center gap-2 shrink-0">
                     {isLocalClient && (
                       <button
@@ -1872,9 +2298,80 @@ export default function App() {
               )}
             </header>
 
-            {/* Edge-to-Edge Apple Photos Grid */}
+            {/* Edge-to-Edge Apple Photos Grid (or Inside-Album Folder Albums Grid) */}
             <div className="px-6 py-5 flex-1 space-y-6">
-              {storages.length === 0 ? (
+              {tab === 'timeline' &&
+              filter.album_id != null &&
+              albumInnerView === 'folders' &&
+              filter.dir_path == null ? (
+                albumFolders.length === 0 ? (
+                  <div className="mt-20 text-center text-xs text-[#636366]">
+                    이 앨범에 표시할 폴더가 없습니다.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between text-[11px] text-[#98989D] tabular-nums">
+                      <span>폴더 {albumFolders.length.toLocaleString()}개</span>
+                      <span>폴더를 클릭하면 해당 폴더의 사진만 봅니다</span>
+                    </div>
+                    <div
+                      className="grid gap-4"
+                      style={{
+                        gridTemplateColumns: `repeat(auto-fill, minmax(${albumTileSize}px, 1fr))`,
+                      }}
+                    >
+                      {albumFolders.map((d) => {
+                        const clean = (d.dir_path || '').replace(/^\/+|\/+$/g, '')
+                        const parts = clean ? clean.split('/').filter(Boolean) : []
+                        const folderTitle = parts.length > 0 ? parts[parts.length - 1] : d.storage_name
+                        const parentSub =
+                          parts.length > 1 ? parts.slice(0, -1).join('/') : d.storage_name
+                        return (
+                          <div
+                            key={`album-folder-${d.storage_id}-${d.dir_path}`}
+                            className="group space-y-2 min-w-0"
+                          >
+                            <div
+                              onClick={() =>
+                                setFilter((f) => ({
+                                  ...f,
+                                  storage_id: d.storage_id,
+                                  dir_path: d.dir_path,
+                                }))
+                              }
+                              className="aspect-square rounded-lg bg-[#1C1C20] cursor-pointer overflow-hidden flex items-center justify-center relative"
+                            >
+                              {d.cover_media_id ? (
+                                <img
+                                  src={`/api/media/${d.cover_media_id}/thumb`}
+                                  alt={folderTitle}
+                                  className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-300"
+                                />
+                              ) : (
+                                <Folder className="w-7 h-7 text-[#636366]" />
+                              )}
+                            </div>
+                            <div className="px-0.5 min-w-0">
+                              <div
+                                className="font-medium text-[13px] text-[#F5F5F7] truncate"
+                                title={d.dir_path || d.storage_name}
+                              >
+                                {folderTitle}
+                              </div>
+                              <div className="text-[11px] text-[#636366] truncate">{parentSub}</div>
+                              <div className="text-[11px] text-[#636366] tabular-nums">
+                                {d.item_count.toLocaleString()}항목
+                                {d.raw_count > 0 ? ` · RAW ${d.raw_count}` : ''}
+                                {d.video_count > 0 ? ` · 영상 ${d.video_count}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              ) : storages.length === 0 ? (
                 <div className="max-w-md mx-auto mt-20 text-center space-y-3">
                   <HardDrive className="w-8 h-8 text-[#636366] mx-auto stroke-[1.5]" />
                   <h2 className="text-sm font-semibold text-[#F5F5F7]">
@@ -1916,7 +2413,11 @@ export default function App() {
                   </div>
 
                   {groupedItems.map((grp) => (
-                    <section key={grp.dateKey} className="space-y-2">
+                    <section
+                      key={grp.dateKey}
+                      className="space-y-2 p-1 -m-1"
+                      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 280px' }}
+                    >
                       <div className="flex items-center justify-between">
                         <h3 className="text-[14px] font-semibold tracking-[-0.01em] text-[#F5F5F7]">
                           {grp.dateKey}
@@ -1959,6 +2460,7 @@ export default function App() {
                                 src={item.thumb_url}
                                 alt={item.filename}
                                 loading="lazy"
+                                decoding="async"
                                 className={`w-full h-full ${
                                   tileFit === 'contain' ? 'object-contain bg-[#141417]' : 'object-cover'
                                 } ${
@@ -1986,17 +2488,17 @@ export default function App() {
                                   </span>
                                 )}
                                 {item.pair_group_id && tab !== 'raw' && (
-                                  <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95">
+                                  <span className="px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white/95">
                                     RAW+JPG
                                   </span>
                                 )}
                                 {item.media_type === 'raw' && (
-                                  <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95">
+                                  <span className="px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white/95">
                                     {item.ext.replace('.', '').toUpperCase()}
                                   </span>
                                 )}
                                 {item.media_type === 'video' && (
-                                  <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white inline-flex items-center gap-1">
+                                  <span className="px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white inline-flex items-center gap-1">
                                     <Film className="w-2.5 h-2.5" />
                                     {formatDuration(item.duration_sec)}
                                   </span>
@@ -2008,7 +2510,7 @@ export default function App() {
                                 )}
                                 {item.gps_source === 'ai_estimated' && item.place_display && (
                                   <span
-                                    className="px-1.5 py-0.5 rounded bg-[#AF52DE]/80 backdrop-blur-md text-[9.5px] font-medium text-white inline-flex items-center gap-0.5 shadow"
+                                    className="px-1.5 py-0.5 rounded bg-[#AF52DE]/90 text-[9.5px] font-medium text-white inline-flex items-center gap-0.5 shadow"
                                     title={`AI 추정 위치: ${item.place_display}${item.gps_confidence != null ? ` (${Math.round(item.gps_confidence * 100)}%)` : ''}`}
                                   >
                                     <Sparkles className="w-2.5 h-2.5" />
@@ -2197,7 +2699,13 @@ export default function App() {
               <FolderTreeView
                 directories={visibleDirs}
                 isLocalClient={isLocalClient}
+                onLink={folders => openSaveToAlbumModal('filter', {
+                  folders, filter: { stack_pairs: false },
+                  name: folders[0].dir_path.split('/').pop() || storages.find(s => s.id === folders[0].storage_id)?.name || '',
+                })}
                 onSelectFolder={(storageId, dirPath) => {
+                  setSearchInput('')
+                  setSemanticMode(false)
                   setFilter({
                     storage_id: storageId,
                     dir_path: dirPath,
@@ -2598,9 +3106,10 @@ export default function App() {
                 }}
               >
                 {albums.map((a) => (
-                  <div key={a.id} className="group space-y-2">
+                  <div key={a.id} className="group space-y-2 min-w-0">
                     <div
                       onClick={() => {
+                        setAlbumInnerView('all')
                         setFilter({ album_id: a.id, stack_pairs: true })
                         setTab('timeline')
                       }}
@@ -2624,6 +3133,22 @@ export default function App() {
                         <div className="text-[11px] text-[#636366] tabular-nums">
                           {a.item_count}항목
                         </div>
+                        {!!a.rules?.length && (
+                          <details className="mt-1 text-[11px] text-[#64B5FF]">
+                            <summary className="cursor-pointer">자동 추가 · {a.rules.length}개 조건</summary>
+                            {a.rules.map(rule => (
+                              <div key={rule.id} className="mt-2 break-all text-[#AEAEB2]">
+                                {describeFilterChips(rule.filter).map(c => c.label).join(' · ') || '필터'}
+                                {rule.recursive && ' (하위 포함)'}
+                                <button className="ml-1 text-[#FF6961]" onClick={async () => {
+                                  if (!confirm('이 조건의 자동 추가를 중단할까요? 기존 사진은 유지됩니다.')) return
+                                  try { await api.unlinkAlbum(a.id, rule.id); void loadMetaState() }
+                                  catch { notify('연동을 해제하지 못했습니다.') }
+                                }}>연동 해제</button>
+                              </div>
+                            ))}
+                          </details>
+                        )}
                       </div>
                       <button
                         onClick={async () => {
@@ -2667,6 +3192,10 @@ export default function App() {
                         key={sc.id}
                         className="px-4 py-3.5 flex items-start justify-between gap-3 hover:bg-white/[0.03] transition"
                       >
+                        {!sc.filter.album_id && <button className="order-1 text-xs text-[#64B5FF]"
+                          onClick={() => openSaveToAlbumModal('filter', { filter: sc.filter, name: sc.name })}>
+                          앨범 연동
+                        </button>}
                         <button
                           onClick={() => {
                             setFilter({ stack_pairs: true, ...sc.filter })
@@ -2730,6 +3259,8 @@ export default function App() {
             onNotify={notify}
           />
         )}
+        </Suspense>
+        </LazyErrorBoundary>
       </main>
 
       {/* macOS Frosted Floating Batch Bar */}
@@ -2965,7 +3496,7 @@ export default function App() {
           <div
             role="dialog"
             aria-label="앨범에 저장"
-            className="w-full max-w-md rounded-2xl border border-white/[0.11] bg-[#1B1B1F] shadow-2xl overflow-hidden"
+            className="w-full max-w-md max-h-[90vh] rounded-2xl border border-white/[0.11] bg-[#1B1B1F] shadow-2xl overflow-y-auto"
           >
             <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
               <div>
@@ -2973,6 +3504,7 @@ export default function App() {
                 <p className="text-[11px] text-[#98989D] mt-0.5 tabular-nums">
                   {saveAlbumSource === 'selection'
                     ? `선택한 ${selectedIds.size.toLocaleString()}장의 사진을 앨범에 담습니다.`
+                    : autoAdd ? '지금 일치하는 사진과 앞으로 조건에 맞는 사진을 자동으로 추가합니다.'
                     : `현재 필터 결과 전체 ${total.toLocaleString()}장을 앨범에 담습니다.`}
                 </p>
               </div>
@@ -2986,6 +3518,26 @@ export default function App() {
             </div>
 
             <div className="p-5 space-y-4 text-xs">
+              {saveAlbumSource === 'filter' && !albumFilter.album_id && (
+                <div className="rounded-xl bg-[#111113] p-3 space-y-2">
+                  <label className="flex items-center gap-2 text-[#64B5FF]">
+                    <input type="checkbox" checked={autoAdd} disabled={!!linkedFolders.length}
+                      onChange={e => setAutoAdd(e.target.checked)} />조건에 맞는 사진 자동 추가
+                  </label>
+                  {autoAdd && <>
+                    <div className="max-h-24 overflow-y-auto text-[#AEAEB2] break-all">
+                      {(linkedFolders.length ? linkedFolders : [albumFilter]).map((f,i) =>
+                        <div key={i}>{describeFilterChips(f).map(c => c.label).join(' · ')}</div>)}
+                    </div>
+                    {(linkedFolders.length > 0 || albumFilter.dir_path != null) &&
+                      <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={includeChildren} onChange={e => setIncludeChildren(e.target.checked)} />
+                        하위 폴더 포함
+                      </label>}
+                    <p className="text-[#98989D] leading-relaxed">기존 사진은 유지하며 직접 뺀 사진은 다시 추가하지 않습니다. 새 파일 확인 주기는 설정에서 변경할 수 있습니다.</p>
+                  </>}
+                </div>
+              )}
               {/* 2-way mode switcher */}
               <div className="grid grid-cols-2 rounded-lg bg-white/[0.06] p-1 gap-1">
                 <button
@@ -3194,22 +3746,26 @@ export default function App() {
       />
 
       {detailId != null && (
-        <DetailModal
-          reid={aiStatus.reid}
-          mediaId={detailId}
-          onClose={() => {
-            setDetailId(null)
-            setDetailNavIds(null)
-          }}
-          onNavigate={navigateDetail}
-          onSelectId={setDetailId}
-          onUpdated={() => {
-            if (tab === 'timeline' || tab === 'raw') loadMedia(true)
-            loadMetaState()
-          }}
-          onNotify={notify}
-          isLocalClient={isLocalClient}
-        />
+        <LazyErrorBoundary>
+          <Suspense fallback={null}>
+            <DetailModal
+              reid={aiStatus.reid}
+              mediaId={detailId}
+              onClose={() => {
+                setDetailId(null)
+                setDetailNavIds(null)
+              }}
+              onNavigate={navigateDetail}
+              onSelectId={setDetailId}
+              onUpdated={() => {
+                if (tab === 'timeline' || tab === 'raw') loadMedia(true)
+                loadMetaState()
+              }}
+              onNotify={notify}
+              isLocalClient={isLocalClient}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
 
       {toast && (
@@ -3222,6 +3778,7 @@ export default function App() {
         status={indexerStatus}
         aiStatus={aiStatus}
         aiReadiness={aiReadiness}
+        mobileBackupActivity={mobileBackupActivity}
         storages={storages}
         onOpenAudit={() => setTab('audit')}
         onOpenPeople={() => {

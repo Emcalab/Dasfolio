@@ -89,6 +89,10 @@ describe('SettingsView', () => {
       />,
     )
 
+    const interval = screen.getByLabelText(/새 파일 자동 확인 주기/)
+    expect(interval).toHaveValue('24')
+    fireEvent.change(interval, { target: { value: '6' } })
+
     // Toggle strict DAS read-only mode
     expect(screen.getByText(/엄격한 DAS 읽기 전용 모드/)).toBeInTheDocument()
 
@@ -104,6 +108,7 @@ describe('SettingsView', () => {
     await waitFor(() => expect(applySpy).toHaveBeenCalledTimes(1))
     expect(patchSpy).toHaveBeenCalledWith(
       expect.objectContaining({
+        album_scan_hours: 6,
         folder_tag_rules: [
           { keyword: '스냅사진', tag_name: '스냅사진', match_mode: 'contains', enabled: true },
         ],
@@ -193,6 +198,69 @@ describe('SettingsView', () => {
     expect(onReloadAll).toHaveBeenCalledTimes(1)
     expect(screen.queryByText('저장되지 않은 설정이 있습니다')).not.toBeInTheDocument()
 
+    vi.restoreAllMocks()
+  })
+
+  it('displays per-storage mobile backup base folder and clears it via updateStorage', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listAIModels').mockResolvedValue({
+      active: { face_model_id: 'buffalo_l', scene_model_id: 'google/siglip2-base-patch16-256' },
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        any_ready: false,
+        all_ready: false,
+        any_busy: false,
+      },
+      affected_counts: { face: 0, scene: 0 },
+      face_models: [],
+      scene_models: [],
+    })
+    const updateStorageSpy = vi.spyOn(api, 'updateStorage').mockResolvedValue({ ok: true })
+    const onReloadAll = vi.fn()
+    const onNotify = vi.fn()
+
+    render(
+      <SettingsView
+        settings={MOCK_SETTINGS}
+        storages={[
+          {
+            id: 10,
+            name: '모바일 백업 DAS',
+            root_abs_path: '/Volumes/TestDAS/Users',
+            root_rel_path: 'Users',
+            volume_uuid: 'UUID-10',
+            volume_name: 'TestDAS',
+            last_mount_path: '/Volumes/TestDAS',
+            thumb_location: 'local',
+            preview_cache_dir: null,
+            status: 'online',
+            auto_sync_enabled: 1,
+            item_count: 400,
+            raw_count: 100,
+            total_bytes: 5_000_000_000,
+            exclude_patterns: [],
+            last_seen_at: null,
+            last_synced_at: null,
+            last_backup_at: null,
+            mobile_backup_base_rel_path: 'MobileBackup',
+          },
+        ]}
+        onReloadAll={onReloadAll}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+
+    expect(screen.getByText('모바일 백업 기준 폴더:')).toBeInTheDocument()
+    expect(screen.getByText('MobileBackup')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('해제'))
+    await waitFor(() =>
+      expect(updateStorageSpy).toHaveBeenCalledWith(10, { mobile_backup_base_rel_path: '' }),
+    )
+    expect(onReloadAll).toHaveBeenCalledTimes(1)
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('기준 폴더 지정을 해제'))
     vi.restoreAllMocks()
   })
 })

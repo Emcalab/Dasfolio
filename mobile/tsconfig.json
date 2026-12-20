@@ -17,5 +17,8 @@
     "../packages/mobile-contracts/src/**/*.ts",
     ".expo/types/**/*.ts",
     "expo-env.d.ts"
+  ],
+  "exclude": [
+    "src/__tests__"
   ]
 }

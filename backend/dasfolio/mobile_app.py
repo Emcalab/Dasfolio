@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from .ai_face import (
     build_representative_face_proposals,
@@ -20,12 +21,19 @@ from .ai_face import (
 from .ai_scene import semantic_search_db
 from .app import (AlbumCreateReq, AlbumSaveFromFilterReq, AppState, BatchMediaReq,
                   FaceBatchReviewReq, FaceLabelReq, FaceReviewReq, IgnoreProposalReq, MediaUpdateReq, SmartCategoryReq)
+from .album_rules import (
+    BEST_SHOT_SCORE_SQL,
+    add_rules,
+    append_mobile_query,
+    parse_media_types,
+    select_dashboard_featured_rows,
+)
 from .similar import timeline_key
 from .db import utcnow_iso
 from .face_directory import MOBILE_VISIBLE as VISIBLE
 from .media_utils import generate_webp_image
+from .mobile_backup import MAX_CHUNK_BYTES, MobileBackupService, attach_backup_members
 from .mobile_security import AuthenticatedDevice, AuthError
-from .search_expand import expand_search_token, normalize_query_text
 from .storage_coord import StorageQuiescingError, parse_http_range
 from .volumes import get_storage_thumb_dir, resolve_storage_mount
 
@@ -36,14 +44,16 @@ MOBILE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         "GET": """health session dashboard timeline/buckets media media/{media_id}
             media/{media_id}/similar media/{media_id}/thumb media/{media_id}/preview media/{media_id}/stream
             media/{media_id}/original facets tags map/clusters raw/summary directories albums smart-categories
-            people faces/{face_id}/crop faces/proposals faces/review-queue faces/reid/status status audit/summary changes""",
+            people faces/{face_id}/crop faces/proposals faces/review-queue faces/reid/status status audit/summary changes
+            backup/targets backup/folders backup/uploads/{upload_id} backup/presence/changes""",
         "POST": """pair/submit pair/poll session/rotate media/batch media/metadata search search/semantic
             albums albums/save-from-filter smart-categories faces/label faces/proposals/ignore faces/review/batch faces/{face_id}/review
-            indexer/pause indexer/resume indexer/sync""",
-        "PATCH": "media/{media_id}",
-        "PUT": "albums/{album_id}/items/{media_id}",
+            indexer/pause indexer/resume indexer/sync
+            backup/folders backup/check backup/uploads/init backup/uploads/{upload_id}/complete""",
+        "PATCH": "media/{media_id} people/{person_id}",
+        "PUT": "albums/{album_id}/items/{media_id} backup/uploads/{upload_id}/chunk",
         "DELETE": """session media/{media_id}/ai-location albums/{album_id}/items/{media_id}
-            albums/{album_id} smart-categories/{cat_id}""",
+            albums/{album_id} smart-categories/{cat_id} backup/uploads/{upload_id}""",
     }.items() for path in paths.split()
 )
 
@@ -63,6 +73,12 @@ class Pair(BaseModel):
 class Poll(BaseModel):
     pair_id: str
     poll_secret: str
+
+
+class BackupMemberDTO(BaseModel):
+    id: int
+    kind: str
+    storage_id: int
 
 
 class Media(BaseModel):
@@ -96,6 +112,7 @@ class Media(BaseModel):
     is_online: bool = False
     dir_path: str | None = None
     ai_score: float | None = None
+    backup_members: list[BackupMemberDTO] | None = None
 
 
 class MediaTagDTO(BaseModel):
@@ -135,12 +152,58 @@ class MediaDetail(Media):
     faces: list[MediaFaceDTO] = Field(default_factory=list)
 
 
+class PersonRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    expected_name: str
+
+
 class MetadataEdit(BaseModel):
     write_originals: bool = Field(default=False, strict=True)
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     media_ids: list[int] = Field(min_length=1, max_length=1000)
     capture_date: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     place_name: str | None = Field(default=None, min_length=1, max_length=150)
+
+
+class BackupCheckItemReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    client_id: str = Field(min_length=1, max_length=256)
+    file_size: int = Field(gt=0)
+    sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-fA-F]{64}$")
+    resource_type: Literal["primary", "live_video"] = "primary"
+    filename: str | None = Field(default=None, max_length=255)
+
+
+class BackupCheckReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["backup", "badge_only"] = "backup"
+    items: list[BackupCheckItemReq] = Field(min_length=1, max_length=200)
+
+
+class BackupUploadInitReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    storage_id: int = Field(gt=0)
+    target_subdir: str = Field(min_length=1, max_length=512)
+    filename: str = Field(min_length=1, max_length=255)
+    file_size: int = Field(gt=0)
+    sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-fA-F]{64}$")
+    resource_type: Literal["primary", "live_video"] = "primary"
+    live_group_id: str | None = Field(default=None, max_length=256)
+    captured_local_yymmdd: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
+    captured_at_ms: int | None = None
+    source_mtime_ms: int | None = None
+
+
+class BackupFolderCreateReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    storage_id: int = Field(gt=0)
+    folder_name: str = Field(min_length=1, max_length=120)
+
+
+class BackupUploadCompleteReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lease_generation: int = Field(ge=1)
 
 
 class MediaPage(BaseModel):
@@ -174,6 +237,8 @@ class Filters(BaseModel):
     dir_path: str | None = None
     album_id: int | None = None
     tag_id: int | None = None
+    tag_ids: list[int] | None = None
+    tag_match: Literal["and", "or"] = "and"
     person_id: int | None = None
     min_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     max_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
@@ -224,7 +289,6 @@ def conditions(filters, device):
     if filters.person_id is not None:
         require(device, "people:read")
     for key in (
-        "media_type",
         "storage_id",
         "favorite",
         "rating",
@@ -241,6 +305,14 @@ def conditions(filters, device):
             column = "capture_" + key if key in ("year", "month") else key
             clauses.append(f"m.{column}=?")
             args.append(value)
+    media_types = parse_media_types(filters.media_type, strict=True)
+    if len(media_types) == 1:
+        clauses.append("m.media_type=?")
+        args.append(media_types[0])
+    elif len(media_types) > 1:
+        placeholders = ",".join("?" for _ in media_types)
+        clauses.append(f"m.media_type IN ({placeholders})")
+        args.extend(media_types)
     if filters.min_rating is not None and filters.min_rating > 0:
         clauses.append("m.rating >= ?")
         args.append(filters.min_rating)
@@ -252,7 +324,7 @@ def conditions(filters, device):
         clauses.append("m.pair_group_id IS NOT NULL")
     elif filters.raw_pair_filter == "raw_only":
         clauses.append("m.media_type='raw' AND m.pair_group_id IS NULL")
-    if filters.stack_pairs and filters.media_type != "raw":
+    if filters.stack_pairs and "raw" not in media_types:
         clauses.append("NOT (m.media_type='raw' AND m.pair_group_id IS NOT NULL)")
     if filters.gps_source == "none":
         clauses.append("m.gps_lat IS NULL")
@@ -283,19 +355,24 @@ def conditions(filters, device):
         tags += " AND t.category!='folder' AND mt.source!='folder_rule'"
     if "people:read" not in device.scopes:
         tags += " AND t.category!='person'"
+    selected_tag_ids: list[int] = []
     if filters.tag_id is not None:
-        clauses.append(f"EXISTS (SELECT 1 {tags} AND t.id=?)")
-        args.append(filters.tag_id)
-    # Desktop FTS also indexes filesystem paths. Expand terms only over permitted columns.
-    fields = ["filename", "place_display", "place_aliases_en", "camera_model", "lens_model"]
-    if "search:folders" in device.scopes:
-        fields.append("dir_path")
-    expression = " || ' ' || ".join(f"coalesce(m.{name},'')" for name in fields)
-    for token in normalize_query_text(filters.q).split():
-        terms = "\x1f".join(t.lower() for t in expand_search_token(token))
-        clauses.append(f"""(dasfolio_contains_any({expression}, ?) OR EXISTS (
-            SELECT 1 {tags} AND dasfolio_contains_any(t.name, ?)))""")
-        args.extend([terms, terms])
+        selected_tag_ids.append(int(filters.tag_id))
+    if filters.tag_ids:
+        for tid in filters.tag_ids:
+            itid = int(tid)
+            if itid not in selected_tag_ids:
+                selected_tag_ids.append(itid)
+    if selected_tag_ids:
+        if filters.tag_match == "or" and len(selected_tag_ids) > 1:
+            placeholders = ",".join("?" for _ in selected_tag_ids)
+            clauses.append(f"EXISTS (SELECT 1 {tags} AND t.id IN ({placeholders}))")
+            args.extend(selected_tag_ids)
+        else:
+            for tid in selected_tag_ids:
+                clauses.append(f"EXISTS (SELECT 1 {tags} AND t.id=?)")
+                args.append(tid)
+    append_mobile_query(clauses, args, filters.q, tags, "search:folders" in device.scopes)
     return " AND ".join(clauses), args
 
 
@@ -323,6 +400,12 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                   openapi_url=BASE + "/openapi.json" if include_openapi else None)
     security = state.mobile_security
     coord = state.storage_coord
+    backup_service = getattr(state, "mobile_backup", None)
+    if backup_service is None:
+        backup_service = MobileBackupService(
+            state.db, coord, state.indexer, getattr(state, "broadcaster", None)
+        )
+        state.mobile_backup = backup_service
 
     @app.exception_handler(AuthError)
     async def auth_error(request, err):
@@ -345,9 +428,13 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         return security.authenticate_token(token.strip() if scheme.lower() == "bearer" else "")
 
     def recheck(request, device):
-        # A revoke or catalog swap may have completed while waiting for a lock.
+        # A revoke, preset downgrade, scope change, or catalog swap may have completed while waiting for a lock.
         current = authenticate(request.headers.get("authorization", ""))
-        if current.catalog_epoch != device.catalog_epoch or current.scopes != device.scopes:
+        if (
+            current.catalog_epoch != device.catalog_epoch
+            or current.scopes != device.scopes
+            or current.preset != device.preset
+        ):
             raise HTTPException(409)
 
     def scoped(scope):
@@ -407,13 +494,24 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                 items, total = state.db.photo_stacks.page(
                     conn, where, args, order_dir, req.limit, offset=req.offset
                 )
-                return {"items": [media_dto(r, device, online_storages=online_ids) for r in items], "total": total}
-            total = conn.execute("SELECT count(*)" + source, args).fetchone()[0]
-            items = conn.execute(
-                f"SELECT m.*{source} ORDER BY {timeline_key(order_dir)} {order_dir}, id {order_dir} LIMIT ? OFFSET ?",
-                (*args, req.limit, req.offset),
-            )
-            return {"items": [media_dto(r, device, online_storages=online_ids) for r in items], "total": total}
+                item_dicts = [dict(r) for r in items]
+            else:
+                total = conn.execute("SELECT count(*)" + source, args).fetchone()[0]
+                item_dicts = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT m.*{source} ORDER BY {timeline_key(order_dir)} {order_dir}, id {order_dir} LIMIT ? OFFSET ?",
+                        (*args, req.limit, req.offset),
+                    )
+                ]
+            if device.preset == "owner":
+                attach_backup_members(
+                    conn,
+                    item_dicts,
+                    stack_pairs=bool(req.stack_pairs),
+                    stack_similar=bool(req.stack_similar),
+                )
+            return {"items": [media_dto(r, device, online_storages=online_ids) for r in item_dicts], "total": total}
 
     @app.get(BASE + "/media", response_model=MediaPage, response_model_exclude_none=True)
     def media(req: Search = Query(), device=library):
@@ -444,10 +542,17 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         with state.db.read() as conn:
             online_ids = online_storage_ids(conn)
             found = [dict(r) for r in conn.execute(f"SELECT m.* FROM media_items m WHERE {VISIBLE} AND m.id IN ({marks})", ids)]
-        for row in found:
-            group = groups.get(row["id"])
-            if group:
-                row.update(stack_count=len(group))
+            for row in found:
+                group = groups.get(row["id"])
+                if group:
+                    row.update(stack_count=len(group))
+            if device.preset == "owner":
+                attach_backup_members(
+                    conn,
+                    found,
+                    stack_pairs=bool(req.filters.stack_pairs) if req.filters else False,
+                    stack_similar=bool(req.stack_similar),
+                )
         by_id = {r["id"]: r for r in found}
         items = [media_dto(by_id[mid], device, score, online_storages=online_ids) for mid, score in scored if mid in by_id]
         return {"items": items, "total": len(items)}
@@ -473,7 +578,15 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             row = visible(conn, media_id)
             online_ids = online_storage_ids(conn)
             response.headers["ETag"] = etag(device, row)
-            base = media_dto(row, device, online_storages=online_ids).model_dump()
+            row_dict = dict(row)
+            if device.preset == "owner":
+                attach_backup_members(
+                    conn,
+                    [row_dict],
+                    stack_pairs=True,
+                    stack_similar=False,
+                )
+            base = media_dto(row_dict, device, online_storages=online_ids).model_dump()
 
             tag_clauses = ["mt.media_id=?"]
             if "search:folders" not in device.scopes:
@@ -538,7 +651,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     def membership(conn, aid, mid, add):
         if add:
-            conn.execute("INSERT OR IGNORE INTO album_items VALUES (?,?,?)", (aid, mid, utcnow_iso()))
+            return conn.execute("INSERT OR IGNORE INTO album_items VALUES (?,?,?)", (aid, mid, utcnow_iso())).rowcount
         else:
             conn.execute("DELETE FROM album_items WHERE album_id=? AND media_id=?", (aid, mid))
 
@@ -584,7 +697,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                     row, storage = source(mid)
                     sid = row["storage_id"]
                     if sid not in mounts:
-                        cancelled = stack.enter_context(coord.track_read(sid, device.device_id))
+                        cancelled = stack.enter_context(
+                            coord.track_read(sid, device.device_id, volume_uuid=storage.get("volume_uuid"))
+                        )
                         online, root, _ = resolve_storage_mount(storage)
                         if not online:
                             raise HTTPException(409, "저장소 연결을 확인해 주세요.")
@@ -691,7 +806,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         row, storage = source(media_id)
         if row["thumb_location"] != "das":
             return local_thumb(row, device)
-        with coord.track_read(row["storage_id"], device.device_id):
+        with coord.track_read(row["storage_id"], device.device_id, volume_uuid=storage.get("volume_uuid")):
             recheck(request, device)
             online, root, mount = resolve_storage_mount(storage)
             if not online:
@@ -704,7 +819,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
     def preview(media_id: int, request: Request, device=scoped("preview:read")):
         with coord.get_preview_lock(media_id):
             row, storage = source(media_id)
-            with coord.track_read(row["storage_id"], device.device_id) as cancelled:
+            with coord.track_read(row["storage_id"], device.device_id, volume_uuid=storage.get("volume_uuid")) as cancelled:
                 recheck(request, device)
                 name = f'mobile-{device.catalog_epoch}-{media_id}-{row["mtime_ns"]}.webp'
                 target = inside(state.bootstrap.local_preview_dir, name)
@@ -740,7 +855,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         if video_only and row["media_type"] != "video":
             raise HTTPException(404)
         with ExitStack() as stack:
-            cancelled = stack.enter_context(coord.track_read(row["storage_id"], device.device_id))
+            cancelled = stack.enter_context(
+                coord.track_read(row["storage_id"], device.device_id, volume_uuid=storage.get("volume_uuid"))
+            )
             recheck(request, device)
             online, root, _ = resolve_storage_mount(storage)
             if not online:
@@ -1060,10 +1177,12 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                     GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0)"""
             ).fetchone()[0]
             smart_cnt = conn.execute("SELECT count(*) FROM smart_categories").fetchone()[0]
-            featured_rows = conn.execute(
-                f"""SELECT m.* FROM media_items m WHERE {VISIBLE}
-                    ORDER BY favorite DESC, rating DESC, {timeline_key("DESC")} DESC, id DESC LIMIT 8"""
-            ).fetchall()
+            featured_rows = select_dashboard_featured_rows(
+                conn,
+                limit=8,
+                visible_where=VISIBLE,
+                order_fallback_sql=f"{timeline_key('DESC')} DESC",
+            )
             summary["storages_online"] = len(online_ids)
             summary["storages_total"] = int(st_tot)
             summary["album_count"] = int(album_cnt)
@@ -1130,15 +1249,48 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         }
 
     @app.get(BASE + "/directories")
-    def directories(storage_id: int | None = None, device=scoped("search:folders")):
-        return {"directories": rows(f"""SELECT storage_id,dir_path,count(*) count FROM media_items m
-            WHERE {VISIBLE} AND (? IS NULL OR storage_id=?) GROUP BY storage_id,dir_path""",
-                                    (storage_id, storage_id))}
+    def directories(
+        storage_id: int | None = None,
+        album_id: int | None = None,
+        device=scoped("search:folders"),
+    ):
+        return {"directories": rows(f"""
+            WITH filtered AS (
+                SELECT m.id, m.storage_id, m.dir_path,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY m.storage_id, m.dir_path
+                           ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
+                                    COALESCE(m.captured_at, m.created_at) DESC,
+                                    m.id DESC
+                       ) AS best_rn
+                FROM media_items m
+                WHERE {VISIBLE} AND (? IS NULL OR m.storage_id=?)
+                  AND (? IS NULL OR m.id IN (SELECT ai.media_id FROM album_items ai WHERE ai.album_id=?))
+            )
+            SELECT storage_id, dir_path, count(*) count,
+                   max(CASE WHEN best_rn = 1 THEN id END) cover_media_id
+            FROM filtered
+            GROUP BY storage_id, dir_path
+            ORDER BY storage_id ASC, dir_path ASC""",
+                                    (storage_id, storage_id, album_id, album_id))}
 
     @app.get(BASE + "/albums")
     def albums(device=library):
         return {"albums": rows(f"""SELECT a.id,a.name,a.description,count(m.id) media_count,
-            coalesce(max(m.id) FILTER (WHERE m.id=a.cover_media_id),min(m.id)) cover_media_id
+            coalesce(
+                max(m.id) FILTER (WHERE m.id=a.cover_media_id),
+                (
+                    SELECT m2.id
+                    FROM album_items ai2
+                    JOIN media_items m2 ON m2.id=ai2.media_id
+                    WHERE ai2.album_id=a.id AND m2.is_missing=0 AND m2.hidden=0
+                      AND m2.index_stage='geocoded' AND m2.index_error IS NULL
+                    ORDER BY {BEST_SHOT_SCORE_SQL.replace('m.', 'm2.')} DESC,
+                             COALESCE(m2.captured_at, m2.created_at) DESC,
+                             m2.id DESC
+                    LIMIT 1
+                )
+            ) cover_media_id
             FROM albums a LEFT JOIN album_items i ON i.album_id=a.id
             LEFT JOIN media_items m ON m.id=i.media_id AND {VISIBLE}
             GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0 ORDER BY a.sort_order,a.id""")}
@@ -1155,16 +1307,29 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                     VALUES (?,?,?,?)""", (req.name.strip(), req.description, now, now)).lastrowid
             else:
                 check_album(conn, aid)
-            if req.media_ids is None:
+            if req.auto_add:
+                if device.preset != "owner":
+                    raise HTTPException(403, "자동 추가 설정은 소유자만 가능합니다.")
+                if req.media_ids is not None or req.folders:
+                    raise HTTPException(422, "검색 조건 또는 폴더 한 곳을 선택해 주세요.")
+                filters = parse_filter(req.filter)
+                conditions(filters, device)
+                data = filters.model_dump(exclude_unset=True, exclude_none=True)
+                data["stack_pairs"] = filters.stack_pairs
+                require(device, "search:folders")
+                require(device, "people:read")
+                if data.get("q"):
+                    data["_mobile_query"] = True
+                added = add_rules(conn, aid, [data], req.recursive, now)
+            elif req.media_ids is None:
                 where, args = conditions(parse_filter(req.filter), device)
                 added = conn.execute(f"""INSERT OR IGNORE INTO album_items(album_id,media_id,added_at)
                     SELECT ?,m.id,? FROM media_items m WHERE {where}""", (aid, now, *args)).rowcount
             else:
-                before = conn.total_changes
+                added = 0
                 for mid in set(req.media_ids):
                     visible(conn, mid)
-                    membership(conn, aid, mid, True)
-                added = conn.total_changes - before
+                    added += membership(conn, aid, mid, True)
         return {"album_id": aid, "added": added}
 
     @app.post(BASE + "/albums")
@@ -1224,6 +1389,16 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         with state.db.write() as conn:
             if not conn.execute("DELETE FROM smart_categories WHERE id=?", (cat_id,)).rowcount:
                 raise HTTPException(404)
+        return {"ok": True}
+
+    @app.patch(BASE + "/people/{person_id}", dependencies=[Depends(state.face_admission.register)])
+    def edit_person(person_id: int, req: PersonRename, request: Request, device=review):
+        from .person_edit import rename_person
+
+        with state.db.write() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            recheck(request, device)
+            rename_person(state.db, conn, person_id, req.name, req.expected_name)
         return {"ok": True}
 
     @app.get(BASE + "/people")
@@ -1395,6 +1570,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         processed = 0
         db = state.db
         with db.write() as conn:
+            if req.action == "ignore":
+                from .person_edit import check_pending_batch
+                check_pending_batch(conn, req.face_ids, req.expected_people)
             targets = _expand_duplicate_review_faces(conn, req.face_ids)
             for fid, mid, existing_pid in targets:
                 pid = None
@@ -1420,6 +1598,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
     def review_face(face_id: int, req: FaceReviewReq, device=review):
         db = state.db
         with db.write() as conn:
+            if req.action == "ignore":
+                from .person_edit import check_pending_batch
+                check_pending_batch(conn, [face_id])
             row = face(conn, face_id)
             if req.expected_person_id is not None and row["person_id"] != req.expected_person_id:
                 raise HTTPException(409, detail="후보 인물이 바뀌었습니다. 다시 확인해 주세요.")
@@ -1501,5 +1682,147 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             count(*) FILTER (WHERE thumb_rel_path IS NULL) missing_thumbs,
             count(full_sha256)-count(DISTINCT full_sha256) duplicate_files
             FROM media_items m WHERE {VISIBLE}""")[0]}
+
+    # -------------------- PER-DEVICE AUTO PHOTO BACKUP (OWNER ONLY) --------------------
+
+    def require_owner(device: AuthenticatedDevice) -> AuthenticatedDevice:
+        if device.preset != "owner":
+            raise AuthError("FORBIDDEN", "소유자 기기만 자동 백업 기능을 사용할 수 있습니다.", 403)
+        return device
+
+    def owner_library(device=Depends(authenticate)) -> AuthenticatedDevice:
+        require_owner(device)
+        require(device, "library:read")
+        return device
+
+    def owner_upload(device=Depends(authenticate)) -> AuthenticatedDevice:
+        require_owner(device)
+        require(device, "library:read")
+        require(device, "upload:append")
+        return device
+
+    @app.get(BASE + "/backup/targets")
+    def backup_targets(device=Depends(owner_library)):
+        payload = state.mobile_backup.get_targets()
+        payload["can_upload"] = "upload:append" in device.scopes
+        return payload
+
+    @app.get(BASE + "/backup/folders")
+    def backup_folders(
+        storage_id: int = Query(..., gt=0),
+        device=Depends(owner_library),
+    ):
+        return state.mobile_backup.list_backup_folders(
+            storage_id=storage_id,
+            device_id=device.device_id,
+        )
+
+    @app.post(BASE + "/backup/folders")
+    def backup_folder_create(
+        req: BackupFolderCreateReq,
+        request: Request,
+        device=Depends(owner_upload),
+    ):
+        return state.mobile_backup.create_backup_folder(
+            storage_id=req.storage_id,
+            folder_name=req.folder_name,
+            device_id=device.device_id,
+            recheck_auth=lambda: recheck(request, device),
+        )
+
+    @app.post(BASE + "/backup/check")
+    def backup_check(req: BackupCheckReq, device=Depends(owner_library)):
+        if req.mode == "backup":
+            require(device, "upload:append")
+        return state.mobile_backup.check_batch(
+            items=[it.model_dump() for it in req.items],
+            mode=req.mode,
+            device_id=device.device_id,
+        )
+
+    @app.post(BASE + "/backup/uploads/init")
+    def backup_upload_init(req: BackupUploadInitReq, device=Depends(owner_upload)):
+        return state.mobile_backup.init_upload(
+            device_id=device.device_id,
+            principal_id=getattr(device, "principal_id", None) or device.preset,
+            catalog_epoch=device.catalog_epoch,
+            storage_id=req.storage_id,
+            target_subdir=req.target_subdir,
+            filename=req.filename,
+            file_size=req.file_size,
+            sha256=req.sha256,
+            resource_type=req.resource_type,
+            live_group_id=req.live_group_id,
+            captured_local_yymmdd=req.captured_local_yymmdd,
+            captured_at_ms=req.captured_at_ms,
+            source_mtime_ms=req.source_mtime_ms,
+        )
+
+    @app.get(BASE + "/backup/uploads/{upload_id}")
+    def backup_upload_status(upload_id: str, device=Depends(owner_upload)):
+        return state.mobile_backup.get_upload_status(
+            upload_id=upload_id,
+            device_id=device.device_id,
+        )
+
+    @app.put(BASE + "/backup/uploads/{upload_id}/chunk")
+    async def backup_upload_chunk(
+        upload_id: str,
+        request: Request,
+        offset: int = Query(..., ge=0),
+        lease_generation: int = Header(..., alias="X-Lease-Generation", ge=1),
+        device=Depends(owner_upload),
+    ):
+        chunks = bytearray()
+        async for piece in request.stream():
+            chunks.extend(piece)
+            if len(chunks) > MAX_CHUNK_BYTES:
+                raise HTTPException(413, "단일 청크 크기가 제한(8MiB)을 초과했습니다.")
+        return await run_in_threadpool(
+            state.mobile_backup.put_chunk,
+            upload_id=upload_id,
+            device_id=device.device_id,
+            catalog_epoch=device.catalog_epoch,
+            offset=offset,
+            lease_generation=lease_generation,
+            data=bytes(chunks),
+            recheck_auth=lambda: recheck(request, device),
+        )
+
+    @app.post(BASE + "/backup/uploads/{upload_id}/complete")
+    def backup_upload_complete(
+        upload_id: str,
+        req: BackupUploadCompleteReq,
+        request: Request,
+        device=Depends(owner_upload),
+    ):
+        return state.mobile_backup.complete_upload(
+            upload_id=upload_id,
+            device_id=device.device_id,
+            catalog_epoch=device.catalog_epoch,
+            lease_generation=req.lease_generation,
+            recheck_auth=lambda: recheck(request, device),
+        )
+
+    @app.delete(BASE + "/backup/uploads/{upload_id}")
+    def backup_upload_abort(upload_id: str, device=Depends(owner_upload)):
+        return state.mobile_backup.abort_upload(
+            upload_id=upload_id,
+            device_id=device.device_id,
+            catalog_epoch=device.catalog_epoch,
+        )
+
+    @app.get(BASE + "/backup/presence/changes")
+    def backup_presence_changes(
+        since_revision: int = Query(0, ge=0),
+        limit: int = Query(500, ge=1, le=1000),
+        device=Depends(owner_library),
+    ):
+        res = state.mobile_backup.get_presence_changes(
+            since_revision=since_revision,
+            limit=limit,
+        )
+        res["catalog_epoch"] = device.catalog_epoch
+        return res
 
     return app

@@ -673,6 +673,7 @@ class ResumableAIWorker:
                 new_geo_stage = "skipped" if (do_geo and has_non_ai_gps) else row["geoclip_stage"]
                 scene_blob: bytes | None = None
                 scene_tags: list[tuple[str, float]] = []
+                aesthetic_score: float | None = None
                 geo_pred = None
                 detected_faces = []
                 pil_for_crop = None
@@ -706,6 +707,12 @@ class ResumableAIWorker:
                                 model_id=settings.scene_model_id,
                             )
                             scene_blob = embedding_to_blob(s_vec)
+                            try:
+                                aesthetic_score = scene_engine.score_aesthetic_vector(
+                                    s_vec, model_id=settings.scene_model_id
+                                )
+                            except Exception:
+                                aesthetic_score = None
                             new_scene_stage = "done"
                         except Exception:
                             new_scene_stage = "error"
@@ -829,6 +836,11 @@ class ResumableAIWorker:
                         faces_found_total += len(detected_faces)
 
                     if need_scene and new_scene_stage == "done":
+                        if aesthetic_score is not None:
+                            conn.execute(
+                                "UPDATE media_items SET aesthetic_score = ? WHERE id = ?",
+                                (aesthetic_score, mid),
+                            )
                         conn.execute(
                             "DELETE FROM media_tags WHERE media_id = ? AND source = 'ai_feature'",
                             (mid,),

@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react'
+import { LinkAlbum } from '@/components/LinkAlbum'
+import React, { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
@@ -12,7 +13,7 @@ import {
   View,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
-import { useRouter } from 'expo-router'
+import { useFocusEffect, useRouter } from 'expo-router'
 import { FlashList } from '@shopify/flash-list'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as Haptics from 'expo-haptics'
@@ -26,17 +27,59 @@ import {
   Pencil,
   X,
 } from 'lucide-react-native'
-import type { MobileFilter, MobileMediaItem } from '@contracts/types'
+import { parseMediaTypes, toggleMediaType, type MobileFilter, type MobileMediaItem } from '@contracts/types'
 import { mobileApi } from '@/api/client'
 import { MetadataEditor } from '@/components/MetadataEditor'
 import { MediaTile } from '@/components/MediaTile'
 import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
+import { useBackupBadgeStore } from '@/store/backupBadgeStore'
+import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
 import { useTheme } from '@/theme/ThemeProvider'
 import { RADII, SPACING, TABULAR_NUMS } from '@/theme/tokens'
 
 const PAGE_SIZE = 90
+
+const GridRowSeparator = () => <View style={{ height: SPACING.gridGap }} />
+
+const BackupStatusBanner = memo(function BackupStatusBanner({ isOwner }: { isOwner: boolean }) {
+  const { colors } = useTheme()
+  const router = useRouter()
+  const backupProgress = useBackupStore((s) => s.progress)
+  if (!isOwner || !backupProgress.running || backupProgress.mode !== 'backup') {
+    return null
+  }
+  const countLabel =
+    backupProgress.totalAssets != null && backupProgress.totalAssets > 0
+      ? `${backupProgress.scannedAssets.toLocaleString()} / ${backupProgress.totalAssets.toLocaleString()}장`
+      : `스캔 ${backupProgress.scannedAssets.toLocaleString()}건`
+  return (
+    <Pressable
+      onPress={() => router.push('/(tabs)/overview')}
+      style={[
+        styles.backupStatusBanner,
+        { backgroundColor: colors.surfaceElevated, borderColor: colors.borderStrong },
+      ]}
+    >
+      <ActivityIndicator size="small" color={colors.accent} />
+      <View style={{ flex: 1 }}>
+        <Text style={[styles.backupStatusText, { color: colors.text }]} numberOfLines={1}>
+          {backupProgress.currentFilename
+            ? `업로드 중: ${backupProgress.currentFilename}${
+                backupProgress.currentBytesTotal > 0
+                  ? ` (${Math.min(100, Math.round((backupProgress.currentBytesSent / backupProgress.currentBytesTotal) * 100))}%)`
+                  : ''
+              }`
+            : backupProgress.phaseLabel || '자동 백업 진행 중...'}
+        </Text>
+        <Text style={[styles.backupStatusSub, TABULAR_NUMS, { color: colors.textMuted }]} numberOfLines={1}>
+          {countLabel} · 업로드 {backupProgress.uploadedThisRun.toLocaleString()}건 · 중복 건너뜀 {backupProgress.skippedThisRun.toLocaleString()}건
+        </Text>
+      </View>
+    </Pressable>
+  )
+})
 
 export default function TimelineScreen() {
   const { colors } = useTheme()
@@ -47,11 +90,18 @@ export default function TimelineScreen() {
   const prefs = useSessionStore((s) => s.prefs)
   const updatePrefs = useSessionStore((s) => s.updatePrefs)
   const hasScope = useSessionStore((s) => s.hasScope)
-  const setViewerIds = useViewerStore((s) => s.setIds)
+  const isOwner = useSessionStore((s) => s.meta?.preset === 'owner')
+  const showBackupBadge = useBackupStore((s) => s.prefs.showBackedUpBadge)
+  const backupEnabled = useBackupStore((s) => s.prefs.enabled)
+  const resolvePageBadges = useBackupStore((s) => s.resolvePageBadges)
+  const syncPresenceOnly = useBackupStore((s) => s.syncPresenceOnly)
+  const triggerBadgeScan = useBackupStore((s) => s.triggerBadgeScan)
+  const badgeRevision = useBackupBadgeStore((s) => s.revision)
+  const setViewerItems = useViewerStore((s) => s.setItems)
 
   const [selectedYear, setSelectedYear] = useState<number | undefined>(undefined)
   const [selectedMonth, setSelectedMonth] = useState<number | undefined>(undefined)
-  const [mediaType, setMediaType] = useState<'photo' | 'raw' | 'video' | undefined>(undefined)
+  const [mediaType, setMediaType] = useState<string | undefined>(undefined)
   const [stackSimilar, setStackSimilar] = useState(true)
   const [onlyFavorite, setOnlyFavorite] = useState(false)
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest')
@@ -105,6 +155,20 @@ export default function TimelineScreen() {
   )
   const totalCount = mediaQuery.data?.pages[0]?.total ?? 0
 
+  useEffect(() => {
+    if (isOwner && showBackupBadge && items.length > 0) {
+      void resolvePageBadges(items)
+    }
+  }, [isOwner, showBackupBadge, items, badgeRevision, resolvePageBadges])
+
+  useFocusEffect(
+    useCallback(() => {
+      if (isOwner && showBackupBadge) {
+        void syncPresenceOnly()
+      }
+    }, [isOwner, showBackupBadge, syncPresenceOnly]),
+  )
+
   const years = useMemo(() => {
     const map = new Map<number, number>()
     for (const b of bucketsQuery.data?.buckets ?? []) {
@@ -140,7 +204,7 @@ export default function TimelineScreen() {
       toggleSelect(item.id)
       return
     }
-    setViewerIds(items.map((x) => x.id))
+    setViewerItems(items)
     router.push(`/viewer/${item.id}`)
   }
 
@@ -276,10 +340,22 @@ export default function TimelineScreen() {
             setSelectedIds(new Set())
             setStackSimilar((value) => !value)
           }} />
-        <FilterPill label="전체" active={!mediaType} onPress={() => setMediaType(undefined)} />
-        <FilterPill label="사진" active={mediaType === 'photo'} onPress={() => setMediaType('photo')} />
-        <FilterPill label="RAW" active={mediaType === 'raw'} onPress={() => setMediaType('raw')} />
-        <FilterPill label="동영상" active={mediaType === 'video'} onPress={() => setMediaType('video')} />
+        <FilterPill label="전체" active={parseMediaTypes(mediaType).length === 0} onPress={() => setMediaType(undefined)} />
+        <FilterPill
+          label="사진"
+          active={parseMediaTypes(mediaType).includes('photo')}
+          onPress={() => setMediaType((prev) => toggleMediaType(prev, 'photo'))}
+        />
+        <FilterPill
+          label="RAW"
+          active={parseMediaTypes(mediaType).includes('raw')}
+          onPress={() => setMediaType((prev) => toggleMediaType(prev, 'raw'))}
+        />
+        <FilterPill
+          label="동영상"
+          active={parseMediaTypes(mediaType).includes('video')}
+          onPress={() => setMediaType((prev) => toggleMediaType(prev, 'video'))}
+        />
         <FilterPill
           label="즐겨찾기"
           active={onlyFavorite}
@@ -293,10 +369,13 @@ export default function TimelineScreen() {
         {canCurate && (selectedYear || mediaType || onlyFavorite) ? (
           <>
             <FilterPill label="앨범 저장" onPress={() => setAlbumModalOpen(true)} />
+            {!selectionMode && <LinkAlbum filter={activeFilter} />}
             <FilterPill label="스마트 필터 저장" onPress={() => setSmartModalOpen(true)} />
           </>
         ) : null}
       </ScrollView>
+
+      <BackupStatusBanner isOwner={isOwner} />
 
       {mediaQuery.isLoading ? (
         <View style={styles.center}>
@@ -322,14 +401,22 @@ export default function TimelineScreen() {
           key={columns}
           keyExtractor={(item) => String(item.id)}
           refreshing={mediaQuery.isRefetching && !mediaQuery.isFetchingNextPage}
-          onRefresh={() => void mediaQuery.refetch()}
+          onRefresh={() => {
+            void mediaQuery.refetch()
+            if (isOwner && showBackupBadge) {
+              void syncPresenceOnly()
+              if (!backupEnabled) {
+                void triggerBadgeScan()
+              }
+            }
+          }}
           onEndReached={() => {
             if (mediaQuery.hasNextPage && !mediaQuery.isFetchingNextPage) {
               void mediaQuery.fetchNextPage()
             }
           }}
           onEndReachedThreshold={0.5}
-          ItemSeparatorComponent={() => <View style={{ height: SPACING.gridGap }} />}
+          ItemSeparatorComponent={GridRowSeparator}
           renderItem={({ item, index }) => (
             <View style={{ marginRight: (index + 1) % columns === 0 ? 0 : SPACING.gridGap }}>
               <MediaTile
@@ -618,4 +705,17 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
+  backupStatusBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 14,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  backupStatusText: { fontSize: 12, fontWeight: '600' },
+  backupStatusSub: { fontSize: 11, marginTop: 1 },
 })

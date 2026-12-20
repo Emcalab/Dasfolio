@@ -105,4 +105,66 @@ describe('FooterStatusBar Activity Monitor', () => {
     expect(onRefresh).toHaveBeenCalled()
     startAISpy.mockRestore()
   })
+
+  it('displays live mobile auto-backup pill and upload logs inside Activity Monitor', () => {
+    render(
+      <FooterStatusBar
+        status={{ ...RUNNING_INDEXER, state: 'idle' }}
+        aiStatus={IDLE_AI}
+        aiReadiness={READY_AI}
+        mobileBackupActivity={{
+          active_count: 1,
+          active_uploads: [
+            {
+              upload_id: 'u-1',
+              device_id: 'dev-1',
+              device_name: '내 iPhone',
+              storage_id: 10,
+              storage_name: '모바일 백업',
+              target_subdir: 'MobileBackup/UserA',
+              filename: 'IMG_9999.DNG',
+              file_size: 16_000_000,
+              accepted_offset: 10_000_000,
+              percent: 62.5,
+              phase: 'receiving',
+              updated_at: '2026-12-20T05:00:00Z',
+            },
+          ],
+          sha_backfill: { hashed_files: 500, total_files: 1000, percent: 50.0 },
+          recent_logs: [
+            {
+              id: 1,
+              at: '2026-12-20T05:00:00Z',
+              event: 'upload_started',
+              device_id: 'dev-1',
+              device_name: '내 iPhone',
+              storage_id: 10,
+              storage_name: '모바일 백업',
+              filename: 'IMG_9999.DNG',
+              rel_path: 'MobileBackup/UserA',
+              file_size: 16_000_000,
+              detail: '업로드 시작',
+            },
+          ],
+        }}
+        storages={[]}
+        onOpenAudit={vi.fn()}
+        onOpenPeople={vi.fn()}
+        onRefresh={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    )
+
+    // Bottom pill shows live mobile backup filename
+    const pill = screen.getByText(/백업 중 · IMG_9999\.DNG/)
+    expect(pill).toBeInTheDocument()
+
+    // Clicking opens Activity Monitor with mobile backup section & active upload progress
+    fireEvent.click(pill)
+    expect(screen.getByRole('dialog', { name: '실시간 작업 모니터' })).toBeInTheDocument()
+    expect(screen.getByText('모바일 자동 백업')).toBeInTheDocument()
+    expect(screen.getAllByText(/63%/).length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('최근 백업 로그')).toBeInTheDocument()
+    expect(screen.getByText('50.0%')).toBeInTheDocument()
+  })
 })

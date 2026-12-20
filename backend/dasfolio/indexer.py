@@ -26,12 +26,15 @@ from .media_utils import (
     matches_exclude,
     build_extracted_metadata,
 )
+from .mobile_backup import record_presence_event, update_storage_inventory_state
+from .storage_coord import StorageQuiescingError
 from .volumes import (
     get_storage_backup_dir,
     get_storage_preview_cache_dir,
     get_storage_thumb_dir,
     is_managed_cache_dir,
     mark_managed_cache_dir,
+    probe_volume_publish_capabilities,
     resolve_storage_mount,
 )
 
@@ -141,11 +144,16 @@ class ResumableIndexer:
         self._cancel_event = threading.Event()
         self._quiesce_requested = False
         self._worker_thread: threading.Thread | None = None
+        self._targeted_active: int = 0
+        self._targeted_done = threading.Condition(self._lock)
         self._status = IndexerStatus()
         self._refresh_library_totals()
 
     def update_dependencies(self, db: Database, bootstrap: BootstrapConfig) -> None:
         with self._lock:
+            if db is not self.db:
+                self._quiesce_requested = False
+                self._status = IndexerStatus()
             self.db = db
             self.bootstrap = bootstrap
             self._refresh_library_totals()
@@ -187,7 +195,17 @@ class ResumableIndexer:
 
     def is_running(self) -> bool:
         with self._lock:
-            return self._worker_thread is not None and self._worker_thread.is_alive()
+            return (
+                (self._worker_thread is not None and self._worker_thread.is_alive())
+                or self._targeted_active > 0
+            )
+
+    def schedule_album_scan(self, db, storage_id, stopped):
+        with self._lock:
+            if (stopped.is_set() or self.db is not db or self._quiesce_requested
+                    or self._status.state not in ("idle", "completed") or self.is_running()):
+                return
+            self.start_scan(storage_id=storage_id, job_type="incremental")
 
     def start_scan(
         self,
@@ -253,7 +271,17 @@ class ResumableIndexer:
         if thread is not None:
             thread.join(timeout=wait_timeout)
 
-        still_alive = thread is not None and thread.is_alive()
+        # Also wait for any in-flight targeted post-backup indexing to drain before reporting safe_to_eject
+        deadline = time.monotonic() + wait_timeout
+        with self._lock:
+            while self._targeted_active > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._targeted_done.wait(timeout=rem)
+            targeted_still_active = self._targeted_active > 0
+
+        still_alive = (thread is not None and thread.is_alive()) or targeted_still_active
 
         # Flush SQLite WAL and verify busy == 0
         wal_info: dict[str, Any]
@@ -621,6 +649,7 @@ class ResumableIndexer:
         exclude_patterns = list(settings.global_exclude_patterns) + list(custom_excludes)
 
         # Snapshot existing DB items for this storage
+        scan_started_at = utcnow_iso()
         with self.db.read() as conn:
             existing_rows = conn.execute(
                 """
@@ -785,23 +814,39 @@ class ResumableIndexer:
                     except OSError:
                         pass
 
+        caps = probe_volume_publish_capabilities(root)
         with self.db.write() as conn:
             if final_missing_ids and not skip_missing_mark:
-                conn.executemany(
-                    "UPDATE media_items SET is_missing = 1, updated_at = ? WHERE id = ?",
-                    [(now, mid) for mid in final_missing_ids],
-                )
+                for mid in final_missing_ids:
+                    cur = conn.execute(
+                        "UPDATE media_items SET is_missing = 1, updated_at = ? WHERE id = ? AND updated_at <= ?",
+                        (now, mid, scan_started_at),
+                    )
+                    if cur.rowcount > 0:
+                        record_presence_event(
+                            conn,
+                            media_id=mid,
+                            storage_id=st["id"],
+                            event_type="missing",
+                        )
             if restored_missing_ids:
                 conn.executemany(
-                    "UPDATE media_items SET is_missing = 0, updated_at = ? WHERE id = ?",
+                    "UPDATE media_items SET is_missing = 0, full_sha256 = NULL, updated_at = ? WHERE id = ?",
                     [(now, mid) for mid in restored_missing_ids],
                 )
+                for mid in restored_missing_ids:
+                    record_presence_event(
+                        conn,
+                        media_id=mid,
+                        storage_id=st["id"],
+                        event_type="indexed",
+                    )
             if reconnected_updates:
                 conn.executemany(
                     """
                     UPDATE media_items
                     SET rel_path = ?, dir_path = ?, filename = ?, stem = ?,
-                        mtime_ns = ?, is_missing = 0, updated_at = ?
+                        mtime_ns = ?, full_sha256 = NULL, is_missing = 0, updated_at = ?
                     WHERE id = ?
                     """,
                     reconnected_updates,
@@ -812,6 +857,12 @@ class ResumableIndexer:
                     self.db.correct_folder_date(conn, estimate, now, moved=True,
                                                 enabled=settings.date_fallback_filename)
                     self.db.refresh_fts_for_media(conn, upd[6])
+                    record_presence_event(
+                        conn,
+                        media_id=upd[6],
+                        storage_id=st["id"],
+                        event_type="indexed",
+                    )
             if content_changed_ids:
                 conn.executemany(
                     """
@@ -837,16 +888,24 @@ class ResumableIndexer:
                     "DELETE FROM media_tags WHERE media_id = ? AND source = 'ai_feature'",
                     [(mid,) for _, _, mid in content_changed_ids],
                 )
+                for sz, _, mid in content_changed_ids:
+                    record_presence_event(
+                        conn,
+                        media_id=mid,
+                        storage_id=st["id"],
+                        event_type="indexed",
+                        file_size=sz,
+                    )
             if truly_new:
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO media_items (
-                        storage_id, rel_path, dir_path, filename, stem, ext, media_type,
-                        file_size, fast_hash, mtime_ns, is_missing, index_stage,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'discovered', ?, ?)
-                    """,
-                    [
+                for rel, rdir, fn, stem, ext, mtype, fsize, mt, fh in truly_new:
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO media_items (
+                            storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                            file_size, fast_hash, mtime_ns, is_missing, index_stage,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'discovered', ?, ?)
+                        """,
                         (
                             st["id"],
                             rel,
@@ -860,10 +919,24 @@ class ResumableIndexer:
                             mt,
                             now,
                             now,
+                        ),
+                    )
+                    if cur.rowcount > 0 and cur.lastrowid:
+                        record_presence_event(
+                            conn,
+                            media_id=int(cur.lastrowid),
+                            storage_id=st["id"],
+                            event_type="indexed",
+                            file_size=fsize,
                         )
-                        for rel, rdir, fn, stem, ext, mtype, fsize, mt, fh in truly_new
-                    ],
-                )
+            update_storage_inventory_state(
+                conn,
+                storage_id=st["id"],
+                complete=(walk_errors == 0 and stat_errors == 0 and not skip_missing_mark),
+                error_count=walk_errors + stat_errors,
+                volume_identity=st.get("volume_uuid") or None,
+                supports_rename_excl=caps.supports_rename_excl if caps.publish_mode != "unsupported" else None,
+            )
 
         return True
 
@@ -959,11 +1032,14 @@ class ResumableIndexer:
         with self.db.write() as conn:
             for res in results:
                 mid = res["id"]
+                row_sid = next((int(r["storage_id"]) for r in batch_rows if r["id"] == mid), 0)
                 if res.get("missing"):
                     conn.execute(
                         "UPDATE media_items SET is_missing = 1, updated_at = ? WHERE id = ?",
                         (now, mid),
                     )
+                    if row_sid:
+                        record_presence_event(conn, media_id=mid, storage_id=row_sid, event_type="missing")
                     continue
                 if not res.get("ok"):
                     fail_count += 1
@@ -1083,15 +1159,173 @@ class ResumableIndexer:
                     self.db.attach_tag(conn, mid, folder_tag, "folder", "folder_rule")
 
                 self.db.refresh_fts_for_media(conn, mid)
+                if row_sid:
+                    record_presence_event(conn, media_id=mid, storage_id=row_sid, event_type="indexed")
 
         return ok_count, fail_count
+
+    def _update_raw_jpg_pairs_for_keys(
+        self, storage_id: int, keys: set[tuple[str, str]]
+    ) -> None:
+        """Recompute RAW+JPG pairs strictly for affected (dir_path, stem_lower) groups.
+
+        Queries once per unique dir_path and groups in Python using str.lower() so Unicode
+        case-folding matches _update_raw_jpg_pairs() identically and uses idx_media_pair_lookup.
+        """
+        if not keys:
+            return
+        by_dir: dict[str, set[str]] = {}
+        for dpath, stem_low in keys:
+            by_dir.setdefault(dpath, set()).add(stem_low)
+
+        with self.db.write() as conn:
+            updates: list[tuple[str | None, int]] = []
+            for dpath, target_stems in by_dir.items():
+                rows = conn.execute(
+                    """
+                    SELECT id, dir_path, stem, media_type, pair_group_id
+                    FROM media_items
+                    WHERE storage_id = ? AND dir_path = ?
+                      AND is_missing = 0 AND media_type IN ('raw', 'photo')
+                    """,
+                    (storage_id, dpath),
+                ).fetchall()
+                groups: dict[str, list[dict[str, Any]]] = {}
+                for r in rows:
+                    s_low = str(r["stem"]).lower()
+                    if s_low in target_stems:
+                        groups.setdefault(s_low, []).append(dict(r))
+                for stem_low, items in groups.items():
+                    types = {it["media_type"] for it in items}
+                    target_gid = (
+                        f"{storage_id}:{dpath}:{stem_low}"
+                        if ("raw" in types and "photo" in types)
+                        else None
+                    )
+                    for it in items:
+                        if it.get("pair_group_id") != target_gid:
+                            updates.append((target_gid, int(it["id"])))
+
+            if updates:
+                conn.executemany(
+                    "UPDATE media_items SET pair_group_id = ? WHERE id = ?", updates
+                )
+                for _, mid in updates:
+                    record_presence_event(
+                        conn, media_id=mid, storage_id=storage_id, event_type="group_changed"
+                    )
+
+    def index_media_ids(
+        self,
+        storage_id: int,
+        media_ids: list[int],
+        *,
+        coord: Any = None,
+    ) -> dict[str, Any]:
+        """Targeted post-backup indexing for a bounded set of newly published media IDs.
+
+        Invariants enforced:
+        - NEVER promotes storage_inventory_state.inventory_complete.
+        - NEVER runs os.walk, never triggers start_scan, and never marks unvisited files missing.
+        - Serialized with full scans and request_safe_eject via _targeted_active under self._lock.
+        - Re-verifies online mount, volume UUID, and quiescing state before touching disk.
+        - Re-evaluates RAW+JPG pairs for affected (storage_id, dir_path, stem) keys.
+        """
+        unique_ids = sorted({int(mid) for mid in media_ids if int(mid) > 0})
+        if not unique_ids:
+            return {"ran": True, "processed": 0, "ok": 0, "failed": 0}
+
+        with self._lock:
+            if (
+                self._quiesce_requested
+                or self._pause_event.is_set()
+                or (self._worker_thread is not None and self._worker_thread.is_alive())
+                or self._targeted_active > 0
+            ):
+                return {"ran": False, "reason": "indexer_busy", "processed": 0, "ok": 0, "failed": 0}
+            self._targeted_active += 1
+
+        try:
+            with self.db.read() as conn:
+                st_row = conn.execute("SELECT * FROM storages WHERE id = ?", (storage_id,)).fetchone()
+            if not st_row:
+                return {"ran": False, "reason": "storage_not_found", "processed": 0, "ok": 0, "failed": 0}
+
+            st = dict(st_row)
+            vol_uuid = (st.get("volume_uuid") or "").strip() or None
+            if coord is not None and coord.is_quiescing(storage_id, vol_uuid):
+                return {"ran": False, "reason": "storage_quiescing", "processed": 0, "ok": 0, "failed": 0}
+
+            is_online, resolved_root, _mount_path = resolve_storage_mount(st)
+            root_path = Path(resolved_root).expanduser().resolve()
+            if not is_online or st.get("status") != "online" or not root_path.is_dir():
+                return {"ran": False, "reason": "storage_offline", "processed": 0, "ok": 0, "failed": 0}
+
+            st["root_abs_path"] = str(root_path)
+            settings = self.db.get_runtime_settings()
+            placeholders = ",".join("?" for _ in unique_ids)
+
+            def _execute() -> dict[str, Any]:
+                with self.db.read() as conn:
+                    rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            f"""
+                            SELECT * FROM media_items
+                            WHERE storage_id = ? AND id IN ({placeholders})
+                              AND is_missing = 0 AND index_stage != 'geocoded'
+                            ORDER BY id ASC
+                            """,
+                            (storage_id, *unique_ids),
+                        ).fetchall()
+                    ]
+                if not rows:
+                    return {"ran": True, "processed": 0, "ok": 0, "failed": 0}
+
+                workers = 2 if settings.low_power_mode else max(1, min(4, int(settings.indexer_workers)))
+                ok_count, fail_count = self._process_batch(
+                    rows,
+                    {storage_id: st},
+                    settings,
+                    workers=workers,
+                )
+                affected_keys: set[tuple[str, str]] = {
+                    (str(r["dir_path"]), str(r["stem"]).lower())
+                    for r in rows
+                    if r.get("media_type") in ("raw", "photo")
+                }
+                if affected_keys:
+                    self._update_raw_jpg_pairs_for_keys(storage_id, affected_keys)
+                return {
+                    "ran": True,
+                    "processed": len(rows),
+                    "ok": ok_count,
+                    "failed": fail_count,
+                }
+
+            if coord is not None:
+                try:
+                    with coord.track_operation(
+                        storage_id, kind="targeted_index", volume_uuid=vol_uuid
+                    ) as cancel_ev:
+                        if cancel_ev.is_set():
+                            return {"ran": False, "reason": "storage_quiescing", "processed": 0, "ok": 0, "failed": 0}
+                        return _execute()
+                except StorageQuiescingError:
+                    return {"ran": False, "reason": "storage_quiescing", "processed": 0, "ok": 0, "failed": 0}
+            return _execute()
+        finally:
+            with self._lock:
+                self._targeted_active = max(0, self._targeted_active - 1)
+                if self._targeted_active == 0:
+                    self._targeted_done.notify_all()
 
     def _update_raw_jpg_pairs(self, storage_id: int) -> None:
         """Detect and link RAW+JPG pairs sharing the same folder and filename stem."""
         with self.db.write() as conn:
             rows = conn.execute(
                 """
-                SELECT id, dir_path, stem, media_type
+                SELECT id, dir_path, stem, media_type, pair_group_id
                 FROM media_items
                 WHERE storage_id = ? AND is_missing = 0 AND media_type IN ('raw', 'photo')
                 """,
@@ -1106,18 +1340,19 @@ class ResumableIndexer:
             updates: list[tuple[str | None, int]] = []
             for (dpath, stem_low), items in groups.items():
                 types = {it["media_type"] for it in items}
-                if "raw" in types and "photo" in types:
-                    gid = f"{storage_id}:{dpath}:{stem_low}"
-                    for it in items:
-                        updates.append((gid, it["id"]))
-                else:
-                    for it in items:
-                        updates.append((None, it["id"]))
+                target_gid = f"{storage_id}:{dpath}:{stem_low}" if ("raw" in types and "photo" in types) else None
+                for it in items:
+                    if it.get("pair_group_id") != target_gid:
+                        updates.append((target_gid, it["id"]))
 
             if updates:
                 conn.executemany(
                     "UPDATE media_items SET pair_group_id = ? WHERE id = ?", updates
                 )
+                for _, mid in updates:
+                    record_presence_event(
+                        conn, media_id=mid, storage_id=storage_id, event_type="group_changed"
+                    )
 
     def _interpolate_gps_by_time(self, storage_id: int, max_hours: float) -> None:
         """Infer approximate GPS for GPS-less photos/RAWs using nearby GPS-tagged items captured within ±max_hours."""

@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from .ai_face import (
     build_representative_face_proposals,
@@ -58,9 +59,16 @@ from .media_utils import (
     find_binary,
     generate_webp_image,
 )
+from .mobile_backup import MobileBackupService, record_presence_event
 from .mobile_security import ALL_SCOPES, PRESET_SCOPES, MobileSecurityStore
 from .mount_watcher import DasMountWatcher
-from .search_expand import build_smart_search_sql
+from .album_rules import (
+    BEST_SHOT_SCORE_SQL,
+    _build_media_filter_sql,
+    add_rules,
+    match_sql,
+    select_dashboard_featured_rows,
+)
 from .storage_coord import StorageOperationCoordinator, parse_http_range
 from .volumes import (
     compute_root_rel_path,
@@ -127,11 +135,19 @@ class AppState:
         self.model_lifecycle: AIModelLifecycleManager = AIModelLifecycleManager(
             emit_cb=lambda payload: self.broadcaster.publish("ai_readiness", payload)
         )
-        self.mount_watcher: DasMountWatcher = DasMountWatcher(
-            self.db, self.indexer, self.broadcaster
-        )
         self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
         self.mobile_security: MobileSecurityStore = MobileSecurityStore()
+        self.mobile_backup: MobileBackupService = MobileBackupService(
+            self.db, self.storage_coord, self.indexer, self.broadcaster
+        )
+        self.mobile_backup.set_device_name_lookup(self.mobile_security.get_device_name)
+        self.mount_watcher: DasMountWatcher = DasMountWatcher(
+            self.db,
+            self.indexer,
+            self.broadcaster,
+            storage_coord=self.storage_coord,
+            mobile_backup=self.mobile_backup,
+        )
 
     def switch_database(self, new_db_path: str, mode: Literal["create", "connect", "migrate"]) -> None:
         if not self.ai_worker.stop_and_wait(timeout=10.0):
@@ -145,6 +161,7 @@ class AppState:
         if not self.db.stop_background():
             self.storage_coord.resume()
             raise RuntimeError("사진 묶음 작업이 종료 대기 중입니다.")
+        self.mobile_backup.stop()
         try:
             target = Path(new_db_path).expanduser().resolve()
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -160,10 +177,12 @@ class AppState:
             self.indexer.update_dependencies(self.db, self.bootstrap)
             self.ai_worker.update_dependencies(self.db, self.bootstrap)
             self.mount_watcher.update_db(self.db)
+            self.mobile_backup.update_db(self.db)
             self.mobile_security.bump_catalog_epoch()
         finally:
             self.storage_coord.resume()
             self.db.start_background(self)
+            self.mobile_backup.start()
 
 
 def _find_frontend_dist() -> Path | None:
@@ -184,6 +203,7 @@ class StorageCreateReq(BaseModel):
     root_abs_path: str
     thumb_location: Literal["local", "das"] = "local"
     preview_cache_dir: str | None = None
+    mobile_backup_base_rel_path: str | None = None
     exclude_patterns: list[str] = Field(default_factory=list)
     auto_sync_enabled: bool = True
     start_scan_now: bool = True
@@ -193,6 +213,7 @@ class StorageUpdateReq(BaseModel):
     name: str | None = None
     thumb_location: Literal["local", "das"] | None = None
     preview_cache_dir: str | None = None
+    mobile_backup_base_rel_path: str | None = None
     exclude_patterns: list[str] | None = None
     auto_sync_enabled: bool | None = None
 
@@ -285,7 +306,15 @@ class AlbumItemsReq(BaseModel):
     media_ids: list[int]
 
 
+class AlbumFolder(BaseModel):
+    storage_id: int
+    dir_path: str
+
+
 class AlbumSaveFromFilterReq(BaseModel):
+    auto_add: bool = False
+    recursive: bool = False
+    folders: list[AlbumFolder] = Field(default_factory=list, max_length=100)
     mode: Literal["create", "append"] = "create"
     album_id: int | None = None
     name: str | None = None
@@ -340,12 +369,14 @@ class IgnoreProposalReq(BaseModel):
 
 
 class FaceBatchReviewReq(BaseModel):
+    expected_people: dict[int, int] | None = None
     background_reid: bool = False
     face_ids: list[int] = Field(min_length=1, max_length=500)
     action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
 
 
 class PersonUpdateReq(BaseModel):
+    expected_name: str | None = None
     name: str | None = None
     cover_face_id: int | None = None
 
@@ -378,9 +409,35 @@ def create_app(
             state.mount_watcher.check_once()
             state.mount_watcher.start()
         state.db.start_background(state)
+        state.mobile_backup.start()
+
+        # Quietly backfill SigLIP 2 aesthetic best-shot scores for already-embedded photos (no image re-read)
+        if enable_mount_watcher:
+            def _bg_aesthetic_backfill() -> None:
+                try:
+                    rt = state.db.get_runtime_settings()
+                    readiness = state.model_lifecycle.get_readiness(
+                        rt.face_model_id, rt.scene_model_id, rt.geo_model_id
+                    )
+                    if not (readiness.get("scene") or {}).get("ready"):
+                        return
+                    from .ai_scene import backfill_aesthetic_scores_db
+                    scored = backfill_aesthetic_scores_db(state.db, model_id=rt.scene_model_id)
+                    if scored > 0:
+                        logger.info("[aesthetic] Backfilled SigLIP 2 aesthetic scores for %d photos", scored)
+                        state.broadcaster.publish("albums_updated", {"aesthetic_scored": scored})
+                except Exception:
+                    logger.exception("Background aesthetic score backfill failed")
+
+            threading.Thread(
+                target=_bg_aesthetic_backfill,
+                daemon=True,
+                name="aesthetic-backfill",
+            ).start()
         try:
             yield
         finally:
+            state.mobile_backup.stop()
             state.db.stop_background()
             state.storage_coord.quiesce_and_wait(timeout=3.0)
             state.broadcaster.close_all()
@@ -590,9 +647,10 @@ def create_app(
 
     @app.patch("/api/settings/runtime", dependencies=[Depends(require_access)])
     def patch_runtime_settings(payload: dict[str, Any]) -> dict[str, Any]:
+        previous = state.db.get_runtime_settings().model_dump()
         updated = state.db.save_runtime_settings(payload)
         reid_stats = None
-        if any(k.startswith("face_reid_") for k in payload):
+        if any(k.startswith("face_reid_") and previous.get(k) != v for k,v in updated.model_dump().items()):
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=updated.face_reid_auto_threshold,
                 review_threshold=updated.face_reid_review_threshold,
@@ -741,9 +799,12 @@ def create_app(
     ) -> dict[str, Any]:
         _require_local_admin(request)
         try:
-            return state.mobile_security.update_device_scopes(
+            updated = state.mobile_security.update_device_scopes(
                 device_id, preset=req.preset, scopes=req.scopes
             )
+            if updated.get("preset") != "owner" or "upload:append" not in (updated.get("scopes") or []):
+                state.storage_coord.cancel_device_operations(device_id)
+            return updated
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -846,6 +907,7 @@ def create_app(
         if not state.db.stop_background():
             state.storage_coord.resume()
             raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
+        state.mobile_backup.stop()
         dest = Path(state.bootstrap.db_path).expanduser().resolve()
         tmp_restore = dest.with_suffix(".db.restore_tmp")
         rollback_bak = dest.with_suffix(".db.pre_restore.bak")
@@ -880,17 +942,21 @@ def create_app(
                     state.db = Database(dest)
                 except Exception:
                     pass
+            state.mobile_backup.update_db(state.db)
             state.storage_coord.resume()
             state.db.start_background(state)
+            state.mobile_backup.start()
             raise HTTPException(status_code=500, detail=f"DB 복원 중 오류(원본 자동 복구됨): {exc}") from exc
 
         state.db = new_db
         state.indexer.update_dependencies(state.db, state.bootstrap)
         state.ai_worker.update_dependencies(state.db, state.bootstrap)
         state.mount_watcher.update_db(state.db)
+        state.mobile_backup.update_db(state.db)
         state.mobile_security.bump_catalog_epoch()
         state.storage_coord.resume()
         state.db.start_background(state)
+        state.mobile_backup.start()
         return {"ok": True, "restored_from": str(src), "rollback_backup": str(rollback_bak)}
 
     @app.post("/api/settings/clear-cache", dependencies=[Depends(require_access)])
@@ -979,6 +1045,10 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         vol = get_volume_info_for_path(root)
         root_rel = compute_root_rel_path(root, vol.mount_point)
+        from .mobile_backup import normalize_storage_backup_base_rel_path
+        validated_backup_base = normalize_storage_backup_base_rel_path(
+            req.mobile_backup_base_rel_path, root
+        )
         now = utcnow_iso()
         with state.db.write() as conn:
             existing = conn.execute(
@@ -990,9 +1060,9 @@ def create_app(
                 """
                 INSERT INTO storages (
                     name, volume_uuid, volume_name, root_rel_path, last_mount_path,
-                    root_abs_path, preview_cache_dir, thumb_location, exclude_patterns_json,
-                    status, auto_sync_enabled, last_seen_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?)
+                    root_abs_path, preview_cache_dir, thumb_location, mobile_backup_base_rel_path,
+                    exclude_patterns_json, status, auto_sync_enabled, last_seen_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?)
                 """,
                 (
                     req.name.strip() or root.name,
@@ -1003,6 +1073,7 @@ def create_app(
                     str(root),
                     validated_cache_dir,
                     req.thumb_location,
+                    validated_backup_base,
                     json.dumps(req.exclude_patterns, ensure_ascii=False),
                     1 if req.auto_sync_enabled else 0,
                     now,
@@ -1049,6 +1120,22 @@ def create_app(
             else:
                 updates.append("preview_cache_dir = ?")
                 params.append(None)
+        if "mobile_backup_base_rel_path" in req.model_fields_set:
+            from .mobile_backup import normalize_storage_backup_base_rel_path
+            with state.db.read() as conn:
+                st_row = conn.execute("SELECT * FROM storages WHERE id = ?", (storage_id,)).fetchone()
+            if not st_row:
+                raise HTTPException(status_code=404, detail="저장소를 찾을 수 없습니다.")
+            is_online, resolved_root, _ = resolve_storage_mount(dict(st_row))
+            root_path = Path(resolved_root).expanduser().resolve() if resolved_root else None
+            raw_base = (req.mobile_backup_base_rel_path or "").strip()
+            if raw_base and not is_online:
+                raise HTTPException(409, detail="온라인 상태인 DAS 저장소에서만 기준 폴더를 지정할 수 있습니다.")
+            normalized_base = normalize_storage_backup_base_rel_path(
+                raw_base, root_path
+            )
+            updates.append("mobile_backup_base_rel_path = ?")
+            params.append(normalized_base)
         if req.exclude_patterns is not None:
             updates.append("exclude_patterns_json = ?")
             params.append(json.dumps(req.exclude_patterns, ensure_ascii=False))
@@ -1072,12 +1159,38 @@ def create_app(
     def delete_storage(storage_id: int) -> dict[str, Any]:
         if state.indexer.is_running():
             state.indexer.pause()
-        with state.db.write() as conn:
-            conn.execute(
-                "DELETE FROM media_fts WHERE rowid IN (SELECT id FROM media_items WHERE storage_id = ?)",
-                (storage_id,),
-            )
-            conn.execute("DELETE FROM storages WHERE id = ?", (storage_id,))
+        vol_uuid: str | None = None
+        with state.db.read() as conn:
+            st_row = conn.execute(
+                "SELECT volume_uuid FROM storages WHERE id = ?", (storage_id,)
+            ).fetchone()
+            if st_row and st_row["volume_uuid"]:
+                vol_uuid = str(st_row["volume_uuid"])
+        state.storage_coord.quiesce_and_wait(
+            storage_id=storage_id, volume_uuid=vol_uuid, timeout=5.0
+        )
+        try:
+            with state.db.write() as conn:
+                del_ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM media_items WHERE storage_id = ?", (storage_id,)
+                    ).fetchall()
+                ]
+                conn.execute(
+                    "DELETE FROM media_fts WHERE rowid IN (SELECT id FROM media_items WHERE storage_id = ?)",
+                    (storage_id,),
+                )
+                conn.execute("DELETE FROM storages WHERE id = ?", (storage_id,))
+                for mid in del_ids:
+                    record_presence_event(
+                        conn, media_id=mid, storage_id=storage_id, event_type="deleted"
+                    )
+                record_presence_event(
+                    conn, media_id=0, storage_id=storage_id, event_type="storage_state"
+                )
+        finally:
+            state.storage_coord.resume(storage_id=storage_id, volume_uuid=vol_uuid)
         state.broadcaster.publish(
             "storage_status",
             {"storage_id": storage_id, "action": "deleted"},
@@ -1098,7 +1211,15 @@ def create_app(
 
     @app.post("/api/indexer/start", dependencies=[Depends(require_access)])
     def start_indexer(req: IndexStartReq) -> dict[str, Any]:
-        state.storage_coord.resume(storage_id=req.storage_id)
+        vol_uuid: str | None = None
+        if req.storage_id is not None:
+            with state.db.read() as conn:
+                st_row = conn.execute(
+                    "SELECT volume_uuid FROM storages WHERE id = ?", (req.storage_id,)
+                ).fetchone()
+                if st_row and st_row["volume_uuid"]:
+                    vol_uuid = str(st_row["volume_uuid"])
+        state.storage_coord.resume(storage_id=req.storage_id, volume_uuid=vol_uuid)
         state.db.start_background(state)
         return state.indexer.start_scan(
             storage_id=req.storage_id,
@@ -1112,6 +1233,7 @@ def create_app(
 
     @app.post("/api/indexer/resume", dependencies=[Depends(require_access)])
     def resume_indexer() -> dict[str, Any]:
+        state.storage_coord.resume()
         state.db.start_background(state)
         return state.indexer.resume()
 
@@ -1150,15 +1272,27 @@ def create_app(
 
         if not state.db.stop_background():
             raise HTTPException(409, detail="사진 묶음 작업이 종료 대기 중입니다.")
+        target_vol_uuid: str | None = None
+        if target_storage_id is not None:
+            with state.db.read() as conn:
+                st_row = conn.execute(
+                    "SELECT volume_uuid FROM storages WHERE id = ?",
+                    (target_storage_id,),
+                ).fetchone()
+                if st_row and st_row["volume_uuid"]:
+                    target_vol_uuid = str(st_row["volume_uuid"])
+        # Drain mobile reads/uploads/SHA BEFORE running indexer safe_eject (which runs WAL checkpoint)
+        mobile_drained = state.storage_coord.quiesce_and_wait(
+            storage_id=target_storage_id,
+            volume_uuid=target_vol_uuid,
+            timeout=8.0,
+        )
         idx_status = state.indexer.request_safe_eject(wait_timeout=12.0)
         quiesced = bool(idx_status.get("quiesced"))
-        mobile_drained = state.storage_coord.quiesce_and_wait(
-            storage_id=target_storage_id, timeout=8.0
-        )
 
         if not quiesced or not mobile_drained:
             state.db.start_background(state)
-            state.storage_coord.resume(storage_id=target_storage_id)
+            state.storage_coord.resume(storage_id=target_storage_id, volume_uuid=target_vol_uuid)
             return {
                 **idx_status,
                 "quiesced": False,
@@ -1293,6 +1427,7 @@ def create_app(
     def prepare_shutdown() -> dict[str, Any]:
         """Gracefully quiesce workers, mobile reads, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
         mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0)
+        state.mobile_backup.stop()
         stacks_stopped = state.db.stop_background()
         closed_streams = state.broadcaster.close_all()
         ai_stopped = state.ai_worker.stop_and_wait(timeout=5.0)
@@ -1305,6 +1440,10 @@ def create_app(
             "indexer_quiesced": bool(idx_res.get("quiesced", False)),
         }
 
+    @app.get("/api/mobile-backup/activity", dependencies=[Depends(require_access)])
+    def mobile_backup_activity(limit: int = Query(50, ge=1, le=100)) -> dict[str, Any]:
+        return state.mobile_backup.get_activity_snapshot(limit=limit)
+
     @app.get("/api/events", dependencies=[Depends(require_access)])
     async def sse_events(request: Request):
         loop = asyncio.get_running_loop()
@@ -1314,28 +1453,41 @@ def create_app(
             try:
                 if state.broadcaster.is_closed:
                     return
-                # Immediately emit current indexer & AI status on connect
+                # Immediately emit current indexer & AI status on connect (offload DB/FS I/O from event loop)
+                idx_status = await run_in_threadpool(state.indexer.get_status)
                 init_payload = {
                     "type": "indexer_status",
-                    "data": state.indexer.get_status(),
+                    "data": idx_status,
                     "ts": utcnow_iso(),
                 }
                 yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
+                ai_status = await run_in_threadpool(state.ai_worker.get_status)
                 init_ai = {
                     "type": "ai_status",
-                    "data": state.ai_worker.get_status(),
+                    "data": ai_status,
                     "ts": utcnow_iso(),
                 }
                 yield f"data: {json.dumps(init_ai, ensure_ascii=False)}\n\n"
-                rt = state.db.get_runtime_settings()
+                rt = await run_in_threadpool(state.db.get_runtime_settings)
+                ready_status = await run_in_threadpool(
+                    state.model_lifecycle.get_readiness,
+                    rt.face_model_id,
+                    rt.scene_model_id,
+                    rt.geo_model_id,
+                )
                 init_ready = {
                     "type": "ai_readiness",
-                    "data": state.model_lifecycle.get_readiness(
-                        rt.face_model_id, rt.scene_model_id, rt.geo_model_id
-                    ),
+                    "data": ready_status,
                     "ts": utcnow_iso(),
                 }
                 yield f"data: {json.dumps(init_ready, ensure_ascii=False)}\n\n"
+                backup_status = await run_in_threadpool(state.mobile_backup.get_activity_snapshot)
+                init_backup = {
+                    "type": "mobile_backup_status",
+                    "data": backup_status,
+                    "ts": utcnow_iso(),
+                }
+                yield f"data: {json.dumps(init_backup, ensure_ascii=False)}\n\n"
                 while not state.broadcaster.is_closed:
                     if await request.is_disconnected():
                         break
@@ -1356,138 +1508,6 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    def _build_media_filter_sql(
-        *,
-        q: str | None = None,
-        storage_id: int | None = None,
-        dir_path: str | None = None,
-        media_type: str | None = None,
-        raw_ext: str | None = None,
-        raw_pair_filter: str | None = None,
-        stack_pairs: bool = True,
-        tag_ids: str | list[int] | None = None,
-        album_id: int | None = None,
-        person_id: int | None = None,
-        place_country: str | None = None,
-        place_admin1: str | None = None,
-        place_admin2: str | None = None,
-        gps_source: str | None = None,
-        min_lat: float | None = None,
-        max_lat: float | None = None,
-        min_lon: float | None = None,
-        max_lon: float | None = None,
-        year: int | None = None,
-        month: int | None = None,
-        camera_model: str | None = None,
-        lens_model: str | None = None,
-        favorite: bool | None = None,
-        min_rating: int | None = None,
-        pick_flag: str | None = None,
-        include_hidden: bool = False,
-    ) -> tuple[list[str], list[Any]]:
-        where = ["m.is_missing = 0", "m.index_stage = 'geocoded'", "m.index_error IS NULL"]
-        params: list[Any] = []
-
-        if not include_hidden:
-            where.append("m.hidden = 0")
-        if storage_id is not None:
-            where.append("m.storage_id = ?")
-            params.append(int(storage_id))
-        if dir_path is not None:
-            where.append("m.dir_path = ?")
-            params.append(dir_path)
-        if media_type in ("photo", "raw", "video"):
-            where.append("m.media_type = ?")
-            params.append(media_type)
-        if raw_ext:
-            ext_norm = raw_ext if raw_ext.startswith(".") else f".{raw_ext}"
-            where.append("m.ext = ?")
-            params.append(ext_norm.lower())
-        if raw_pair_filter == "paired":
-            where.append("m.pair_group_id IS NOT NULL")
-        elif raw_pair_filter == "raw_only":
-            where.append("m.media_type = 'raw' AND m.pair_group_id IS NULL")
-        if stack_pairs and media_type != "raw":
-            where.append("NOT (m.media_type = 'raw' AND m.pair_group_id IS NOT NULL)")
-        if place_country:
-            where.append("m.place_country = ?")
-            params.append(place_country)
-        if place_admin1:
-            where.append("m.place_admin1 = ?")
-            params.append(place_admin1)
-        if place_admin2:
-            where.append("m.place_admin2 = ?")
-            params.append(place_admin2)
-        if gps_source == "none":
-            where.append("m.gps_lat IS NULL")
-        elif gps_source in ("exif", "inferred_time", "inferred_folder", "ai_estimated"):
-            where.append("m.gps_source = ?")
-            params.append(gps_source)
-        if min_lat is not None and max_lat is not None:
-            where.append("m.gps_lat IS NOT NULL AND m.gps_lat BETWEEN ? AND ?")
-            params.extend([float(min(min_lat, max_lat)), float(max(min_lat, max_lat))])
-        if min_lon is not None and max_lon is not None:
-            lo, hi = float(min_lon), float(max_lon)
-            if lo <= hi:
-                where.append("m.gps_lon IS NOT NULL AND m.gps_lon BETWEEN ? AND ?")
-                params.extend([lo, hi])
-            else:
-                # Antimeridian wrap (e.g., Pacific view crossing 180°/-180°)
-                where.append("m.gps_lon IS NOT NULL AND (m.gps_lon >= ? OR m.gps_lon <= ?)")
-                params.extend([lo, hi])
-        if year is not None or month is not None:
-            where.append("m.date_source IS NOT 'mtime'")
-        if year is not None:
-            where.append("m.capture_year = ?")
-            params.append(int(year))
-        if month is not None:
-            where.append("m.capture_month = ?")
-            params.append(int(month))
-        if camera_model:
-            where.append("m.camera_model = ?")
-            params.append(camera_model)
-        if lens_model:
-            where.append("m.lens_model = ?")
-            params.append(lens_model)
-        if favorite is True:
-            where.append("m.favorite = 1")
-        if min_rating is not None and int(min_rating) > 0:
-            where.append("m.rating >= ?")
-            params.append(int(min_rating))
-        if pick_flag in ("pick", "reject", "none"):
-            where.append("m.pick_flag = ?")
-            params.append(pick_flag)
-        if album_id is not None:
-            where.append("m.id IN (SELECT ai.media_id FROM album_items ai WHERE ai.album_id = ?)")
-            params.append(int(album_id))
-        if person_id is not None:
-            where.append(
-                """
-                m.id IN (
-                    SELECT DISTINCT fd.media_id FROM face_detections fd
-                    WHERE fd.person_id = ?
-                      AND fd.match_state IN ('auto_confirmed', 'user_confirmed')
-                )
-                """
-            )
-            params.append(int(person_id))
-        if tag_ids:
-            tid_list = (
-                [int(t) for t in tag_ids]
-                if isinstance(tag_ids, list)
-                else [int(t.strip()) for t in str(tag_ids).split(",") if t.strip().isdigit()]
-            )
-            for tid in tid_list:
-                where.append("m.id IN (SELECT mt.media_id FROM media_tags mt WHERE mt.tag_id = ?)")
-                params.append(tid)
-        if q and str(q).strip():
-            search_sql, search_params = build_smart_search_sql(str(q))
-            if search_sql:
-                where.append(search_sql)
-                params.extend(search_params)
-
-        return where, params
-
     # -------------------- MEDIA QUERY, TIMELINE, RAW, DIRECTORIES --------------------
     @app.get("/api/media", dependencies=[Depends(require_access)])
     def query_media(
@@ -1499,7 +1519,8 @@ def create_app(
         raw_pair_filter: str | None = None,  # paired | raw_only
         stack_pairs: bool = True,
         stack_similar: bool = False,
-        tag_ids: str | None = None,  # comma-separated tag IDs (AND filter)
+        tag_ids: str | None = None,  # comma-separated tag IDs
+        tag_match: Literal["and", "or"] = "and",
         album_id: int | None = None,
         person_id: int | None = None,
         place_country: str | None = None,
@@ -1532,6 +1553,7 @@ def create_app(
             raw_pair_filter=raw_pair_filter,
             stack_pairs=stack_pairs,
             tag_ids=tag_ids,
+            tag_match=tag_match,
             album_id=album_id,
             person_id=person_id,
             place_country=place_country,
@@ -2299,23 +2321,16 @@ def create_app(
                 ).fetchall()
             ]
 
-            # Representative / Featured photos: prioritize favorite, high rating, pick, then latest
-            featured_rows = conn.execute(
-                f"""
-                SELECT m.*
-                FROM media_items m
-                WHERE is_missing = 0 AND hidden = 0 AND index_stage = 'geocoded'
-                  AND index_error IS NULL AND thumb_rel_path IS NOT NULL
-                  AND NOT (media_type = 'raw' AND pair_group_id IS NOT NULL)
-                ORDER BY
-                    favorite DESC,
-                    CASE WHEN pick_flag = 'pick' THEN 1 ELSE 0 END DESC,
-                    rating DESC,
-                    {timeline_key("DESC")} DESC,
-                    id DESC
-                LIMIT 9
-                """
-            ).fetchall()
+            # Representative / Featured photos: album best-shot covers first, then overall best shots
+            featured_rows = select_dashboard_featured_rows(
+                conn,
+                limit=9,
+                visible_where=(
+                    "m.is_missing = 0 AND m.hidden = 0 AND m.index_stage = 'geocoded' "
+                    "AND m.index_error IS NULL AND m.thumb_rel_path IS NOT NULL"
+                ),
+                order_fallback_sql=f"{timeline_key('DESC')} DESC",
+            )
 
             album_count = int(conn.execute("SELECT COUNT(*) FROM albums").fetchone()[0])
             smart_cat_count = int(
@@ -2380,27 +2395,44 @@ def create_app(
         }
 
     @app.get("/api/directories", dependencies=[Depends(require_access)])
-    def list_directories(storage_id: int | None = None) -> dict[str, Any]:
+    def list_directories(
+        storage_id: int | None = None,
+        album_id: int | None = None,
+    ) -> dict[str, Any]:
         with state.db.read() as conn:
             where = "m.is_missing = 0 AND m.hidden = 0"
             params: list[Any] = []
             if storage_id is not None:
                 where += " AND m.storage_id = ?"
                 params.append(storage_id)
+            if album_id is not None:
+                where += " AND m.id IN (SELECT ai.media_id FROM album_items ai WHERE ai.album_id = ?)"
+                params.append(album_id)
             rows = conn.execute(
                 f"""
-                SELECT m.storage_id, s.name AS storage_name, s.status AS storage_status,
-                       m.dir_path,
+                WITH filtered AS (
+                    SELECT m.id, m.storage_id, m.dir_path, m.media_type, m.file_size,
+                           s.name AS storage_name, s.status AS storage_status,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY m.storage_id, m.dir_path
+                               ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
+                                        COALESCE(m.captured_at, m.created_at) DESC,
+                                        m.id DESC
+                           ) AS best_rn
+                    FROM media_items m
+                    JOIN storages s ON s.id = m.storage_id
+                    WHERE {where}
+                )
+                SELECT storage_id, storage_name, storage_status,
+                       dir_path,
                        COUNT(*) AS item_count,
-                       COUNT(*) FILTER (WHERE m.media_type = 'raw') AS raw_count,
-                       COUNT(*) FILTER (WHERE m.media_type = 'video') AS video_count,
-                       COALESCE(SUM(m.file_size), 0) AS total_bytes,
-                       MAX(m.id) AS cover_media_id
-                FROM media_items m
-                JOIN storages s ON s.id = m.storage_id
-                WHERE {where}
-                GROUP BY m.storage_id, m.dir_path
-                ORDER BY m.storage_id ASC, m.dir_path ASC
+                       COUNT(*) FILTER (WHERE media_type = 'raw') AS raw_count,
+                       COUNT(*) FILTER (WHERE media_type = 'video') AS video_count,
+                       COALESCE(SUM(file_size), 0) AS total_bytes,
+                       MAX(CASE WHEN best_rn = 1 THEN id END) AS cover_media_id
+                FROM filtered
+                GROUP BY storage_id, dir_path
+                ORDER BY storage_id ASC, dir_path ASC
                 """,
                 params,
             ).fetchall()
@@ -2550,17 +2582,45 @@ def create_app(
     def list_albums() -> dict[str, Any]:
         with state.db.read() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT a.*,
                        COUNT(ai.media_id) AS item_count,
-                       COALESCE(a.cover_media_id, MAX(ai.media_id)) AS effective_cover_id
+                       COALESCE(
+                           a.cover_media_id,
+                           (
+                               SELECT m.id
+                               FROM album_items ai2
+                               JOIN media_items m ON m.id = ai2.media_id
+                               WHERE ai2.album_id = a.id
+                                 AND m.is_missing = 0
+                                 AND m.hidden = 0
+                               ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
+                                        COALESCE(m.captured_at, m.created_at) DESC,
+                                        m.id DESC
+                               LIMIT 1
+                           )
+                       ) AS effective_cover_id
                 FROM albums a
                 LEFT JOIN album_items ai ON ai.album_id = a.id
                 GROUP BY a.id
                 ORDER BY a.sort_order ASC, a.updated_at DESC
                 """
             ).fetchall()
-        return {"albums": [dict(r) for r in rows]}
+            albums = {r["id"]: dict(r, rules=[]) for r in rows}
+            for rule in conn.execute("SELECT * FROM album_rules ORDER BY id"):
+                if rule["album_id"] in albums:
+                    albums[rule["album_id"]]["rules"].append({
+                        "id": rule["id"], "filter": json.loads(rule["filter_json"]),
+                        "recursive": bool(rule["recursive"]),
+                    })
+        return {"albums": list(albums.values())}
+
+    @app.delete("/api/albums/{album_id}/rules/{rule_id}", dependencies=[Depends(require_access)])
+    def unlink_album(album_id: int, rule_id: int):
+        with state.db.write() as conn:
+            if not conn.execute("DELETE FROM album_rules WHERE id=? AND album_id=?", (rule_id, album_id)).rowcount:
+                raise HTTPException(404, "연동 조건을 찾을 수 없습니다.")
+        return {"ok": True}
 
     @app.post("/api/albums", dependencies=[Depends(require_access)])
     def create_album(req: AlbumCreateReq) -> dict[str, Any]:
@@ -2611,38 +2671,21 @@ def create_app(
                 ).fetchone()[0]
             )
 
-            if req.media_ids is not None:
+            if req.auto_add:
+                if req.media_ids is not None:
+                    raise HTTPException(422, "직접 선택한 사진은 자동 추가 대상이 아닙니다.")
+                filters = [{**req.filter, **folder.model_dump()} for folder in req.folders] or [req.filter]
+                add_rules(conn, aid, filters, req.recursive, now)
+            elif req.folders:
+                raise HTTPException(422, "여러 폴더는 자동 추가로 연결해 주세요.")
+            elif req.media_ids is not None:
                 if req.media_ids:
                     conn.executemany(
                         "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
                         [(aid, int(mid), now) for mid in req.media_ids],
                     )
             else:
-                f = req.filter or {}
-                where, params = _build_media_filter_sql(
-                    q=f.get("q"),
-                    storage_id=f.get("storage_id"),
-                    dir_path=f.get("dir_path"),
-                    media_type=f.get("media_type"),
-                    raw_ext=f.get("raw_ext"),
-                    raw_pair_filter=f.get("raw_pair_filter"),
-                    stack_pairs=bool(f.get("stack_pairs", True)),
-                    tag_ids=f.get("tag_ids"),
-                    album_id=f.get("album_id"),
-                    person_id=f.get("person_id"),
-                    place_country=f.get("place_country"),
-                    place_admin1=f.get("place_admin1"),
-                    place_admin2=f.get("place_admin2"),
-                    gps_source=f.get("gps_source"),
-                    year=f.get("year"),
-                    month=f.get("month"),
-                    camera_model=f.get("camera_model"),
-                    lens_model=f.get("lens_model"),
-                    favorite=f.get("favorite"),
-                    min_rating=f.get("min_rating"),
-                    pick_flag=f.get("pick_flag"),
-                )
-                where_sql = " AND ".join(where)
+                where_sql, params = match_sql(req.filter, req.recursive)
                 conn.execute(
                     f"""
                     INSERT OR IGNORE INTO album_items (album_id, media_id, added_at)
@@ -3539,6 +3582,9 @@ def create_app(
     def review_faces_batch(req: FaceBatchReviewReq) -> dict[str, Any]:
         db = state.db
         with db.write() as conn:
+            if req.action == "ignore":
+                from .person_edit import check_pending_batch
+                check_pending_batch(conn, req.face_ids, req.expected_people)
             processed = _apply_face_review_in_conn(conn, req.face_ids, req.action, expand_duplicates=True)
         reid_stats = None
         if req.background_reid and req.action == "confirm_as_prototype" and processed > 0:
@@ -3557,6 +3603,9 @@ def create_app(
         reid_stats = None
         db = state.db
         with db.write() as conn:
+            if req.action == "ignore":
+                from .person_edit import check_pending_batch
+                check_pending_batch(conn, [face_id])
             f = conn.execute(
                 "SELECT id, media_id, person_id FROM face_detections WHERE id = ?", (face_id,)
             ).fetchone()
@@ -3601,71 +3650,17 @@ def create_app(
         ]
         return {"people": people}
 
-    @app.patch("/api/ai/people/{person_id}", dependencies=[Depends(require_access)])
+    @app.patch("/api/ai/people/{person_id}", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def update_person(person_id: int, req: PersonUpdateReq) -> dict[str, Any]:
-        now = utcnow_iso()
-        merged_into: int | None = None
+        from .person_edit import rename_person
+
         with state.db.write() as conn:
-            updates: list[str] = []
-            params: list[Any] = []
-            clean_name = normalize_person_name(req.name) if req.name is not None else ""
-            if req.name is not None and clean_name:
-                existing_pid = find_existing_person_id(conn, clean_name)
-                if existing_pid is not None and existing_pid != person_id:
-                    merged_into = existing_pid
-                else:
-                    updates.append("name = ?")
-                    params.append(clean_name)
-            if req.cover_face_id is not None and merged_into is None:
-                updates.append("cover_face_id = ?")
-                params.append(req.cover_face_id)
-
-            if merged_into is not None:
-                mids = [
-                    int(r["media_id"])
-                    for r in conn.execute(
-                        "SELECT DISTINCT media_id FROM face_detections WHERE person_id IN (?, ?)",
-                        (person_id, merged_into),
-                    ).fetchall()
-                ]
-                conn.execute(
-                    "UPDATE face_detections SET person_id = ? WHERE person_id = ?",
-                    (merged_into, person_id),
-                )
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
-                    SELECT ?, face_id, 0, added_by, created_at FROM face_prototypes WHERE person_id = ?
-                    """,
-                    (merged_into, person_id),
-                )
-                conn.execute("DELETE FROM people WHERE id = ?", (person_id,))
-                for mid in mids:
-                    _sync_person_tags_for_media(conn, mid)
-            elif updates:
-                updates.append("updated_at = ?")
-                params.append(now)
-                params.append(person_id)
-                conn.execute(f"UPDATE people SET {', '.join(updates)} WHERE id = ?", params)
-                if req.name is not None:
-                    mids = [
-                        int(r["media_id"])
-                        for r in conn.execute(
-                            "SELECT DISTINCT media_id FROM face_detections WHERE person_id = ?",
-                            (person_id,),
-                        ).fetchall()
-                    ]
-                    for mid in mids:
-                        _sync_person_tags_for_media(conn, mid)
-
-        if merged_into is not None:
-            settings = state.db.get_runtime_settings()
-            state.ai_worker.run_reid_tracked(
-                auto_threshold=settings.face_reid_auto_threshold,
-                review_threshold=settings.face_reid_review_threshold,
-                margin_threshold=settings.face_reid_margin_threshold,
-            )
-            return {"ok": True, "merged_into": merged_into}
+            conn.execute("BEGIN IMMEDIATE")
+            if req.name is not None:
+                rename_person(state.db, conn, person_id, req.name, req.expected_name)
+            if req.cover_face_id is not None:
+                conn.execute("UPDATE people SET cover_face_id=?, updated_at=? WHERE id=?",
+                             (req.cover_face_id, utcnow_iso(), person_id))
         return {"ok": True}
 
     @app.post("/api/ai/people/merge", dependencies=[Depends(require_access)])
@@ -3780,24 +3775,26 @@ def create_app(
     def purge_orphans(storage_id: int | None = None) -> dict[str, Any]:
         with state.db.write() as conn:
             if storage_id is not None:
-                ids = [
-                    r["id"]
-                    for r in conn.execute(
-                        "SELECT id FROM media_items WHERE storage_id = ? AND is_missing = 1",
-                        (storage_id,),
-                    ).fetchall()
-                ]
+                orphan_rows = conn.execute(
+                    "SELECT id, storage_id FROM media_items WHERE storage_id = ? AND is_missing = 1",
+                    (storage_id,),
+                ).fetchall()
             else:
-                ids = [
-                    r["id"]
-                    for r in conn.execute(
-                        "SELECT id FROM media_items WHERE is_missing = 1"
-                    ).fetchall()
-                ]
+                orphan_rows = conn.execute(
+                    "SELECT id, storage_id FROM media_items WHERE is_missing = 1"
+                ).fetchall()
+            ids = [int(r["id"]) for r in orphan_rows]
             if ids:
                 ph = ",".join("?" for _ in ids)
                 conn.execute(f"DELETE FROM media_fts WHERE rowid IN ({ph})", ids)
                 conn.execute(f"DELETE FROM media_items WHERE id IN ({ph})", ids)
+                for r in orphan_rows:
+                    record_presence_event(
+                        conn,
+                        media_id=int(r["id"]),
+                        storage_id=int(r["storage_id"]),
+                        event_type="deleted",
+                    )
         return {"purged": len(ids)}
 
     @app.post("/api/audit/retry-failed", dependencies=[Depends(require_access)])

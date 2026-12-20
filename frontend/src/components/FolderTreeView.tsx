@@ -113,6 +113,7 @@ function collectExpandableKeys(nodes: FolderNode[], out: string[] = []): string[
 interface Props {
   directories: DirectoryEntry[]
   isLocalClient: boolean
+  onLink: (folders: { storage_id: number; dir_path: string }[]) => void
   onSelectFolder: (storageId: number, dirPath: string) => void
   onRevealFinder: (storageId: number, dirPath: string) => void
 }
@@ -121,8 +122,10 @@ export function FolderTreeView({
   directories,
   isLocalClient,
   onSelectFolder,
+  onLink,
   onRevealFinder,
 }: Props) {
+  const [picked, setPicked] = useState<Record<string, { storage_id: number; dir_path: string }>>({})
   const roots = useMemo(() => buildStorageFolderTrees(directories), [directories])
   const allBranchKeys = useMemo(() => collectExpandableKeys(roots), [roots])
   // Default expanded: store only collapsed keys so every branch starts expanded automatically
@@ -150,6 +153,14 @@ export function FolderTreeView({
           className="px-3.5 py-2.5 hover:bg-white/[0.03] flex items-center gap-2.5 transition"
           style={{ paddingLeft: `${14 + depth * 22}px` }}
         >
+          <input type="checkbox" aria-label={node.name + ' 연동 선택'} className="accent-[#0A84FF]"
+            checked={!!picked[node.key]}
+            onChange={() => setPicked(prev => {
+              const next = { ...prev }
+              if (next[node.key]) delete next[node.key]
+              else next[node.key] = { storage_id: node.storageId, dir_path: node.dirPath }
+              return next
+            })} />
           {hasChildren ? (
             <button
               type="button"
@@ -225,6 +236,14 @@ export function FolderTreeView({
 
   return (
     <div className="space-y-3">
+      <div className="flex items-center gap-3 text-xs">
+        <button disabled={!Object.keys(picked).length}
+          onClick={() => onLink(Object.values(picked))}
+          className="rounded-lg bg-[#0A84FF] text-white px-3 py-2 disabled:opacity-45">
+          선택한 폴더 앨범 연동 ({Object.keys(picked).length})
+        </button>
+        {Object.keys(picked).length > 0 && <button onClick={() => setPicked({})}>선택 해제</button>}
+      </div>
       {allBranchKeys.length > 0 && (
         <div className="flex justify-end">
           <button

@@ -477,6 +477,7 @@ describe('App Sidebar Actions', () => {
 
     // Also verify switching to Existing Album mode
     fireEvent.click(await screen.findByText('앨범에 저장'))
+    fireEvent.click(await screen.findByText('조건에 맞는 사진 자동 추가'))
     fireEvent.click(await screen.findByText(/기존 앨범에 추가/))
     fireEvent.click(await screen.findByText('가족 베스트'))
     fireEvent.click(screen.getByText('선택한 앨범에 추가'))
@@ -485,6 +486,7 @@ describe('App Sidebar Actions', () => {
       expect(saveAlbumSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           mode: 'append',
+          auto_add: true,
           album_id: 9,
           filter: expect.objectContaining({ year: 2025 }),
         }),

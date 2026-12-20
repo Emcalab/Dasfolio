@@ -71,57 +71,70 @@ def parse_http_range(
 
 
 @dataclass
-class _ActiveRead:
+class _ActiveOp:
     op_id: int
     storage_id: int
-    device_id: str | None
+    kind: str = "read"
+    device_id: str | None = None
+    volume_uuid: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 class StorageOperationCoordinator:
-    """Coordinates active DAS reads (mobile streams/previews) with safe-eject and device revocation."""
+    """Coordinates active DAS operations (reads, uploads, SHA, publish) with safe-eject and device revocation."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._next_id = 1
-        self._active: dict[int, _ActiveRead] = {}
+        self._active: dict[int, _ActiveOp] = {}
         self._quiesce_all = False
         self._quiesced_storages: set[int] = set()
-        self._preview_locks: dict[int, threading.Lock] = {}
+        self._quiesced_volumes: set[str] = set()
+        self._preview_stripes: list[threading.Lock] = [threading.Lock() for _ in range(128)]
 
     def get_preview_lock(self, media_id: int) -> threading.Lock:
-        with self._lock:
-            lock = self._preview_locks.get(media_id)
-            if lock is None:
-                # Cap dictionary growth lazily
-                if len(self._preview_locks) > 2048:
-                    self._preview_locks = {
-                        k: v for k, v in self._preview_locks.items() if v.locked()
-                    }
-                lock = threading.Lock()
-                self._preview_locks[media_id] = lock
-            return lock
+        return self._preview_stripes[int(media_id) % len(self._preview_stripes)]
 
-    def is_quiescing(self, storage_id: int | None = None) -> bool:
+    def is_quiescing(
+        self, storage_id: int | None = None, volume_uuid: str | None = None
+    ) -> bool:
         with self._lock:
             if self._quiesce_all:
                 return True
             if storage_id is not None and storage_id in self._quiesced_storages:
                 return True
+            if volume_uuid and volume_uuid in self._quiesced_volumes:
+                return True
             return False
 
     @contextmanager
-    def track_read(
-        self, storage_id: int, device_id: str | None = None
+    def track_operation(
+        self,
+        storage_id: int,
+        *,
+        kind: str = "read",
+        device_id: str | None = None,
+        volume_uuid: str | None = None,
     ) -> Iterator[threading.Event]:
-        """Register an in-flight storage read; yields a cancel_event set on quiesce or device revoke."""
+        """Register an in-flight storage operation; yields cancel_event set on quiesce or device revoke."""
+        norm_vol = (volume_uuid or "").strip() or None
         with self._lock:
-            if self._quiesce_all or storage_id in self._quiesced_storages:
-                raise StorageQuiescingError("DAS 안전 분리 또는 종료 중이라 파일 읽기가 일시 중단되었습니다.")
+            if (
+                self._quiesce_all
+                or storage_id in self._quiesced_storages
+                or (norm_vol is not None and norm_vol in self._quiesced_volumes)
+            ):
+                raise StorageQuiescingError("DAS 안전 분리 또는 종료 중이라 저장소 작업이 일시 중단되었습니다.")
             op_id = self._next_id
             self._next_id += 1
-            op = _ActiveRead(op_id=op_id, storage_id=storage_id, device_id=device_id)
+            op = _ActiveOp(
+                op_id=op_id,
+                storage_id=storage_id,
+                kind=kind,
+                device_id=device_id,
+                volume_uuid=norm_vol,
+            )
             self._active[op_id] = op
         try:
             yield op.cancel_event
@@ -130,14 +143,34 @@ class StorageOperationCoordinator:
                 self._active.pop(op_id, None)
                 self._cond.notify_all()
 
-    def active_count(self, storage_id: int | None = None) -> int:
+    @contextmanager
+    def track_read(
+        self,
+        storage_id: int,
+        device_id: str | None = None,
+        *,
+        volume_uuid: str | None = None,
+    ) -> Iterator[threading.Event]:
+        """Backward-compatible wrapper for read operations."""
+        with self.track_operation(
+            storage_id, kind="read", device_id=device_id, volume_uuid=volume_uuid
+        ) as cancel_event:
+            yield cancel_event
+
+    def active_count(self, storage_id: int | None = None, volume_uuid: str | None = None) -> int:
+        norm_vol = (volume_uuid or "").strip() or None
         with self._lock:
-            if storage_id is None:
+            if storage_id is None and norm_vol is None:
                 return len(self._active)
-            return sum(1 for op in self._active.values() if op.storage_id == storage_id)
+            return sum(
+                1
+                for op in self._active.values()
+                if (storage_id is not None and op.storage_id == storage_id)
+                or (norm_vol is not None and op.volume_uuid == norm_vol)
+            )
 
     def revoke_device_streams(self, device_id: str) -> int:
-        """Signal all in-flight reads for a revoked mobile device to terminate immediately."""
+        """Signal all in-flight operations (reads, uploads, SHA) for a revoked device to stop immediately."""
         count = 0
         with self._lock:
             for op in self._active.values():
@@ -146,27 +179,43 @@ class StorageOperationCoordinator:
                     count += 1
         return count
 
+    def cancel_device_operations(self, device_id: str) -> int:
+        return self.revoke_device_streams(device_id)
+
     def quiesce_and_wait(
-        self, storage_id: int | None = None, timeout: float = 8.0
+        self,
+        storage_id: int | None = None,
+        timeout: float = 8.0,
+        *,
+        volume_uuid: str | None = None,
     ) -> bool:
-        """Block new reads, signal active reads to stop, and wait until drained."""
+        """Block new operations on storage/volume, signal active ones to stop, and wait until drained."""
         deadline = time.monotonic() + max(0.1, timeout)
+        norm_vol = (volume_uuid or "").strip() or None
         with self._cond:
-            if storage_id is None:
+            if storage_id is None and norm_vol is None:
                 self._quiesce_all = True
             else:
-                self._quiesced_storages.add(storage_id)
+                if storage_id is not None:
+                    self._quiesced_storages.add(storage_id)
+                if norm_vol is not None:
+                    self._quiesced_volumes.add(norm_vol)
+
+            def _matches(op: _ActiveOp) -> bool:
+                if storage_id is None and norm_vol is None:
+                    return True
+                if storage_id is not None and op.storage_id == storage_id:
+                    return True
+                if norm_vol is not None and op.volume_uuid == norm_vol:
+                    return True
+                return False
 
             for op in self._active.values():
-                if storage_id is None or op.storage_id == storage_id:
+                if _matches(op):
                     op.cancel_event.set()
 
             while True:
-                remaining = [
-                    op
-                    for op in self._active.values()
-                    if storage_id is None or op.storage_id == storage_id
-                ]
+                remaining = [op for op in self._active.values() if _matches(op)]
                 if not remaining:
                     return True
                 wait_left = deadline - time.monotonic()
@@ -174,11 +223,16 @@ class StorageOperationCoordinator:
                     return False
                 self._cond.wait(timeout=min(0.25, wait_left))
 
-    def resume(self, storage_id: int | None = None) -> None:
-        """Allow storage reads again after quiesce finishes or storage reconnects."""
+    def resume(self, storage_id: int | None = None, *, volume_uuid: str | None = None) -> None:
+        """Allow storage operations again after quiesce finishes or storage reconnects."""
+        norm_vol = (volume_uuid or "").strip() or None
         with self._lock:
-            if storage_id is None:
+            if storage_id is None and norm_vol is None:
                 self._quiesce_all = False
                 self._quiesced_storages.clear()
+                self._quiesced_volumes.clear()
             else:
-                self._quiesced_storages.discard(storage_id)
+                if storage_id is not None:
+                    self._quiesced_storages.discard(storage_id)
+                if norm_vol is not None:
+                    self._quiesced_volumes.discard(norm_vol)

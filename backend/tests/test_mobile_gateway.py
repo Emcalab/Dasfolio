@@ -11,6 +11,7 @@ from dasfolio.app import FaceAdmission, create_app
 from dasfolio.config import BootstrapConfig
 from dasfolio.db import Database, utcnow_iso
 from dasfolio.mobile_app import MOBILE_ALLOWED_ROUTES, create_mobile_app
+from dasfolio.mobile_backup import MobileBackupService
 from dasfolio.mobile_security import MobileSecurityStore
 from dasfolio.storage_coord import StorageOperationCoordinator
 
@@ -47,13 +48,35 @@ def env(tmp_path, monkeypatch):
     security.set_personal_passphrase(phrase)
     cfg = BootstrapConfig(db_path=str(db.db_path), local_thumb_dir=str(thumbs),
                           local_preview_dir=str(tmp_path / "previews"))
-    state = SimpleNamespace(face_admission=FaceAdmission(), bootstrap=cfg, db=db, mobile_security=security,
-                            storage_coord=StorageOperationCoordinator(), indexer=Mock(), model_lifecycle=Mock())
-    state.indexer.get_status.return_value = {"state": "idle", "current_file": str(root)}
+    coord = StorageOperationCoordinator()
+    indexer = Mock()
+    indexer.get_status.return_value = {"state": "idle", "current_file": str(root)}
+    broadcaster = Mock()
+    backup_service = MobileBackupService(db, coord, indexer, broadcaster)
+    state = SimpleNamespace(
+        face_admission=FaceAdmission(),
+        bootstrap=cfg,
+        db=db,
+        mobile_security=security,
+        storage_coord=coord,
+        indexer=indexer,
+        model_lifecycle=Mock(),
+        broadcaster=broadcaster,
+        mobile_backup=backup_service,
+    )
     app = create_mobile_app(state)
     desktop = create_app(enable_mount_watcher=False, shared_state=state)
-    return SimpleNamespace(state=state, app=app, client=TestClient(app), desktop=TestClient(desktop),
-                           security=security, phrase=phrase, root=root, thumbs=thumbs)
+    yield SimpleNamespace(
+        state=state,
+        app=app,
+        client=TestClient(app),
+        desktop=TestClient(desktop),
+        security=security,
+        phrase=phrase,
+        root=root,
+        thumbs=thumbs,
+    )
+    backup_service.stop()
 
 
 def login(env, preset="owner", extra=None):
@@ -80,7 +103,8 @@ def login(env, preset="owner", extra=None):
 
 def test_route_whitelist(env):
     actual = [(method, route.path) for route in env.app.routes for method in route.methods]
-    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 50
+    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 61
+    assert ("PATCH", API + "/people/{person_id}") in MOBILE_ALLOWED_ROUTES
     assert set(actual) == MOBILE_ALLOWED_ROUTES
     assert all(path.startswith(API + "/") for _, path in actual)
     for path in ("/docs", "/redoc", "/openapi.json", API + "/openapi.json", "/api/mobile-admin/status"):
@@ -266,6 +290,35 @@ def test_session_rotation_and_logout(env):
     assert env.client.get(API + "/session").json()["device_id"] == claim["device_id"]
     assert env.client.delete(API + "/session").is_success
     assert env.client.get(API + "/session").json()["code"] == "DEVICE_REVOKED"
+
+
+def test_auth_throttling_preserves_immediate_revocation_and_scope_changes(env):
+    # 1) Authenticate to prime any last_used_at/last_seen_at write throttling,
+    #    then immediately revoke device within <1s and verify instant 401.
+    claim = login(env, "owner")
+    assert env.client.get(API + "/session").status_code == 200
+    assert env.client.get(API + "/session").status_code == 200
+    env.state.mobile_security.revoke_device(claim["device_id"])
+    revoked_res = env.client.get(API + "/session")
+    assert revoked_res.status_code == 401
+    assert revoked_res.json()["code"] == "DEVICE_REVOKED"
+
+    # 2) Scope downgrade must take effect immediately even within the throttle window.
+    claim2 = login(env, "owner")
+    assert env.client.get(API + "/session").status_code == 200
+    assert env.client.post(API + "/albums/save-from-filter", json={"name": "ok", "filter": {}}).is_success
+    env.state.mobile_security.update_device_scopes(claim2["device_id"], preset="friend_readonly")
+    denied = env.client.post(API + "/albums/save-from-filter", json={"name": "nope", "filter": {}})
+    assert denied.status_code == 403
+
+    # 3) Token rotation must reject the old token immediately even right after auth.
+    old_token = claim2["token"]
+    assert env.client.get(API + "/session").status_code == 200
+    rotated = env.client.post(API + "/session/rotate").json()
+    env.client.headers["Authorization"] = "Bearer " + old_token
+    assert env.client.get(API + "/session").status_code == 401
+    env.client.headers["Authorization"] = "Bearer " + rotated["token"]
+    assert env.client.get(API + "/session").status_code == 200
 
 
 def test_map_clusters_and_bbox_filter(env):
@@ -653,6 +706,49 @@ def test_undated_items_last_across_timeline_pages(env, order, stacked):
     assert not web["has_more"]
 
 
+def test_timeline_tie_boundary_and_db_reopen(env):
+    from dasfolio.db import Database
+
+    login(env)
+    now = utcnow_iso()
+    db = env.state.db
+    with db.write() as conn:
+        # Three rows with identical captured_at + two undated rows to verify tie-breaking across pages
+        conn.execute("UPDATE media_items SET captured_at='2024-05-01T10:00:00', date_source='exif' WHERE id=1")
+        conn.execute("UPDATE media_items SET captured_at='2024-05-01T10:00:00', date_source='exif' WHERE id=2")
+        for mid, cap, dsrc in [
+            (10, "2024-05-01T10:00:00", "exif"),
+            (11, None, None),
+            (12, "2099-01-01", "mtime"),
+        ]:
+            conn.execute(
+                """INSERT INTO media_items(id,storage_id,rel_path,filename,dir_path,stem,ext,
+                   media_type,full_sha256,index_stage,created_at,updated_at,date_source,captured_at)
+                   VALUES (?,1,?,?,'',?,'jpg','photo',?,'geocoded',?,?,?,?)""",
+                (mid, f"tie{mid}.jpg", f"tie{mid}.jpg", f"tie{mid}", f"tie_sha_{mid}", now, now, dsrc, cap),
+            )
+
+    # Re-open Database on the same SQLite file to verify migrations/indexes survive restart cleanly
+    reopened = Database(db.db_path)
+    with reopened.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM media_items").fetchone()[0] >= 5
+
+    for order, expected in [("newest", [10, 2, 1, 12, 11]), ("oldest", [1, 2, 10, 11, 12])]:
+        cursor = {}
+        got = []
+        while True:
+            page = env.desktop.get(
+                "/api/media",
+                params={"limit": 2, "sort": order, "stack_similar": False, **cursor},
+            ).json()
+            got.extend(it["id"] for it in page["items"])
+            if not page["has_more"]:
+                break
+            last = page["items"][-1]
+            cursor = {"cursor_id": last["id"], "cursor_captured_at": page["next_cursor"]["captured_at"]}
+        assert got == expected
+
+
 def test_missing_capture_date_does_not_use_mtime(tmp_path):
     from dasfolio.media_utils import build_extracted_metadata
 
@@ -777,3 +873,280 @@ def test_original_metadata(env, monkeypatch):
         row = conn.execute("SELECT * FROM media_items WHERE id=2").fetchone()
         assert row["full_sha256"] == compute_full_sha256(path)
         assert row["fast_hash"] == compute_fast_hash(path)
+
+
+def test_person_rename_preserves_identity_and_updates_search(env):
+    db = env.state.db
+    with db.write() as conn:
+        for name in ("First", "Second"):
+            conn.execute("INSERT INTO people(name,created_at,updated_at) VALUES (?, 'now','now')", (name,))
+        conn.execute("UPDATE face_detections SET person_id=1,match_state='user_confirmed'")
+        db.attach_tag(conn, 1, "First", "person", "person")
+        db.refresh_fts_for_media(conn, 1)
+    url = API + "/people/1"
+    payload = {"name": "Edited", "expected_name": "First"}
+    login(env, "friend_readonly")
+    assert env.client.patch(url, json=payload).status_code == 403
+    login(env)
+    assert env.client.patch(url, json={**payload, "name": "  "}).status_code == 422
+    assert env.client.patch(url, json=payload).status_code == 200
+    assert env.client.patch(url, json=payload).status_code == 409
+    assert env.client.patch(url, json={"name":"SECOND", "expected_name":"Edited"}).status_code == 409
+    web = "/api/ai/people/1"
+    assert env.desktop.patch(web, json={"name": "Second"}).status_code == 409
+    with db.write() as conn:
+        db.upsert_tag(conn, "Reserved", "person")
+    assert env.desktop.patch(web, json={"name": "Reserved"}).status_code == 409
+    assert env.desktop.patch(web, json={"name": "Final", "expected_name": "Edited"}).status_code == 200
+    with db.read() as conn:
+        assert conn.execute("SELECT count(*) FROM people").fetchone()[0] == 2
+        assert conn.execute("SELECT person_id FROM face_detections").fetchone()[0] == 1
+        assert conn.execute("SELECT tag_names FROM media_fts WHERE rowid=1").fetchone()[0] == "Final"
+        assert conn.execute("SELECT name FROM tags WHERE category='person' AND id IN (SELECT tag_id FROM media_tags)").fetchone()[0] == "Final"
+
+
+@pytest.mark.parametrize("mobile", [True, False])
+def test_ignore_selected_review_preserves_confirmed_faces(env, mobile):
+    login(env)
+    with env.state.db.write() as conn:
+        conn.execute("INSERT INTO people(name,created_at,updated_at) VALUES ('Example','now','now')")
+        conn.execute("UPDATE face_detections SET person_id=1,match_state='user_confirmed'")
+        conn.execute("""INSERT INTO face_detections(media_id,bbox_x,bbox_y,bbox_w,bbox_h,created_at,person_id,match_state)
+                      VALUES (2,0,0,1,1,'now',1,'needs_review')""")
+    client, root = (env.client, API) if mobile else (env.desktop, "/api/ai")
+    url = root + "/faces/review/batch"
+    assert client.post(url, json={"face_ids":[1,2], "action":"ignore"}).status_code == 409
+    assert client.post(root + "/faces/1/review", json={"action":"ignore", "expected_person_id":1}).status_code == 409
+    assert client.post(url, json={"face_ids":[2], "action":"ignore", "expected_people":{"2":9}}).status_code == 409
+    assert client.post(url, json={"face_ids":[2], "action":"ignore"}).json()["processed"] == 1
+    with env.state.db.read() as conn:
+        assert [r[0] for r in conn.execute("SELECT match_state FROM face_detections ORDER BY id")] == [
+            "user_confirmed", "ignored"]
+
+
+def test_linked_folders_append_only_and_unlink(env):
+    from dasfolio.album_rules import refresh
+    db = env.state.db
+    with db.write() as c:
+        c.execute("UPDATE media_items SET dir_path='A_%/child' WHERE id=1")
+        c.execute("UPDATE media_items SET dir_path='A_%other' WHERE id=2")
+    url = "/api/albums/save-from-filter"
+    folder = {"storage_id":1, "dir_path":"A_%"}
+    payload = {"name":"Linked", "auto_add":True, "recursive":True,
+               "folders":[folder, folder, {"storage_id":1, "dir_path":"B"}]}
+    result = env.desktop.post(url, json=payload).json()
+    assert result["added_count"] == 1
+    aid = result["album_id"]
+    rules = env.desktop.get("/api/albums").json()["albums"][0]["rules"]
+    assert len(rules) == 2
+    with db.write() as c:
+        c.execute("UPDATE media_items SET dir_path='B' WHERE id=2")
+        c.execute("UPDATE media_items SET dir_path='elsewhere' WHERE id=1")
+    assert refresh(Database(db.db_path)) == 1
+    assert refresh(db) == 0
+    with db.write() as c:
+        assert c.execute("SELECT count(*) FROM album_items").fetchone()[0] == 2
+        c.execute("DELETE FROM album_items WHERE media_id=2")
+    assert refresh(db) == 0
+    login(env)
+    manual = env.client.post(API+"/albums/save-from-filter",json={"mode":"append","album_id":aid,"media_ids":[2]})
+    assert manual.json()["added"] == 1
+    for rule in rules:
+        assert env.desktop.delete(f"/api/albums/{aid}/rules/{rule['id']}").status_code == 200
+    assert env.desktop.get("/api/albums").json()["albums"][0]["item_count"] == 2
+    assert env.desktop.delete(f"/api/albums/{aid}").status_code == 200
+
+
+def test_album_rule_search_and_permissions(env):
+    from dasfolio.album_rules import refresh
+    db = env.state.db
+    url = "/api/albums/save-from-filter"
+    assert env.desktop.post(url,json={"name":"Empty","auto_add":True}).status_code == 422
+    payload = {"name":"Matches","auto_add":True,"filter":{"favorite":True,"q":"photo"}}
+    assert env.desktop.post(url,json=payload).json()["total_in_album"] == 0
+    with db.write() as c:
+        c.execute("UPDATE media_items SET favorite=1")
+        for mid in (1,2):
+            db.refresh_fts_for_media(c,mid)
+    assert refresh(db) == 1
+    assert env.desktop.get("/api/albums").json()["albums"][0]["item_count"] == 1
+    login(env,"friend_curate")
+    assert env.client.post(API+"/albums/save-from-filter",json=payload).status_code == 403
+    login(env)
+    payload["filter"] = {"q":"library"}
+    # Storage name is searchable on desktop but not included in mobile text search.
+    result = env.client.post(API+"/albums/save-from-filter", json=payload).json()
+    assert result["added"] == 0
+    with db.write() as c:
+        c.execute("UPDATE media_items SET filename='library.jpg' WHERE id=2")
+    assert refresh(db) == 1
+    assert refresh(db) == 0
+
+
+def test_album_scan_schedule(env):
+    import threading
+    from dasfolio.album_rules import due_storage
+    from dasfolio.indexer import ResumableIndexer, EventBroadcaster
+    db = env.state.db
+    assert db.get_runtime_settings().album_scan_hours == 24
+    assert due_storage(db,24) is None
+    env.desktop.post("/api/smart-categories",json={"name":"Year","filter":{"year":2024}})
+    assert due_storage(db,24) == 1
+    assert due_storage(db,0) is None
+    with db.write() as c:
+        c.execute("UPDATE storages SET last_synced_at=datetime('now','-7 hours')")
+    assert due_storage(db,24) is None
+    assert due_storage(db,6) == 1
+    with db.write() as c:
+        c.execute("UPDATE storages SET auto_sync_enabled=0")
+    assert due_storage(db,6) is None
+    indexer = ResumableIndexer(db, env.state.bootstrap, EventBroadcaster())
+    indexer.start_scan = Mock()
+    stopped = threading.Event()
+    indexer._status.state = "paused"
+    indexer.schedule_album_scan(db,1,stopped)
+    indexer.start_scan.assert_not_called()
+    indexer._status.state = "idle"
+    indexer.schedule_album_scan(db,1,stopped)
+    indexer.start_scan.assert_called_once_with(storage_id=1,job_type="incremental")
+
+
+def test_multi_select_media_type_and_directory_cover(env):
+    login(env)
+    with env.state.db.write() as conn:
+        conn.execute(
+            """INSERT INTO media_items(
+                storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                file_size, mtime_ns, captured_at, capture_year, capture_month,
+                pair_group_id, index_stage, created_at, updated_at
+            ) VALUES (
+                1, 'trip/paired.dng', 'trip', 'paired.dng', 'paired', '.dng', 'raw',
+                5000, 1, '2024-05-02T10:00:00Z', 2024, 5,
+                'pair-1', 'geocoded', 'now', 'now'
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO media_items(
+                storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                file_size, mtime_ns, captured_at, capture_year, capture_month,
+                index_stage, created_at, updated_at
+            ) VALUES (
+                1, 'trip/clip.mp4', 'trip', 'clip.mp4', 'clip', '.mp4', 'video',
+                8000, 1, '2024-05-03T10:00:00Z', 2024, 5,
+                'geocoded', 'now', 'now'
+            )"""
+        )
+
+    # Desktop multi-select: photo + raw (paired RAW must appear when raw is selected)
+    desk_pr = env.desktop.get("/api/media", params={"media_type": "photo,raw", "stack_pairs": "true"}).json()
+    assert {item["media_type"] for item in desk_pr["items"]} == {"photo", "raw"}
+    assert any(item["filename"] == "paired.dng" for item in desk_pr["items"])
+
+    # Desktop multi-select: raw + video
+    desk_rv = env.desktop.get("/api/media", params={"media_type": "raw,video", "stack_pairs": "true"}).json()
+    assert {item["media_type"] for item in desk_rv["items"]} == {"raw", "video"}
+
+    # Mobile POST /search multi-select: photo + video
+    mob_pv = env.client.post(API + "/search", json={"media_type": "photo,video", "stack_pairs": True}).json()
+    assert {item["media_type"] for item in mob_pv["items"]} == {"photo", "video"}
+
+    # Mobile POST /search multi-select: photo + raw includes paired RAW
+    mob_pr = env.client.post(API + "/search", json={"media_type": "photo,raw", "stack_pairs": True}).json()
+    assert {item["media_type"] for item in mob_pr["items"]} == {"photo", "raw"}
+    assert any(item["filename"] == "paired.dng" for item in mob_pr["items"])
+
+    # Invalid media_type rejected cleanly
+    assert env.client.post(API + "/search", json={"media_type": "photo,invalid"}).status_code == 422
+
+    # Mobile directories expose cover_media_id for folder-album cards
+    dirs = env.client.get(API + "/directories").json()["directories"]
+    trip = next(d for d in dirs if d["dir_path"] == "trip")
+    assert isinstance(trip["cover_media_id"], int) and trip["cover_media_id"] > 0
+
+    # Directories scoped to an album return only folders contained in that album
+    created = env.desktop.post("/api/albums", json={"name": "TripOnly"}).json()
+    aid = created["id"]
+    with env.state.db.write() as conn:
+        conn.execute(
+            "INSERT INTO album_items(album_id, media_id, added_at) SELECT ?, id, 'now' FROM media_items WHERE dir_path='trip'",
+            (aid,),
+        )
+    desk_album_dirs = env.desktop.get("/api/directories", params={"album_id": aid}).json()["directories"]
+    assert [d["dir_path"] for d in desk_album_dirs] == ["trip"]
+    mob_album_dirs = env.client.get(API + "/directories", params={"album_id": aid}).json()["directories"]
+    assert [d["dir_path"] for d in mob_album_dirs] == ["trip"]
+    assert isinstance(mob_album_dirs[0]["cover_media_id"], int)
+
+    # Mobile multi-tag AND filtering via tag_ids
+    with env.state.db.write() as conn:
+        t1 = conn.execute(
+            "INSERT INTO tags(name, normalized_name, category) VALUES ('sunset', 'sunset', 'scene')"
+        ).lastrowid
+        t2 = conn.execute(
+            "INSERT INTO tags(name, normalized_name, category) VALUES ('beach', 'beach', 'scene')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO media_tags(media_id, tag_id, source, confidence, created_at) VALUES (1, ?, 'ai', 0.9, 'now'), (1, ?, 'ai', 0.9, 'now'), (2, ?, 'ai', 0.9, 'now')",
+            (t1, t2, t1),
+        )
+    res_one = env.client.post(API + "/search", json={"tag_ids": [t1]}).json()
+    assert {item["id"] for item in res_one["items"]} == {1, 2}
+    res_both = env.client.post(API + "/search", json={"tag_ids": [t1, t2], "tag_match": "and"}).json()
+    assert [item["id"] for item in res_both["items"]] == [1]
+
+    # OR tag_match returns items matching ANY of the selected tags (desktop & mobile)
+    t3 = None
+    with env.state.db.write() as conn:
+        t3 = conn.execute(
+            "INSERT INTO tags(name, normalized_name, category) VALUES ('mountain', 'mountain', 'scene')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO media_tags(media_id, tag_id, source, confidence, created_at) VALUES (2, ?, 'ai', 0.9, 'now')",
+            (t3,),
+        )
+    mob_or = env.client.post(API + "/search", json={"tag_ids": [t2, t3], "tag_match": "or"}).json()
+    assert {item["id"] for item in mob_or["items"]} == {1, 2}
+    desk_or = env.desktop.get(
+        "/api/media", params={"tag_ids": f"{t2},{t3}", "tag_match": "or"}
+    ).json()
+    assert {item["id"] for item in desk_or["items"]} == {1, 2}
+
+    # #hashtag queries match tag names cleanly on both desktop and mobile
+    desk_hash = env.desktop.get("/api/media", params={"q": "#sunset #beach"}).json()
+    assert [item["id"] for item in desk_hash["items"]] == [1]
+    mob_hash = env.client.post(API + "/search", json={"q": "#sunset #beach"}).json()
+    assert [item["id"] for item in mob_hash["items"]] == [1]
+
+    # Best-shot automatic album cover picks favorite/pick high-res photo over newer video/reject
+    with env.state.db.write() as conn:
+        best_id = conn.execute(
+            """INSERT INTO media_items(
+                storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                file_size, mtime_ns, captured_at, capture_year, capture_month,
+                width, height, favorite, rating, pick_flag, camera_model,
+                index_stage, created_at, updated_at
+            ) VALUES (
+                1, 'trip/best.jpg', 'trip', 'best.jpg', 'best', '.jpg', 'photo',
+                4000, 1, '2024-05-01T10:00:00Z', 2024, 5,
+                4000, 3000, 1, 5, 'pick', 'Sony A7',
+                'geocoded', 'now', 'now'
+            )"""
+        ).lastrowid
+        conn.execute(
+            "INSERT OR IGNORE INTO album_items(album_id, media_id, added_at) VALUES (?, ?, 'now')",
+            (aid, best_id),
+        )
+    desk_alb = next(a for a in env.desktop.get("/api/albums").json()["albums"] if a["id"] == aid)
+    assert desk_alb["effective_cover_id"] == best_id
+    mob_alb = next(a for a in env.client.get(API + "/albums").json()["albums"] if a["id"] == aid)
+    assert mob_alb["cover_media_id"] == best_id
+    mob_dir = next(d for d in env.client.get(API + "/directories", params={"album_id": aid}).json()["directories"] if d["dir_path"] == "trip")
+    assert mob_dir["cover_media_id"] == best_id
+
+    # Dashboard featured prioritizes album best-shot cover first (desktop & mobile)
+    with env.state.db.write() as conn:
+        conn.execute("UPDATE media_items SET thumb_rel_path = 'thumbs/best.webp' WHERE id = ?", (best_id,))
+    desk_feat = env.desktop.get("/api/dashboard").json()["featured"]
+    assert desk_feat[0]["id"] == best_id
+    mob_feat = env.client.get(API + "/dashboard").json()["featured"]
+    assert mob_feat[0]["id"] == best_id

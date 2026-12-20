@@ -22,6 +22,7 @@ it('queues distinct cards, ignores duplicates and continues after a failure', as
     aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
     storages={[]} onRefreshAI={vi.fn()} onOpenInstallProgress={vi.fn()}
     onJumpToPerson={vi.fn()} onOpenPhoto={vi.fn()} onNotify={vi.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: /대표 얼굴 제안/ }))
   const inputs = await screen.findAllByPlaceholderText('인물 이름 입력')
   inputs.forEach((input) => fireEvent.change(input, { target: { value: 'test' } }))
   const buttons = screen.getAllByText('지정 & Re-ID')
@@ -58,7 +59,9 @@ it('ignores the entire proposal, including faces outside the preview', async () 
     aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
     storages={[]} onRefreshAI={vi.fn()} onOpenInstallProgress={vi.fn()}
     onJumpToPerson={vi.fn()} onOpenPhoto={vi.fn()} onNotify={notify} />)
-  fireEvent.click(await screen.findByTitle('유사 얼굴 11건 전체 무시'))
+  fireEvent.click(screen.getByRole('button', { name: /대표 얼굴 제안/ }))
+  expect(await screen.findByTitle('유사 얼굴 11건 전체 무시')).toHaveTextContent('전체 무시')
+  fireEvent.click(screen.getByRole('button', { name: '전체 무시' }))
   expect(ignore).toHaveBeenCalledWith(ids)
   await waitFor(() => expect(notify).toHaveBeenCalledWith('유사 얼굴 11건 무시 완료'))
   expect(screen.queryByText('유사 얼굴 11건')).toBeNull()
@@ -97,6 +100,7 @@ it('loads the selected proposal page size and resets the offset on a size change
     aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
     storages={[]} onRefreshAI={vi.fn()} onOpenInstallProgress={vi.fn()}
     onJumpToPerson={vi.fn()} onOpenPhoto={vi.fn()} onNotify={vi.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: /대표 얼굴 제안/ }))
   await screen.findByText('1 / 12')
   expect(request).toHaveBeenCalledWith(0.56, 100, 0)
   const select = screen.getByRole('combobox', { name: /페이지당 제안/ })
@@ -108,4 +112,23 @@ it('loads the selected proposal page size and resets the offset on a size change
   await waitFor(() => expect(request).toHaveBeenLastCalledWith(0.56, 1000, 0))
   expect(screen.getByText('이전')).toBeDisabled()
   vi.restoreAllMocks()
+})
+
+
+it('renames a registered person from their card without merging', async () => {
+  vi.spyOn(api, 'listPeople').mockResolvedValue({ people: [{
+    id: 9, name: 'Original', cover_face_id: null, crop_url: null, photo_count: 1, review_count: 0, prototype_count: 1,
+  }] })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({ proposals: [] })
+  const update = vi.spyOn(api, 'updatePerson').mockResolvedValue({ ok: true })
+  render(<PeopleAIView aiStatus={{ state: 'idle' } as AIWorkerStatus}
+    aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+    storages={[]} onRefreshAI={vi.fn()} onOpenInstallProgress={vi.fn()}
+    onJumpToPerson={vi.fn()} onOpenPhoto={vi.fn()} onNotify={vi.fn()} />)
+  fireEvent.click(await screen.findByText('등록된 인물 (1)'))
+  fireEvent.click(await screen.findByText('이름 수정'))
+  fireEvent.change(screen.getByLabelText('새 인물 이름'), { target: { value: ' Corrected ' } })
+  fireEvent.click(screen.getByTitle('저장'))
+  await waitFor(() => expect(update).toHaveBeenCalledWith(9, { name: 'Corrected', expected_name: 'Original' }))
 })

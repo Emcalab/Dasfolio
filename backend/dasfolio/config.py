@@ -24,6 +24,7 @@ DEFAULT_EXCLUDE_PATTERNS: list[str] = [
     "#recycle",
     ".dasfolio_cache",
     ".dasfolio_backup",
+    ".dasfolio_uploads",
     "*.lrprev",
     "*.lrcat-data",
     "Thumbs.db",
@@ -146,6 +147,7 @@ class RuntimeSettings(BaseModel):
 
     # DAS mount & indexing policies
     on_das_connect: Literal["auto_sync", "notify_only", "manual"] = "auto_sync"
+    album_scan_hours: Literal[0, 1, 6, 12, 24, 48, 168] = 24
     indexer_workers: int = 4
     indexer_batch_size: int = 50
     low_power_mode: bool = False

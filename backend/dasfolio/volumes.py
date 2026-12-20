@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
+import fcntl
 import os
 import plistlib
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -22,6 +26,7 @@ class VolumeInfo:
     mount_point: str
     volume_uuid: str | None
     volume_name: str
+    filesystem: str = ""
 
 
 def _diskutil_info(path: str) -> dict[str, Any]:
@@ -63,10 +68,12 @@ def get_volume_info_for_path(abs_path: str | Path) -> VolumeInfo:
     info = _diskutil_info(mount_point)
     uuid = info.get("VolumeUUID") or info.get("DiskUUID")
     name = info.get("VolumeName") or (cur.name if cur.name else "Macintosh HD")
+    fs = str(info.get("FilesystemType") or info.get("FilesystemName") or "")
     return VolumeInfo(
         mount_point=mount_point,
         volume_uuid=str(uuid) if uuid else None,
         volume_name=str(name),
+        filesystem=fs,
     )
 
 
@@ -88,11 +95,13 @@ def list_mounted_volumes() -> list[VolumeInfo]:
                     info = _diskutil_info(mp)
                     uuid = info.get("VolumeUUID") or info.get("DiskUUID")
                     name = info.get("VolumeName") or entry.name
+                    fs = str(info.get("FilesystemType") or info.get("FilesystemName") or "")
                     results.append(
                         VolumeInfo(
                             mount_point=mp,
                             volume_uuid=str(uuid) if uuid else None,
                             volume_name=str(name),
+                            filesystem=fs,
                         )
                     )
         except OSError:
@@ -339,3 +348,196 @@ def eject_external_volume(mount_point: str) -> tuple[bool, str]:
         return False, "디스크 추출 시간이 초과되었습니다. Finder나 다른 앱에서 열려있는 파일을 확인해 주세요."
     except Exception as exc:
         return False, str(exc)
+
+
+@dataclass(frozen=True)
+class VolumePublishCapabilities:
+    publish_mode: str  # "rename_excl" | "exfat_locked_rename" | "unsupported"
+    fs_type: str
+    supports_rename_excl: bool
+    supports_hardlinks: bool
+    case_sensitive: bool
+
+
+# Darwin sys/attr.h & sys/stdio.h constants (verified against macOS SDK)
+_ATTR_BIT_MAP_COUNT = 5
+_ATTR_VOL_CAPABILITIES = 0x00020000
+_VOL_CAP_FMT_HARDLINKS = 0x00000004
+_VOL_CAP_FMT_CASE_SENSITIVE = 0x00000100
+_VOL_CAP_INT_RENAME_EXCL = 0x00080000
+_RENAME_EXCL = 0x00000004
+
+
+class _AttrList(ctypes.Structure):
+    _fields_ = [
+        ("bitmapcount", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint16),
+        ("commonattr", ctypes.c_uint32),
+        ("volattr", ctypes.c_uint32),
+        ("dirattr", ctypes.c_uint32),
+        ("fileattr", ctypes.c_uint32),
+        ("forkattr", ctypes.c_uint32),
+    ]
+
+
+class _VolCapsBuf(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint32 * 4),
+        ("valid", ctypes.c_uint32 * 4),
+    ]
+
+
+_LIBC: ctypes.CDLL | None = None
+_LIBC_LOCK = threading.Lock()
+
+
+def _get_libc() -> ctypes.CDLL | None:
+    global _LIBC
+    if _LIBC is not None:
+        return _LIBC
+    with _LIBC_LOCK:
+        if _LIBC is None:
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                if sys.platform == "darwin":
+                    libc.getattrlist.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.POINTER(_AttrList),
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        ctypes.c_ulong,
+                    ]
+                    libc.getattrlist.restype = ctypes.c_int
+                    libc.renameatx_np.argtypes = [
+                        ctypes.c_int,
+                        ctypes.c_char_p,
+                        ctypes.c_int,
+                        ctypes.c_char_p,
+                        ctypes.c_uint,
+                    ]
+                    libc.renameatx_np.restype = ctypes.c_int
+                _LIBC = libc
+            except OSError:
+                return None
+    return _LIBC
+
+
+def _probe_fs_type(path: Path) -> str:
+    if sys.platform == "darwin":
+        try:
+            vol = get_volume_info_for_path(str(path))
+            if vol and vol.filesystem:
+                return vol.filesystem.strip().lower()
+        except Exception:
+            pass
+    return ""
+
+
+def probe_volume_publish_capabilities(path: str | Path) -> VolumePublishCapabilities:
+    """Inspect real filesystem publish capabilities (APFS/HFS+ RENAME_EXCL vs exFAT 1A vs unsupported)."""
+    p = Path(path).expanduser().resolve()
+    fs_type = _probe_fs_type(p)
+
+    if sys.platform == "darwin":
+        libc = _get_libc()
+        if libc is not None:
+            try:
+                al = _AttrList(
+                    bitmapcount=_ATTR_BIT_MAP_COUNT,
+                    reserved=0,
+                    commonattr=0,
+                    volattr=_ATTR_VOL_CAPABILITIES,
+                    dirattr=0,
+                    fileattr=0,
+                    forkattr=0,
+                )
+                buf = _VolCapsBuf()
+                rc = libc.getattrlist(
+                    os.fsencode(str(p)),
+                    ctypes.byref(al),
+                    ctypes.byref(buf),
+                    ctypes.sizeof(buf),
+                    0,
+                )
+                if rc == 0:
+                    fmt_caps = buf.capabilities[0] & buf.valid[0]
+                    int_caps = buf.capabilities[1] & buf.valid[1]
+                    supports_rename_excl = bool(int_caps & _VOL_CAP_INT_RENAME_EXCL)
+                    supports_hardlinks = bool(fmt_caps & _VOL_CAP_FMT_HARDLINKS)
+                    case_sensitive = bool(fmt_caps & _VOL_CAP_FMT_CASE_SENSITIVE)
+                    if supports_rename_excl:
+                        mode = "rename_excl"
+                    elif "exfat" in fs_type:
+                        mode = "exfat_locked_rename"
+                    else:
+                        mode = "unsupported"
+                    return VolumePublishCapabilities(
+                        publish_mode=mode,
+                        fs_type=fs_type or "darwin",
+                        supports_rename_excl=supports_rename_excl,
+                        supports_hardlinks=supports_hardlinks,
+                        case_sensitive=case_sensitive,
+                    )
+            except Exception:
+                pass
+        return VolumePublishCapabilities(
+            publish_mode="unsupported",
+            fs_type=fs_type,
+            supports_rename_excl=False,
+            supports_hardlinks=False,
+            case_sensitive=False,
+        )
+
+    # Non-macOS fallback (e.g., Linux CI): hard link atomically fails with EEXIST
+    return VolumePublishCapabilities(
+        publish_mode="rename_excl",
+        fs_type=fs_type or sys.platform,
+        supports_rename_excl=False,
+        supports_hardlinks=True,
+        case_sensitive=True,
+    )
+
+
+def renameatx_np_excl(from_dirfd: int, from_name: str, to_dirfd: int, to_name: str) -> None:
+    """Atomically rename without overwriting existing target (raises FileExistsError on EEXIST)."""
+    if sys.platform == "darwin":
+        libc = _get_libc()
+        if libc is None:
+            raise OSError(errno.ENOSYS, "libc unavailable")
+        ctypes.set_errno(0)
+        rc = libc.renameatx_np(from_dirfd, os.fsencode(from_name), to_dirfd, os.fsencode(to_name), _RENAME_EXCL)
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), to_name)
+        return
+
+    # POSIX non-Darwin fallback via linkat (atomic EEXIST) + unlink source
+    os.link(from_name, to_name, src_dir_fd=from_dirfd, dst_dir_fd=to_dirfd)
+    try:
+        os.unlink(from_name, dir_fd=from_dirfd)
+    except OSError:
+        pass
+
+
+def fsync_fd(fd: int) -> None:
+    """Flush file descriptor to durable media (prefers F_FULLFSYNC on macOS when supported)."""
+    if sys.platform == "darwin" and hasattr(fcntl, "F_FULLFSYNC"):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def fsync_dir(dir_path: Path) -> None:
+    """Flush directory entry updates to disk."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    fd = os.open(str(dir_path), flags)
+    try:
+        fsync_fd(fd)
+    finally:
+        os.close(fd)
