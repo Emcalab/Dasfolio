@@ -18,7 +18,7 @@ from typing import Any
 
 _DISKUTIL_CACHE_LOCK = threading.Lock()
 _DISKUTIL_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
-_DISKUTIL_TTL_SEC = 3.0
+_DISKUTIL_TTL_SEC = 300.0
 
 
 @dataclass(frozen=True)
@@ -36,15 +36,18 @@ def _diskutil_info(path: str) -> dict[str, Any]:
         return {}
     cache_key = (path, st_dev)
     now = time.monotonic()
+    stale_cached: dict[str, Any] | None = None
     with _DISKUTIL_CACHE_LOCK:
         cached = _DISKUTIL_CACHE.get(cache_key)
-        if cached and (now - cached[0]) < _DISKUTIL_TTL_SEC:
-            return cached[1]
+        if cached:
+            if (now - cached[0]) < _DISKUTIL_TTL_SEC:
+                return cached[1]
+            stale_cached = cached[1]
     try:
         proc = subprocess.run(
             ["/usr/sbin/diskutil", "info", "-plist", path],
             capture_output=True,
-            timeout=3,
+            timeout=5,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout:
@@ -54,6 +57,10 @@ def _diskutil_info(path: str) -> dict[str, Any]:
             return parsed
     except Exception:
         pass
+    # If diskutil transiently timed out under heavy HDD I/O, the kernel device (path, st_dev)
+    # is STILL the exact same mounted volume -> reuse last verified metadata instead of flapping offline!
+    if stale_cached is not None:
+        return stale_cached
     return {}
 
 
