@@ -188,6 +188,31 @@ def parse_media_types(
     return result
 
 
+def build_media_types_clause(
+    media_types: list[str],
+    alias: str = "m",
+) -> tuple[str | None, list[Any]]:
+    """Build SQL predicate for media_type filters.
+
+    iPhone ProRAW (.dng) files stay stored as media_type='raw' so dashboard/storage
+    stats never double-count them, while still matching the 'photo' filter alongside
+    regular photos (and matching 'raw' as before).
+    """
+    if not media_types:
+        return None, []
+    include_dng_with_photo = "photo" in media_types and "raw" not in media_types
+    if len(media_types) == 1:
+        base = f"{alias}.media_type = ?"
+        params: list[Any] = [media_types[0]]
+    else:
+        placeholders = ", ".join("?" for _ in media_types)
+        base = f"{alias}.media_type IN ({placeholders})"
+        params = list(media_types)
+    if include_dng_with_photo:
+        return f"({base} OR ({alias}.media_type = 'raw' AND lower({alias}.ext) = '.dng'))", params
+    return base, params
+
+
 def _build_media_filter_sql(
     *,
     q: str | None = None,
@@ -230,13 +255,10 @@ def _build_media_filter_sql(
         where.append("m.dir_path = ?")
         params.append(dir_path)
     media_types = parse_media_types(media_type)
-    if len(media_types) == 1:
-        where.append("m.media_type = ?")
-        params.append(media_types[0])
-    elif len(media_types) > 1:
-        placeholders = ", ".join("?" for _ in media_types)
-        where.append(f"m.media_type IN ({placeholders})")
-        params.extend(media_types)
+    mt_clause, mt_params = build_media_types_clause(media_types, "m")
+    if mt_clause:
+        where.append(mt_clause)
+        params.extend(mt_params)
     if raw_ext:
         ext_norm = raw_ext if raw_ext.startswith(".") else f".{raw_ext}"
         where.append("m.ext = ?")

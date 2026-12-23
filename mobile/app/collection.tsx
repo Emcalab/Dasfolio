@@ -16,6 +16,8 @@ import {
 import { buildMediaImageSource, mobileApi } from '@/api/client'
 import { MediaTile } from '@/components/MediaTile'
 import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
+import { useBackupBadgeStore } from '@/store/backupBadgeStore'
+import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -45,6 +47,10 @@ export const MediaGrid = React.memo(function MediaGrid({
   const { colors } = useTheme()
   const { width } = useWindowDimensions()
   const setIds = useViewerStore(s => s.setIds)
+  const isOwner = useSessionStore(s => s.meta?.preset === 'owner')
+  const showBackupBadge = useBackupStore(s => s.prefs.showBackedUpBadge)
+  const resolvePageBadges = useBackupStore(s => s.resolvePageBadges)
+  const badgeRevision = useBackupBadgeStore(s => s.revision)
   const [page, setPage] = useState<MobileMediaPage>({ items: [], total: 0 })
   const [busy, setBusy] = useState<'refresh' | 'more' | null>('refresh')
   const [failed, setFailed] = useState(false)
@@ -84,6 +90,12 @@ export const MediaGrid = React.memo(function MediaGrid({
   React.useEffect(() => {
     onLoadingChange?.(busy === 'refresh')
   }, [busy, onLoadingChange])
+
+  React.useEffect(() => {
+    if (isOwner && showBackupBadge && page.items.length > 0) {
+      void resolvePageBadges(page.items)
+    }
+  }, [isOwner, showBackupBadge, page.items, badgeRevision, resolvePageBadges])
 
   React.useEffect(() => {
     const request = generation
