@@ -1160,7 +1160,18 @@ class ResumableIndexer:
 
                 self.db.refresh_fts_for_media(conn, mid)
                 if row_sid:
-                    record_presence_event(conn, media_id=mid, storage_id=row_sid, event_type="indexed")
+                    sha_row = conn.execute(
+                        "SELECT file_size, full_sha256 FROM media_items WHERE id = ?",
+                        (mid,),
+                    ).fetchone()
+                    record_presence_event(
+                        conn,
+                        media_id=mid,
+                        storage_id=row_sid,
+                        event_type="indexed",
+                        file_size=int(sha_row["file_size"]) if sha_row and sha_row["file_size"] is not None else None,
+                        full_sha256=sha_row["full_sha256"] if sha_row else None,
+                    )
 
         return ok_count, fail_count
 

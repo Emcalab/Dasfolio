@@ -272,10 +272,11 @@ export class MobileBackupEngine {
 
     let safetyLoops = 0
     let changed = false
-    while (safetyLoops < 50) {
-      if (signal?.aborted) return
+    let dirtySinceBump = false
+    while (safetyLoops < 10000) {
+      if (signal?.aborted) break
       safetyLoops += 1
-      const res = await mobileApi.getBackupPresenceChanges(cursor, 500, signal)
+      const res = await mobileApi.getBackupPresenceChanges(cursor, 1000, signal)
       // Advance by the last returned event revision while has_more is true so no events are skipped
       const nextCursor =
         res.has_more && res.events.length > 0
@@ -284,11 +285,16 @@ export class MobileBackupEngine {
       await this.ledger.applyPresenceChanges(res.storages, res.events, nextCursor)
       if (res.events.length > 0 || nextCursor !== cursor) {
         changed = true
+        dirtySinceBump = true
       }
       cursor = nextCursor
+      if (dirtySinceBump && safetyLoops % 10 === 0) {
+        useBackupBadgeStore.getState().bumpRevision()
+        dirtySinceBump = false
+      }
       if (!res.has_more || res.events.length === 0) break
     }
-    if (changed) {
+    if (changed && dirtySinceBump) {
       useBackupBadgeStore.getState().bumpRevision()
     }
   }
@@ -673,6 +679,7 @@ export class MobileBackupEngine {
       acceptedOffset: res.fileSize,
       matchedMediaIds: mediaIds,
     })
+    useBackupBadgeStore.getState().bumpRevision()
     return finalState
   }
 

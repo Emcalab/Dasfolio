@@ -25,6 +25,7 @@ from .album_rules import (
     BEST_SHOT_SCORE_SQL,
     add_rules,
     append_mobile_query,
+    build_media_types_clause,
     parse_media_types,
     select_dashboard_featured_rows,
 )
@@ -306,13 +307,10 @@ def conditions(filters, device):
             clauses.append(f"m.{column}=?")
             args.append(value)
     media_types = parse_media_types(filters.media_type, strict=True)
-    if len(media_types) == 1:
-        clauses.append("m.media_type=?")
-        args.append(media_types[0])
-    elif len(media_types) > 1:
-        placeholders = ",".join("?" for _ in media_types)
-        clauses.append(f"m.media_type IN ({placeholders})")
-        args.extend(media_types)
+    mt_clause, mt_params = build_media_types_clause(media_types, "m")
+    if mt_clause:
+        clauses.append(mt_clause)
+        args.extend(mt_params)
     if filters.min_rating is not None and filters.min_rating > 0:
         clauses.append("m.rating >= ?")
         args.append(filters.min_rating)

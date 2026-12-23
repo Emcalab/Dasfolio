@@ -702,3 +702,163 @@ def test_p1_9_ai_worker_live_aesthetic_score_and_exception_isolation(tmp_path, m
     assert r2["aesthetic_score"] is None
     assert r2["scene_stage"] == "done"
     assert r2["scene_embedding_blob"] is not None
+
+
+def test_dng_included_in_both_photo_and_raw_filters_web_and_mobile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """iPhone ProRAW (.dng) remains media_type='raw' in storage stats,
+    matches both 'photo' and 'raw' filters without duplicates, and respects stack_pairs."""
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(tmp_path / "cfg_dng"))
+    monkeypatch.setenv("DASFOLIO_DISABLE_KEYCHAIN", "1")
+    from fastapi.testclient import TestClient
+
+    from dasfolio.album_rules import build_media_types_clause, parse_media_types
+
+    # Pure helper check
+    c_photo, p_photo = build_media_types_clause(parse_media_types("photo"), "m")
+    assert c_photo is not None and ".dng" in c_photo and p_photo == ["photo"]
+    c_raw, p_raw = build_media_types_clause(parse_media_types("raw"), "m")
+    assert c_raw == "m.media_type = ?" and p_raw == ["raw"]
+    c_both, p_both = build_media_types_clause(parse_media_types("photo,raw"), "m")
+    assert c_both == "m.media_type IN (?, ?)" and p_both == ["photo", "raw"]
+
+    db_path = tmp_path / "dng_filter.db"
+    root = tmp_path / "das"
+    root.mkdir()
+    app = create_app(
+        BootstrapConfig(
+            db_path=str(db_path),
+            local_thumb_dir=str(tmp_path / "thumbs"),
+            local_preview_dir=str(tmp_path / "previews"),
+            auth_mode="none",
+        )
+    )
+    state = app.state.dasfolio
+    now = utcnow_iso()
+    with state.db.write() as conn:
+        conn.execute(
+            """
+            INSERT INTO storages (
+                id, name, root_abs_path, root_rel_path, volume_uuid, volume_name,
+                last_mount_path, thumb_location, status, auto_sync_enabled, created_at, updated_at
+            ) VALUES (1, 'DAS', ?, '', 'V1', 'Vol1', ?, 'local', 'online', 1, ?, ?)
+            """,
+            (str(root), str(root), now, now),
+        )
+        rows = [
+            (1, "normal.jpg", ".jpg", "photo", None),
+            (2, "iphone_proraw.DNG", ".dng", "raw", None),
+            (3, "canon.CR3", ".cr3", "raw", None),
+            (4, "paired.jpg", ".jpg", "photo", "pair-1"),
+            (5, "paired.dng", ".dng", "raw", "pair-1"),
+            (6, "clip.mov", ".mov", "video", None),
+        ]
+        for mid, fname, ext, mtype, pair_id in rows:
+            conn.execute(
+                """
+                INSERT INTO media_items (
+                    id, storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                    pair_group_id, file_size, mtime_ns, index_stage, is_missing, hidden,
+                    created_at, updated_at
+                ) VALUES (?, 1, ?, '', ?, ?, ?, ?, ?, 1000, 1, 'geocoded', 0, 0, ?, ?)
+                """,
+                (mid, fname, fname, Path(fname).stem, ext, mtype, pair_id, now, now),
+            )
+
+    client = TestClient(app)
+
+    # Web /api/media?media_type=photo (stack_pairs=true default):
+    # includes normal.jpg, standalone iphone_proraw.DNG, paired.jpg; excludes canon.CR3, paired.dng, clip.mov
+    r_photo = client.get("/api/media", params={"media_type": "photo", "stack_pairs": "true"})
+    assert r_photo.status_code == 200
+    assert {it["filename"] for it in r_photo.json()["items"]} == {
+        "normal.jpg",
+        "iphone_proraw.DNG",
+        "paired.jpg",
+    }
+
+    # Web /api/media?media_type=raw: includes both DNGs and CR3
+    r_raw = client.get("/api/media", params={"media_type": "raw"})
+    assert r_raw.status_code == 200
+    assert {it["filename"] for it in r_raw.json()["items"]} == {
+        "iphone_proraw.DNG",
+        "canon.CR3",
+        "paired.dng",
+    }
+
+    # Web /api/media?media_type=photo,raw: no duplicates!
+    r_both = client.get("/api/media", params={"media_type": "photo,raw"})
+    assert r_both.status_code == 200
+    fnames = [it["filename"] for it in r_both.json()["items"]]
+    assert len(fnames) == len(set(fnames)) == 5
+    assert "clip.mov" not in fnames
+
+    # Web /api/media?media_type=video: only clip.mov (no DNG)
+    r_vid = client.get("/api/media", params={"media_type": "video"})
+    assert r_vid.status_code == 200
+    assert {it["filename"] for it in r_vid.json()["items"]} == {"clip.mov"}
+
+
+def test_indexer_preserves_full_sha256_on_indexed_presence_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-backup indexing must preserve already-confirmed full_sha256 & file_size
+    on the 'indexed' presence event so mobile clients never wipe backup badges."""
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(tmp_path / "cfg_sha_keep"))
+    monkeypatch.setenv("DASFOLIO_DISABLE_KEYCHAIN", "1")
+    root = tmp_path / "das"
+    root.mkdir()
+    img_bytes = _make_jpeg_bytes((120, 180, 90), tmp_path, "backed_up.jpg")
+    (root / "backed_up.jpg").write_bytes(img_bytes)
+    expected_sha = _sha256(img_bytes)
+
+    app = create_app(
+        BootstrapConfig(
+            db_path=str(tmp_path / "sha_keep.db"),
+            local_thumb_dir=str(tmp_path / "thumbs"),
+            local_preview_dir=str(tmp_path / "previews"),
+            auth_mode="none",
+        )
+    )
+    state = app.state.dasfolio
+    now = utcnow_iso()
+    st_stat = (root / "backed_up.jpg").stat()
+    with state.db.write() as conn:
+        conn.execute(
+            """
+            INSERT INTO storages (
+                id, name, root_abs_path, root_rel_path, volume_uuid, volume_name,
+                last_mount_path, thumb_location, status, auto_sync_enabled, created_at, updated_at
+            ) VALUES (1, 'MobileBackup', ?, '', NULL, 'Vol1', ?, 'local', 'online', 1, ?, ?)
+            """,
+            (str(root), str(root), now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO media_items (
+                id, storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                file_size, mtime_ns, full_sha256, index_stage, is_missing, hidden,
+                created_at, updated_at
+            ) VALUES (1, 1, 'backed_up.jpg', '', 'backed_up.jpg', 'backed_up', '.jpg', 'photo',
+                      ?, ?, ?, 'discovered', 0, 0, ?, ?)
+            """,
+            (st_stat.st_size, st_stat.st_mtime_ns, expected_sha, now, now),
+        )
+
+    ran = state.indexer.index_media_ids(1, [1])
+    assert ran["ran"] is True and ran["ok"] == 1
+
+    with state.db.read() as conn:
+        ev = conn.execute(
+            """
+            SELECT event_type, file_size, full_sha256
+            FROM backup_presence_events
+            WHERE media_id = 1
+            ORDER BY revision DESC LIMIT 1
+            """
+        ).fetchone()
+    assert ev is not None
+    assert ev["event_type"] == "indexed"
+    assert ev["file_size"] == st_stat.st_size
+    assert ev["full_sha256"] == expected_sha
