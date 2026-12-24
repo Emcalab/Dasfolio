@@ -1,0 +1,37 @@
+appId: com.emcalab.dasfolio
+name: "02 - Paired Main Tabs, Filters (Photo/RAW/DNG/Video) & Viewer Swipe"
+tags:
+  - regression
+  - ios
+  - android
+---
+- launchApp:
+    clearState: false
+- assertVisible:
+    text: "사진"
+- takeScreenshot: "02_photos_tab"
+# Verify Photo / RAW / Video filter pills respond without crash
+- tapOn:
+    text: "사진"
+    index: 0
+    optional: true
+- takeScreenshot: "02_filter_photo"
+- tapOn:
+    text: "RAW"
+    optional: true
+- takeScreenshot: "02_filter_raw"
+- tapOn:
+    text: "동영상"
+    optional: true
+- takeScreenshot: "02_filter_video"
+# Navigate across core tabs
+- tapOn: "보관함"
+- takeScreenshot: "02_library_tab"
+- tapOn: "검색"
+- takeScreenshot: "02_search_tab"
+- tapOn: "인물"
+- takeScreenshot: "02_people_tab"
+- tapOn: "지도"
+- takeScreenshot: "02_map_tab"
+- tapOn: "개요"
+- takeScreenshot: "02_overview_tab"

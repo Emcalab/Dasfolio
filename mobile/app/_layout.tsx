@@ -27,6 +27,7 @@ function BiometricLockOverlay() {
   const { colors } = useTheme()
   const prefs = useSessionStore((s) => s.prefs)
   const setUnlocked = useSessionStore((s) => s.setUnlocked)
+  const signOut = useSessionStore((s) => s.signOut)
   const [label, setLabel] = useState('생체 인증')
   const [failed, setFailed] = useState(false)
 
@@ -67,6 +68,16 @@ function BiometricLockOverlay() {
         >
           <ShieldCheck size={16} color={colors.bg} />
           <Text style={[styles.unlockBtnText, { color: colors.bg }]}>{label}으로 잠금 해제</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            void signOut()
+          }}
+          style={{ marginTop: 12, paddingVertical: 8, paddingHorizontal: 14 }}
+        >
+          <Text style={{ fontSize: 13, color: colors.textSecondary }}>
+            기기 연결 해제 후 다시 연결
+          </Text>
         </Pressable>
       </View>
     </SafeAreaView>

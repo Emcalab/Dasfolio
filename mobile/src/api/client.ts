@@ -33,6 +33,8 @@ import type {
   PairSubmitResponse,
 } from '@contracts/types'
 
+import { buildDemoImageSource, handleDemoRequest, isDemoOrigin } from '@/demo/demoServer'
+
 const BASE = '/api/mobile/v1'
 
 export class MobileApiError extends Error {
@@ -91,6 +93,9 @@ export function buildMediaImageSource(
   id: number,
   updatedAt?: string,
 ) {
+  if (isDemoOrigin(_origin)) {
+    return buildDemoImageSource(kind, id)
+  }
   const path =
     kind === 'face'
       ? `${BASE}/faces/${id}/crop`
@@ -155,6 +160,9 @@ async function request<T>(
   path: string,
   init: RequestInit & { auth?: boolean } = {},
 ): Promise<T> {
+  if (isDemoOrigin(_origin)) {
+    return handleDemoRequest<T>(path, init)
+  }
   if (!_origin) {
     throw new MobileApiError('서버 주소가 설정되지 않았습니다.', 0, 'NO_ORIGIN')
   }

@@ -1,0 +1,17 @@
+appId: com.emcalab.dasfolio
+name: "03 - Auto Backup Settings & Status Card Check"
+tags:
+  - backup
+  - ios
+  - android
+---
+- launchApp:
+    clearState: false
+- tapOn: "개요"
+- scrollUntilVisible:
+    element:
+      text: "자동 사진 백업"
+    direction: DOWN
+    timeout: 10000
+- assertVisible: "자동 사진 백업"
+- takeScreenshot: "03_auto_backup_card"

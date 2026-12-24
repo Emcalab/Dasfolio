@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -482,7 +483,7 @@ def create_app(
         if not token or not state.bootstrap.owner_token_hash:
             raise HTTPException(status_code=401, detail="인증이 필요합니다.")
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        if digest != state.bootstrap.owner_token_hash:
+        if not hmac.compare_digest(digest, state.bootstrap.owner_token_hash):
             raise HTTPException(status_code=401, detail="유효하지 않은 인증 토큰입니다.")
 
     _REMOTE_PROXY_HEADERS = (
@@ -3901,14 +3902,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
 
         mark_managed_cache_dir(cache_base)
-        generate_webp_image(
-            src_path=src_path,
-            dest_path=preview_path,
-            media_type=m["media_type"],
-            max_edge=1920,
-            quality=86,
-        )
-        evict_lru_cache(cache_base, settings.preview_cache_max_gb)
+        with state.storage_coord.get_preview_lock(media_id):
+            if not preview_path.exists():
+                generate_webp_image(
+                    src_path=src_path,
+                    dest_path=preview_path,
+                    media_type=m["media_type"],
+                    max_edge=1920,
+                    quality=86,
+                )
+                evict_lru_cache(cache_base, settings.preview_cache_max_gb)
 
         with state.db.write() as conn:
             conn.execute(
@@ -4002,15 +4005,21 @@ def create_app(
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+        frontend_root = frontend_dist.resolve()
+
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str):
             if full_path.startswith("api/"):
                 return JSONResponse({"detail": "Not Found"}, status_code=404)
-            candidate = frontend_dist / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(candidate)
+            if full_path:
+                try:
+                    candidate = (frontend_root / full_path).resolve()
+                    if candidate.is_relative_to(frontend_root) and candidate.is_file():
+                        return FileResponse(candidate)
+                except (OSError, ValueError):
+                    pass
             return FileResponse(
-                frontend_dist / "index.html",
+                frontend_root / "index.html",
                 headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
             )
 

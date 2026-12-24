@@ -24,6 +24,7 @@ interface DasfolioBackupNativeModuleType {
   deleteTempFile(uri: string): Promise<boolean>
   cancelChunkUpload(requestId: string): Promise<boolean>
   isWifiAvailable(): Promise<boolean>
+  hasAccessMediaLocation?(): Promise<boolean>
   inspectAssetLocalResources(assetId: string): Promise<NativeInspectResult>
   uploadChunkWifiOnly(
     requestId: string,
@@ -73,6 +74,15 @@ export async function isWifiAvailableNative(): Promise<boolean | null> {
     return await nativeMod.isWifiAvailable()
   } catch {
     return null
+  }
+}
+
+export async function hasAccessMediaLocationNative(): Promise<boolean> {
+  if (!nativeMod || typeof nativeMod.hasAccessMediaLocation !== 'function') return true
+  try {
+    return await nativeMod.hasAccessMediaLocation()
+  } catch {
+    return true
   }
 }
 
