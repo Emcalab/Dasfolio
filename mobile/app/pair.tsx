@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import {
   ActivityIndicator,
+  BackHandler,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -12,6 +13,7 @@ import {
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { CameraView, useCameraPermissions } from 'expo-camera'
+import Constants from 'expo-constants'
 import { KeyRound, QrCode, ShieldCheck, Smartphone, X } from 'lucide-react-native'
 import { mobileApi, MobileApiError } from '@/api/client'
 import { useSessionStore } from '@/store/sessionStore'
@@ -23,6 +25,7 @@ type Step = 'entry' | 'pending'
 export default function PairScreen() {
   const { colors } = useTheme()
   const completePairing = useSessionStore((s) => s.completePairing)
+  const enterDemoMode = useSessionStore((s) => s.enterDemoMode)
   const revokedBanner = useSessionStore((s) => s.revokedBanner)
 
   const [step, setStep] = useState<Step>('entry')
@@ -97,7 +100,7 @@ export default function PairScreen() {
         passphrase: passphrase.trim(),
         device_name: deviceName.trim() || 'Mobile',
         platform: Platform.OS,
-        app_version: '0.1.0',
+        app_version: Constants.expoConfig?.version ?? '0.1.1',
       })
       setPendingPairId(res.pair_id)
       setPollSecret(res.poll_secret)
@@ -155,6 +158,15 @@ export default function PairScreen() {
       clearInterval(timer)
     }
   }, [step, pendingPairId, pollSecret, origin, deviceName, completePairing])
+
+  useEffect(() => {
+    if (!scannerOpen) return
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setScannerOpen(false)
+      return true
+    })
+    return () => sub.remove()
+  }, [scannerOpen])
 
   if (scannerOpen) {
     return (
@@ -328,6 +340,25 @@ export default function PairScreen() {
                 <Text style={[styles.cancelLinkText, { color: colors.textSecondary }]}>취소하고 다시 입력</Text>
               </Pressable>
             </View>
+          )}
+
+          {step === 'entry' && (
+            <Pressable
+              onPress={() => {
+                void enterDemoMode()
+              }}
+              style={[
+                styles.qrBtn,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: 'transparent',
+                },
+              ]}
+            >
+              <Text style={[styles.qrBtnText, { color: colors.textSecondary }]}>
+                서버 없이 데모 모드로 체험하기
+              </Text>
+            </Pressable>
           )}
         </ScrollView>
       </KeyboardAvoidingView>

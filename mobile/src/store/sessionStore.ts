@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { configureMobileApi, mobileApi } from '@/api/client'
+import { DEMO_ORIGIN, isDemoOrigin } from '@/demo/demoServer'
 import { useBackupStore } from '@/store/backupStore'
 import {
   DEFAULT_APP_PREFS,
@@ -18,10 +19,12 @@ interface SessionStore {
   phase: AuthPhase
   token: string | null
   meta: StoredSessionMeta | null
+  isDemoMode: boolean
   prefs: StoredAppPrefs
   revokedBanner: string | null
   hydrate: () => Promise<void>
   completePairing: (token: string, meta: StoredSessionMeta) => Promise<void>
+  enterDemoMode: () => Promise<void>
   setUnlocked: () => void
   lockNow: () => void
   signOut: () => Promise<void>
@@ -35,6 +38,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   phase: 'booting',
   token: null,
   meta: null,
+  isDemoMode: false,
   prefs: DEFAULT_APP_PREFS,
   revokedBanner: null,
 
@@ -77,8 +81,43 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         void get().handleRevoked(reason)
       },
     })
-    set({ phase: 'ready', token, meta, revokedBanner: null })
+    set({ phase: 'ready', token, meta, isDemoMode: false, revokedBanner: null })
     void useBackupStore.getState().hydrateForSession(meta)
+  },
+
+  enterDemoMode: async () => {
+    const demoMeta: StoredSessionMeta = {
+      origin: DEMO_ORIGIN,
+      serverId: 'demo-server',
+      catalogEpoch: 1,
+      deviceId: 'demo-device',
+      displayName: 'Dasfolio 데모 체험',
+      preset: 'owner',
+      scopes: [
+        'library:read',
+        'search:folders',
+        'curate:write',
+        'people:read',
+        'people:write',
+        'indexer:control',
+        'upload:append',
+      ],
+      expiresAt: '2099-12-31T23:59:59+00:00',
+    }
+    configureMobileApi({
+      origin: DEMO_ORIGIN,
+      token: 'demo-token',
+      serverId: demoMeta.serverId,
+      catalogEpoch: demoMeta.catalogEpoch,
+      onRevoked: null,
+    })
+    set({
+      phase: 'ready',
+      token: 'demo-token',
+      meta: demoMeta,
+      isDemoMode: true,
+      revokedBanner: null,
+    })
   },
 
   setUnlocked: () => {
@@ -97,16 +136,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   signOut: async () => {
+    const wasDemo = get().isDemoMode || isDemoOrigin(get().meta?.origin)
     // Abort in-flight backup chunks & wipe local backup SQLite/prefs BEFORE clearing session!
-    await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: true })
-    try {
-      await mobileApi.logout()
-    } catch {
-      // ignore offline logout errors; still wipe local state
+    await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: !wasDemo })
+    if (!wasDemo) {
+      try {
+        await mobileApi.logout()
+      } catch {
+        // ignore offline logout errors; still wipe local state
+      }
+      await wipeAllCredentialsAndCache()
     }
-    await wipeAllCredentialsAndCache()
     configureMobileApi({ origin: '', token: '', onRevoked: null })
-    set({ phase: 'unpaired', token: null, meta: null, revokedBanner: null })
+    set({ phase: 'unpaired', token: null, meta: null, isDemoMode: false, revokedBanner: null })
   },
 
   handleRevoked: async (reason) => {

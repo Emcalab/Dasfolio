@@ -45,3 +45,7 @@ credentials.json
 !mobile/src/theme/tokens.ts
 TODO.local.md
 .claude/
+
+qa-artifacts/
+frontend/test-results/
+frontend/playwright-report/

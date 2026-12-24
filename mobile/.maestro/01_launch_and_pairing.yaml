@@ -1,0 +1,27 @@
+appId: com.emcalab.dasfolio
+name: "01 - App Launch, Demo Mode Entry & Core Tabs (iOS & Android)"
+tags:
+  - smoke
+  - ios
+  - android
+---
+- launchApp:
+    clearState: true
+- assertVisible: "Dasfolio"
+- takeScreenshot: "01_launch_pairing"
+- scrollUntilVisible:
+    element:
+      text: "서버 없이 데모 모드로 체험하기"
+    direction: DOWN
+    timeout: 8000
+- tapOn: "서버 없이 데모 모드로 체험하기"
+- assertVisible:
+    text: "사진"
+- takeScreenshot: "01_demo_photos_tab"
+- tapOn: "보관함"
+- assertVisible: "2026 여행 하이라이트"
+- takeScreenshot: "01_demo_library_tab"
+- tapOn: "인물"
+- takeScreenshot: "01_demo_people_tab"
+- tapOn: "개요"
+- takeScreenshot: "01_demo_overview_tab"

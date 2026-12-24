@@ -19,6 +19,7 @@ import {
   cancelChunkUploadNative,
   cleanupNativeBackupStaging,
   deleteNativeTempFile,
+  hasAccessMediaLocationNative,
   inspectAssetLocalResourcesNative,
   isBackupNativeModuleAvailable,
   isWifiAvailableNative,
@@ -39,6 +40,18 @@ import { classifyAssetFastPath } from './backupPolicy'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 
 export type BackupRunMode = 'backup' | 'badge_only'
+
+const SUPPORTED_BACKUP_EXTS = new Set([
+  '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.tif', '.tiff', '.bmp',
+  '.cr2', '.cr3', '.nef', '.nrw', '.arw', '.srf', '.sr2', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw', '.3fr', '.iiq', '.rwl',
+  '.mp4', '.mov', '.m4v', '.mkv', '.avi', '.mts', '.m2ts', '.3gp',
+])
+
+function isSupportedBackupFilename(filename: string): boolean {
+  const dot = filename.lastIndexOf('.')
+  if (dot <= 0 || dot === filename.length - 1) return false
+  return SUPPORTED_BACKUP_EXTS.has(filename.slice(dot).toLowerCase())
+}
 
 export type LibraryPermissionState = 'unknown' | 'granted' | 'limited' | 'denied'
 
@@ -247,6 +260,9 @@ export class MobileBackupEngine {
     try {
       const perm = await MediaLibrary.getPermissionsAsync(false)
       if (perm.status !== 'granted') return 'denied'
+      if (Platform.OS === 'android' && !(await hasAccessMediaLocationNative())) {
+        return 'denied'
+      }
       if (perm.accessPrivileges === 'limited') return 'limited'
       return 'granted'
     } catch {
@@ -512,6 +528,7 @@ export class MobileBackupEngine {
     })
 
     // Stream file in <=8 MiB chunks with instant OS-level cancel support
+    let consecutive409 = 0
     while (offset < res.fileSize) {
       if (signal.aborted) {
         throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
@@ -586,14 +603,26 @@ export class MobileBackupEngine {
               offset = res.fileSize
               break
             }
-            if (st.lease_generation !== leaseGen || st.phase === 'aborted') {
+            if (
+              st.lease_generation !== leaseGen ||
+              (st.phase !== 'reserved' && st.phase !== 'receiving')
+            ) {
               throw new MobileApiError(detail, 409, code)
+            }
+            if (st.accepted_offset <= offset) {
+              consecutive409 += 1
+              if (consecutive409 >= 3) {
+                throw new MobileApiError(detail, 409, code)
+              }
+            } else {
+              consecutive409 = 0
             }
             offset = st.accepted_offset
             continue
           }
           throw new MobileApiError(detail, nativeChunk.status, code)
         }
+        consecutive409 = 0
         try {
           const ack = JSON.parse(nativeChunk.body)
           offset = typeof ack?.accepted_offset === 'number' ? ack.accepted_offset : offset + len
@@ -616,6 +645,7 @@ export class MobileBackupEngine {
         try {
           const ack = await mobileApi.putBackupChunk(uploadId, offset, leaseGen, bytes, signal)
           offset = ack.accepted_offset
+          consecutive409 = 0
         } catch (err) {
           if (err instanceof MobileApiError && err.status === 409) {
             const st = await mobileApi.getBackupUploadStatus(uploadId, signal)
@@ -623,8 +653,19 @@ export class MobileBackupEngine {
               offset = res.fileSize
               break
             }
-            if (st.lease_generation !== leaseGen || st.phase === 'aborted') {
+            if (
+              st.lease_generation !== leaseGen ||
+              (st.phase !== 'reserved' && st.phase !== 'receiving')
+            ) {
               throw err
+            }
+            if (st.accepted_offset <= offset) {
+              consecutive409 += 1
+              if (consecutive409 >= 3) {
+                throw err
+              }
+            } else {
+              consecutive409 = 0
             }
             offset = st.accepted_offset
             continue
@@ -977,6 +1018,11 @@ export class MobileBackupEngine {
                           ? null
                           : '로컬 리소스를 찾을 수 없습니다.',
                     })
+                    continue
+                  }
+                  if (!isSupportedBackupFilename(localRes.filename)) {
+                    skippedCount += 1
+                    await cleanupStagedResource(e.asset.id, e.resourceType)
                     continue
                   }
                   this.emitProgress({

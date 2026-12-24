@@ -112,6 +112,15 @@ class DasfolioBackupNativeModule : Module() {
       checkWifiSafe(ctx)
     }
 
+    AsyncFunction("hasAccessMediaLocation") { ->
+      val ctx = appContext.reactContext ?: return@AsyncFunction true
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@AsyncFunction true
+      return@AsyncFunction ContextCompat.checkSelfPermission(
+        ctx,
+        Manifest.permission.ACCESS_MEDIA_LOCATION
+      ) == PackageManager.PERMISSION_GRANTED
+    }
+
     // Export original unredacted bytes via MediaStore.setRequireOriginal (API 29+) with strict permission check
     AsyncFunction("inspectAssetLocalResources") { assetId: String, promise: Promise ->
       val ctx = appContext.reactContext
@@ -125,7 +134,8 @@ class DasfolioBackupNativeModule : Module() {
         try {
           val resolver = ctx.contentResolver
           var mediaUri: Uri? = null
-          var displayName = "IMG_${UUID.randomUUID().toString().take(8)}"
+          var isVideo = false
+          var displayName = "IMG_${UUID.randomUUID().toString().take(8)}.jpg"
 
           if (assetId.startsWith("content://")) {
             val candidate = Uri.parse(assetId)
@@ -148,12 +158,11 @@ class DasfolioBackupNativeModule : Module() {
           } else {
             val numericId = assetId.toLongOrNull()
             if (numericId != null) {
-              displayName = "IMG_${numericId}"
               val collections = listOf(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI to false,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI to true
               )
-              for (col in collections) {
+              for ((col, colIsVideo) in collections) {
                 val candidate = ContentUris.withAppendedId(col, numericId)
                 resolver.query(
                   candidate,
@@ -163,10 +172,15 @@ class DasfolioBackupNativeModule : Module() {
                   null
                 )?.use { cursor ->
                   if (cursor.moveToFirst()) {
+                    isVideo = colIsVideo
                     val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                    if (nameIdx >= 0) {
-                      val foundName = cursor.getString(nameIdx)
-                      if (!foundName.isNullOrBlank()) displayName = foundName
+                    val foundName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    displayName = if (!foundName.isNullOrBlank()) {
+                      foundName
+                    } else if (colIsVideo) {
+                      "VID_${numericId}.mp4"
+                    } else {
+                      "IMG_${numericId}.jpg"
                     }
                     mediaUri = candidate
                   }

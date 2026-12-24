@@ -483,7 +483,7 @@ function Directory({ review }: { review: boolean }) {
           ? <EmptyState title="불러오지 못했습니다" actionLabel="다시 시도" onAction={reload} />
           : undefined}
         ListEmptyComponent={loading ? <ActivityIndicator color={colors.text} /> : !error && !refreshing && !paused ? (
-          <EmptyState title={['등록된 인물이 없습니다', '확인할 얼굴이 없습니다', '새로운 제안이 없습니다'][tab]} />
+          <EmptyState title={['등록된 인물이 없습니다', '새로운 제안이 없습니다', '확인할 얼굴이 없습니다'][tab]} />
         ) : undefined}
         renderItem={({ item: row }) => {
           if ('id' in row) {
