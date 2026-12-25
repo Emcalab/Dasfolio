@@ -199,4 +199,20 @@ describe('MapPlacesView', () => {
       'timeline',
     )
   })
+
+  it('re-queries clusters with updated year, GPS source, and favorite filters', async () => {
+    const getClustersSpy = vi.spyOn(api, 'getMapClusters').mockResolvedValue(MOCK_MAP_PAYLOAD)
+    render(<MapPlacesView onOpenDetail={vi.fn()} onJumpWithFilter={vi.fn()} />)
+
+    await waitFor(() => expect(getClustersSpy).toHaveBeenCalled())
+
+    const favBtn = screen.getByRole('button', { name: /즐겨찾기/ })
+    fireEvent.click(favBtn)
+
+    await waitFor(() =>
+      expect(getClustersSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ favorite: true }),
+      ),
+    )
+  })
 })

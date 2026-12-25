@@ -80,6 +80,44 @@ else
   record_result "Gate 1" "Mobile npm test + tsc" "FAIL" "See qa-artifacts/mobile_check.log"
 fi
 
+echo "=== [Gate 1] Mobile OpenAPI Contract Drift Check ==="
+if "$ROOT_DIR/backend/.venv/bin/python" - "$ROOT_DIR" > "$REPORT_DIR/openapi_drift.log" 2>&1 <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as td:
+    os.environ["DASFOLIO_CONFIG_DIR"] = td
+    os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = "1"
+    from dasfolio.app import create_app
+    from dasfolio.mobile_app import create_mobile_app
+    app = create_app(enable_mount_watcher=False)
+    mapp = create_mobile_app(app.state.dasfolio)
+    live_paths = set(mapp.openapi()["paths"].keys())
+    spec_paths = set(json.loads((root / "packages/mobile-contracts/openapi.mobile.v1.json").read_text())["paths"].keys())
+    missing = sorted(live_paths - spec_paths)
+    extra = sorted(spec_paths - live_paths)
+    if missing or extra:
+        print("DRIFT missing_in_spec:", missing, "extra_in_spec:", extra)
+        sys.exit(1)
+    print(f"OPENAPI_IN_SYNC ({len(live_paths)} paths)")
+PY
+then
+  summary="$(tail -n 1 "$REPORT_DIR/openapi_drift.log")"
+  record_result "Gate 1" "Mobile OpenAPI Contract Sync" "PASS" "$summary"
+else
+  record_result "Gate 1" "Mobile OpenAPI Contract Sync" "FAIL" "$(tr '\n' '; ' < "$REPORT_DIR/openapi_drift.log")"
+fi
+
+if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
+  echo "=== [Gate 1] macOS Swift Menu Bar App Typecheck ==="
+  if swiftc -typecheck "$ROOT_DIR/app/Sources/DasfolioApp.swift" > "$REPORT_DIR/swift_typecheck.log" 2>&1; then
+    record_result "Gate 1" "macOS Swift typecheck" "PASS" "DasfolioApp.swift compiled with 0 errors"
+  else
+    record_result "Gate 1" "macOS Swift typecheck" "FAIL" "See qa-artifacts/swift_typecheck.log"
+  fi
+fi
+
 echo "=== [Gate 1] Mobile iOS & Android Store Readiness Check ==="
 if "$ROOT_DIR/backend/.venv/bin/python" - "$ROOT_DIR" > "$REPORT_DIR/store_hygiene.log" 2>&1 <<'PY'
 import json, sys
@@ -174,25 +212,30 @@ os.environ["DASFOLIO_CONFIG_DIR"] = str(tmp / "cfg")
 os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = "1"
 
 from dasfolio.app import create_app
-from dasfolio.config import BootstrapConfig
+from dasfolio.config import BootstrapConfig, save_bootstrap_config
 from dasfolio.db import utcnow_iso
 
 das = tmp / "das"
 das.mkdir(parents=True)
-Image.new("RGB", (64, 64), (40, 120, 220)).save(das / "sample.jpg", format="JPEG")
+thumbs = tmp / "thumbs"
+thumbs.mkdir(parents=True)
+Image.new("RGB", (640, 480), (40, 120, 220)).save(das / "sample.jpg", format="JPEG")
+Image.new("RGB", (640, 480), (220, 120, 40)).save(das / "tokyo_night.jpg", format="JPEG")
 (das / "proraw.DNG").write_bytes(b"II*\x00" + b"\x00" * 64)
 (das / "dslr.CR3").write_bytes(b"\x00\x00\x00\x18ftypcrx " + b"\x00" * 64)
+(das / "clip.MP4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
 
-app = create_app(
+save_bootstrap_config(
     BootstrapConfig(
         db_path=str(tmp / "e2e.db"),
-        local_thumb_dir=str(tmp / "thumbs"),
+        local_thumb_dir=str(thumbs),
         local_preview_dir=str(tmp / "previews"),
         host="127.0.0.1",
         port=port,
         auth_mode="none",
     )
 )
+app = create_app(enable_mount_watcher=False)
 state = app.state.dasfolio
 now = utcnow_iso()
 with state.db.write() as conn:
@@ -205,19 +248,24 @@ with state.db.write() as conn:
         """,
         (str(das), str(das), now, now),
     )
-    for mid, fn, stem, ext, mt in [
-        (1, "sample.jpg", "sample", ".jpg", "photo"),
-        (2, "proraw.DNG", "proraw", ".dng", "raw"),
-        (3, "dslr.CR3", "dslr", ".cr3", "raw"),
-    ]:
+    rows = [
+        (1, "sample.jpg", "sample", ".jpg", "photo", "2026-05-10T10:00:00+09:00", 2026, 5, 10, 37.5665, 126.9780, "exif", "대한민국", "서울특별시", "중구", "서울특별시 · 중구", 1),
+        (2, "proraw.DNG", "proraw", ".dng", "raw", "2026-05-11T11:00:00+09:00", 2026, 5, 11, None, None, None, None, None, None, None, 0),
+        (3, "dslr.CR3", "dslr", ".cr3", "raw", "2025-11-18T19:00:00+09:00", 2025, 11, 18, None, None, None, None, None, None, None, 0),
+        (4, "tokyo_night.jpg", "tokyo_night", ".jpg", "photo", "2025-11-18T20:00:00+09:00", 2025, 11, 18, 35.6586, 139.7454, "exif", "일본", "도쿄도", "미나토구", "일본 · 도쿄도", 0),
+        (5, "clip.MP4", "clip", ".mp4", "video", "2026-06-01T14:30:00+09:00", 2026, 6, 1, None, None, None, None, None, None, None, 0),
+    ]
+    for mid, fn, stem, ext, mt, cap, y, m, d, lat, lon, gsrc, country, a1, a2, pdisp, fav in rows:
         conn.execute(
             """
             INSERT INTO media_items (
                 id, storage_id, rel_path, dir_path, filename, stem, ext, media_type,
-                file_size, mtime_ns, index_stage, is_missing, hidden, created_at, updated_at
-            ) VALUES (?, 1, ?, '', ?, ?, ?, ?, 1024, 1, 'geocoded', 0, 0, ?, ?)
+                file_size, mtime_ns, captured_at, capture_year, capture_month, capture_day,
+                gps_lat, gps_lon, gps_source, place_country, place_admin1, place_admin2, place_display,
+                favorite, index_stage, is_missing, hidden, created_at, updated_at
+            ) VALUES (?, 1, ?, '', ?, ?, ?, ?, 2048, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'geocoded', 0, 0, ?, ?)
             """,
-            (mid, fn, fn, stem, ext, mt, now, now),
+            (mid, fn, fn, stem, ext, mt, cap, y, m, d, lat, lon, gsrc, country, a1, a2, pdisp, fav, now, now),
         )
 
 uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

@@ -557,9 +557,20 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     @app.get(BASE + "/changes", response_model=Changes, response_model_exclude_none=True)
     def changes(since: str = "", after_id: int = 0, limit: int = Query(100, ge=1, le=500), device=library):
-        items = rows(f"""SELECT m.* FROM media_items m WHERE {VISIBLE}
-            AND (updated_at,id) > (?,?) ORDER BY updated_at,id LIMIT ?""", (since, after_id, limit))
-        return {"catalog_epoch": device.catalog_epoch, "items": [media_dto(r, device) for r in items]}
+        with state.db.read() as conn:
+            online_ids = online_storage_ids(conn)
+            items = [
+                dict(r)
+                for r in conn.execute(
+                    f"""SELECT m.* FROM media_items m WHERE {VISIBLE}
+                        AND (updated_at,id) > (?,?) ORDER BY updated_at,id LIMIT ?""",
+                    (since, after_id, limit),
+                ).fetchall()
+            ]
+        return {
+            "catalog_epoch": device.catalog_epoch,
+            "items": [media_dto(r, device, online_storages=online_ids) for r in items],
+        }
 
     def etag(device, row, kind="media"):
         return f'"{device.catalog_epoch}-{kind}-{row["id"]}-{row["updated_at"]}"'
@@ -1349,6 +1360,8 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     @app.delete(BASE + "/albums/{album_id}")
     def delete_album(album_id: int, device=curate):
+        if device.preset != "owner":
+            raise AuthError("FORBIDDEN", "앨범 삭제는 소유자 기기에서만 허용됩니다.", 403)
         with state.db.write() as conn:
             check_album(conn, album_id)
             conn.execute("DELETE FROM albums WHERE id=?", (album_id,))
@@ -1384,6 +1397,8 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     @app.delete(BASE + "/smart-categories/{cat_id}")
     def delete_category(cat_id: int, device=curate):
+        if device.preset != "owner":
+            raise AuthError("FORBIDDEN", "스마트 카테고리 삭제는 소유자 기기에서만 허용됩니다.", 403)
         with state.db.write() as conn:
             if not conn.execute("DELETE FROM smart_categories WHERE id=?", (cat_id,)).rowcount:
                 raise HTTPException(404)

@@ -120,26 +120,38 @@ export function DetailModal({
   async function updateField(patch: Record<string, unknown>) {
     if (!item || item.id !== mediaId) return
     const targetId = item.id
-    await api.patchMedia(targetId, patch)
-    await loadDetail(targetId)
-    onUpdated()
+    try {
+      await api.patchMedia(targetId, patch)
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '변경 사항을 저장할 수 없습니다.')
+    }
   }
 
   async function addTag() {
     if (!item || item.id !== mediaId || !newTag.trim()) return
     const targetId = item.id
-    await api.batchMedia({ media_ids: [targetId], add_tags: [newTag.trim()] })
-    setNewTag('')
-    await loadDetail(targetId)
-    onUpdated()
+    try {
+      await api.batchMedia({ media_ids: [targetId], add_tags: [newTag.trim()] })
+      setNewTag('')
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '태그를 추가할 수 없습니다.')
+    }
   }
 
   async function removeTag(tagId: number) {
     if (!item || item.id !== mediaId) return
     const targetId = item.id
-    await api.batchMedia({ media_ids: [targetId], remove_tag_ids: [tagId] })
-    await loadDetail(targetId)
-    onUpdated()
+    try {
+      await api.batchMedia({ media_ids: [targetId], remove_tag_ids: [tagId] })
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '태그를 삭제할 수 없습니다.')
+    }
   }
 
   async function removeFromAlbum(albumId: number, albumName: string) {
@@ -255,7 +267,7 @@ export function DetailModal({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [item, isLocalClient])
+  }, [item, isLocalClient, navAnchor, onNavigate, onClose])
 
   return (
     <div className="fixed inset-0 z-50 bg-[#0A0A0C]/95 backdrop-blur-xl flex">

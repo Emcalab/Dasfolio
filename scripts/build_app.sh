@@ -21,7 +21,17 @@ echo "==> 1. Generating AppIcon.icns and web favicon..."
   "$ROOT_DIR/frontend/public/icon.png"
 
 echo "==> 2. Building React Web UI..."
-/opt/homebrew/bin/npm --prefix "$ROOT_DIR/frontend" run build
+NPM_BIN="$(command -v npm || true)"
+if [ -z "$NPM_BIN" ] && [ -x /opt/homebrew/bin/npm ]; then
+  NPM_BIN="/opt/homebrew/bin/npm"
+elif [ -z "$NPM_BIN" ] && [ -x /usr/local/bin/npm ]; then
+  NPM_BIN="/usr/local/bin/npm"
+fi
+if [ -z "$NPM_BIN" ]; then
+  echo "ERROR: npm not found in PATH, /opt/homebrew/bin, or /usr/local/bin" >&2
+  exit 1
+fi
+"$NPM_BIN" --prefix "$ROOT_DIR/frontend" run build
 
 echo "==> 3. Preparing Dasfolio.app bundle structure (version $VERSION, dev=$DEV_MODE)..."
 rm -rf "$APP_BUNDLE"
@@ -48,6 +58,7 @@ echo "==> 5. Compiling native Swift launcher (Apple Silicon arm64, macOS 13.0+).
   -o "$CONTENTS/MacOS/Dasfolio"
 
 echo "==> 6. Writing Info.plist..."
+LOCK_HASH="$(shasum -a 256 "$ROOT_DIR/backend/uv.lock" | awk '{print substr($1,1,16)}')"
 DEV_ROOT_XML=""
 if [ "$DEV_MODE" = true ]; then
   DEV_ROOT_XML="  <key>DasfolioProjectRoot</key>
@@ -81,6 +92,8 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>DasfolioLockHash</key>
+  <string>$LOCK_HASH</string>
 $DEV_ROOT_XML
 </dict>
 </plist>

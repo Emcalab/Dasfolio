@@ -86,10 +86,13 @@ export function FooterStatusBar({
   const [ejectBusy, setEjectBusy] = useState(false)
   const [ejectResult, setEjectResult] = useState<{
     safe_to_unplug: boolean
+    tasks_quiesced: boolean
+    eject_requested: boolean
     message: string
     ejected: Array<{ storage_name: string; mount_point: string }>
     failed: Array<{ storage_name: string; error: string }>
   } | null>(null)
+  const [shaBusy, setShaBusy] = useState(false)
 
   const isRunning = status.state === 'running' || status.state === 'pausing'
   const isPaused = status.state === 'paused' || status.state === 'paused_disconnected'
@@ -133,16 +136,27 @@ export function FooterStatusBar({
       const res = await api.safeEject(ejectVolumes)
       setEjectResult({
         safe_to_unplug: Boolean(res.safe_to_unplug),
-        message: res.message || 'DAS를 안전하게 분리할 수 있습니다.',
+        tasks_quiesced: Boolean(res.tasks_quiesced ?? res.safe_to_unplug),
+        eject_requested: Boolean(res.eject_requested ?? ejectVolumes),
+        message:
+          res.message ||
+          (ejectVolumes
+            ? 'DAS를 안전하게 분리할 수 있습니다.'
+            : '작업 일시정지를 완료했습니다. Finder에서 DAS를 추출해 주세요.'),
         ejected: res.ejected || [],
         failed: res.failed || [],
       })
-      onNotify(res.message || 'DAS 안전 분리 준비 완료')
+      onNotify(
+        res.message ||
+          (ejectVolumes ? 'DAS 안전 분리 완료' : 'DAS 작업 일시정지 완료'),
+      )
       onRefresh()
     } catch (e) {
       const msg = e instanceof Error ? e.message : '안전 분리 실패'
       setEjectResult({
         safe_to_unplug: false,
+        tasks_quiesced: false,
+        eject_requested: ejectVolumes,
         message: msg,
         ejected: [],
         failed: [{ storage_name: 'DAS', error: msg }],
@@ -513,13 +527,65 @@ export function FooterStatusBar({
 
                 {mobileBackupActivity.sha_backfill.total_files > 0 &&
                   mobileBackupActivity.sha_backfill.percent < 100 && (
-                    <div className="text-[11px] text-[#98989D] tabular-nums">
-                      전체 DAS 중복 판별용 해시 색인:{' '}
-                      <span className="text-[#E5E5EA]">
-                        {mobileBackupActivity.sha_backfill.percent.toFixed(1)}%
-                      </span>{' '}
-                      ({mobileBackupActivity.sha_backfill.hashed_files.toLocaleString()} /{' '}
-                      {mobileBackupActivity.sha_backfill.total_files.toLocaleString()})
+                    <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-2.5 py-2 space-y-1.5 text-[11px] text-[#98989D] tabular-nums">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          전체 DAS 중복 판별용 해시 색인:{' '}
+                          <span className="text-[#E5E5EA]">
+                            {mobileBackupActivity.sha_backfill.percent.toFixed(1)}%
+                          </span>{' '}
+                          ({mobileBackupActivity.sha_backfill.hashed_files.toLocaleString()} /{' '}
+                          {mobileBackupActivity.sha_backfill.total_files.toLocaleString()})
+                          {mobileBackupActivity.sha_backfill.paused && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#FF9F0A]/15 text-[#FF9F0A] text-[10px]">
+                              일시정지됨
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={shaBusy}
+                          onClick={async () => {
+                            setShaBusy(true)
+                            try {
+                              if (mobileBackupActivity.sha_backfill.paused) {
+                                await api.resumeShaBackfill()
+                                onNotify('해시 색인을 재개했습니다.')
+                              } else {
+                                await api.pauseShaBackfill()
+                                onNotify('해시 색인을 일시정지했습니다.')
+                              }
+                              onRefresh()
+                            } catch (e) {
+                              onNotify(e instanceof Error ? e.message : '해시 색인 제어 실패')
+                            } finally {
+                              setShaBusy(false)
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] text-[10.5px] shrink-0 disabled:opacity-50"
+                        >
+                          {mobileBackupActivity.sha_backfill.paused ? (
+                            <>
+                              <Play className="w-2.5 h-2.5" />
+                              재개
+                            </>
+                          ) : (
+                            <>
+                              <Pause className="w-2.5 h-2.5" />
+                              일시정지
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      {(mobileBackupActivity.sha_backfill.current_storage ||
+                        mobileBackupActivity.sha_backfill.current_file) && (
+                        <div className="text-[10px] font-mono text-[#636366] truncate">
+                          {mobileBackupActivity.sha_backfill.current_storage
+                            ? `[${mobileBackupActivity.sha_backfill.current_storage}] `
+                            : ''}
+                          {mobileBackupActivity.sha_backfill.current_file || ''}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -880,6 +946,11 @@ export function FooterStatusBar({
                       <>
                         <CheckCircle2 className="w-4 h-4 text-[#30D158]" />
                         이제 DAS를 분리해도 됩니다
+                      </>
+                    ) : !ejectResult.eject_requested && ejectResult.tasks_quiesced ? (
+                      <>
+                        <ShieldCheck className="w-4 h-4 text-[#0A84FF]" />
+                        안전 일시정지 완료 — Finder에서 추출하세요
                       </>
                     ) : (
                       <>

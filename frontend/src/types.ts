@@ -102,7 +102,13 @@ export interface MobileBackupActivity {
   sha_backfill: {
     hashed_files: number
     total_files: number
+    pending_files?: number
     percent: number
+    running?: boolean
+    active_now?: boolean
+    paused?: boolean
+    current_storage?: string | null
+    current_file?: string | null
   }
   recent_logs: MobileBackupLogEntry[]
 }

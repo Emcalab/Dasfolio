@@ -102,6 +102,20 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     loadStatus(true)
   }, [loadStatus])
 
+  // Auto-clear expired invite so 4s polling stops cleanly
+  useEffect(() => {
+    if (!activeInvite?.expires_at) return
+    const msLeft = new Date(activeInvite.expires_at).getTime() - Date.now()
+    if (msLeft <= 0) {
+      setActiveInvite(null)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setActiveInvite(null)
+    }, msLeft + 250)
+    return () => window.clearTimeout(timer)
+  }, [activeInvite])
+
   // Auto-refresh every 4s while there is an open invite or pending approval
   useEffect(() => {
     if (!isLocalClient) return
