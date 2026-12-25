@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import QRCode from 'qrcode'
 import {
   Check,
   Copy,
@@ -47,7 +48,30 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   const [allowOriginal, setAllowOriginal] = useState(false)
   const [creatingPair, setCreatingPair] = useState(false)
   const [activeInvite, setActiveInvite] = useState<MobilePairingCreated | null>(null)
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!activeInvite?.qr_payload) {
+      setQrDataUrl(null)
+      return
+    }
+    let cancelled = false
+    QRCode.toDataURL(JSON.stringify(activeInvite.qr_payload), {
+      width: 220,
+      margin: 2,
+      color: { dark: '#000000', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url)
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeInvite])
 
   const loadStatus = useCallback(async (syncInputs = false) => {
     if (!isLocalClient) return
@@ -503,35 +527,46 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         )}
 
         {activeInvite && (
-          <div className="rounded-lg border border-[#0A84FF]/35 bg-[#0A84FF]/[0.07] p-3 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-[11px] text-[#8E8E93]">전화 전달용 일회용 코드 (120초 유효)</div>
-                <div className="font-mono text-lg font-bold tracking-[0.2em] text-[#F5F5F7] mt-0.5 tabular-nums">
-                  {activeInvite.code}
+          <div className="rounded-lg border border-[#0A84FF]/35 bg-[#0A84FF]/[0.07] p-3.5 space-y-3">
+            <div className="flex flex-col sm:flex-row items-center gap-4">
+              {qrDataUrl && (
+                <div className="rounded-xl bg-white p-2 shadow-md shrink-0">
+                  <img
+                    src={qrDataUrl}
+                    alt="모바일 초대 QR 코드"
+                    className="w-40 h-40 block"
+                  />
+                </div>
+              )}
+              <div className="flex-1 space-y-2.5 w-full">
+                <div>
+                  <div className="text-[11px] text-[#8E8E93]">전화 전달용 일회용 코드 (120초 유효)</div>
+                  <div className="font-mono text-lg font-bold tracking-[0.2em] text-[#F5F5F7] mt-0.5 tabular-nums">
+                    {activeInvite.code}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => copyText('pair_code', activeInvite.code)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7]"
+                  >
+                    {copiedKey === 'pair_code' ? <Check className="w-3.5 h-3.5 text-[#30D158]" /> : <Copy className="w-3.5 h-3.5" />}
+                    코드 복사
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => copyText('pair_json', JSON.stringify(activeInvite.qr_payload))}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7]"
+                  >
+                    {copiedKey === 'pair_json' ? <Check className="w-3.5 h-3.5 text-[#30D158]" /> : <Copy className="w-3.5 h-3.5" />}
+                    전체 초대 페이로드 복사
+                  </button>
+                </div>
+                <div className="text-[11px] text-[#AEAEB2]">
+                  모바일 앱에서 <strong>QR 스캔</strong>으로 위 코드를 찍고 개인 비밀 암호문을 입력하면 위 <strong>승인 대기</strong> 영역에 6자리 확인 번호가 나타납니다.
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => copyText('pair_code', activeInvite.code)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7]"
-                >
-                  {copiedKey === 'pair_code' ? <Check className="w-3.5 h-3.5 text-[#30D158]" /> : <Copy className="w-3.5 h-3.5" />}
-                  코드 복사
-                </button>
-                <button
-                  type="button"
-                  onClick={() => copyText('pair_json', JSON.stringify(activeInvite.qr_payload))}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7]"
-                >
-                  {copiedKey === 'pair_json' ? <Check className="w-3.5 h-3.5 text-[#30D158]" /> : <Copy className="w-3.5 h-3.5" />}
-                  전체 초대 페이로드 복사
-                </button>
-              </div>
-            </div>
-            <div className="text-[11px] text-[#AEAEB2]">
-              상대방이 모바일 앱에 이 코드와 개인 비밀 암호문을 입력하면 위 <strong>승인 대기</strong> 영역에 6자리 확인 번호가 나타납니다.
             </div>
           </div>
         )}

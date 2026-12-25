@@ -520,6 +520,9 @@ class MobileBackupService:
         self._wake_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._backfill_paused = False
+        self._backfill_running = False
+        self._backfill_current_storage: str | None = None
+        self._backfill_current_file: str | None = None
         self._backfill_failed_until: dict[int, float] = {}
         self._activity_logs: deque[dict[str, Any]] = deque(maxlen=100)
         self._activity_seq = 0
@@ -619,6 +622,22 @@ class MobileBackupService:
 
         with self._lock:
             logs = list(self._activity_logs)[-max(1, min(limit, 100)) :][::-1]
+            paused = self._backfill_paused
+            active_now = self._backfill_running
+            current_storage = self._backfill_current_storage
+            current_file = self._backfill_current_file
+            worker_alive = bool(self._worker_thread is not None and self._worker_thread.is_alive())
+
+        pending_files = max(0, tf - hf)
+        running = bool(
+            active_now
+            or (
+                not paused
+                and pending_files > 0
+                and worker_alive
+                and not self.indexer.is_running()
+            )
+        )
 
         return {
             "active_count": len(active_uploads),
@@ -626,10 +645,32 @@ class MobileBackupService:
             "sha_backfill": {
                 "hashed_files": hf,
                 "total_files": tf,
+                "pending_files": pending_files,
                 "percent": round((hf / tf) * 100.0, 1) if tf > 0 else 100.0,
+                "running": running,
+                "active_now": active_now,
+                "paused": paused,
+                "current_storage": current_storage if running else None,
+                "current_file": current_file if running else None,
             },
             "recent_logs": logs,
         }
+
+    def pause_sha_backfill(self) -> dict[str, Any]:
+        with self._lock:
+            self._backfill_paused = True
+            if not self._backfill_running:
+                self._backfill_current_storage = None
+                self._backfill_current_file = None
+        self._publish_activity()
+        return self.get_activity_snapshot()
+
+    def resume_sha_backfill(self) -> dict[str, Any]:
+        with self._lock:
+            self._backfill_paused = False
+        self._wake_event.set()
+        self._publish_activity()
+        return self.get_activity_snapshot()
 
     def _publish_activity(self) -> None:
         try:
@@ -885,6 +926,7 @@ class MobileBackupService:
                     )
             if did_update:
                 self._bump_sha_backfill_cache(delta_hashed=1)
+                self._broadcast_activity_throttled(min_interval_sec=0.8)
                 return sha
             return None
 
@@ -1219,7 +1261,7 @@ class MobileBackupService:
     def _load_storage_status_map(self, conn: sqlite3.Connection) -> tuple[dict[int, dict[str, Any]], bool]:
         rows = conn.execute(
             """
-            SELECT s.id, s.root_abs_path, s.root_rel_path, s.volume_uuid, s.last_mount_path, s.status,
+            SELECT s.id, s.name, s.root_abs_path, s.root_rel_path, s.volume_uuid, s.last_mount_path, s.status,
                    inv.inventory_complete
             FROM storages s
             LEFT JOIN storage_inventory_state inv ON inv.storage_id = s.id
@@ -1235,6 +1277,7 @@ class MobileBackupService:
             if not inv_ok:
                 all_complete = False
             st_map[int(rd["id"])] = {
+                "name": rd.get("name") or f"DAS #{rd['id']}",
                 "online": online,
                 "root": Path(resolved_root).expanduser().resolve() if online else None,
                 "volume_uuid": (rd.get("volume_uuid") or "").strip() or None,
@@ -3022,31 +3065,47 @@ class MobileBackupService:
                 params,
             ).fetchall()
 
+        if not rows:
+            return 0
+
         processed = 0
-        for r in rows:
-            if self._stop_event.is_set() or self._backfill_paused or self.indexer.is_running():
-                break
-            mid = int(r["id"])
-            sid = int(r["storage_id"])
-            ok_live, _ = self._verify_online_media_row(r, st_map)
-            if not ok_live:
-                with self._lock:
-                    self._backfill_failed_until[mid] = time.monotonic() + 600.0
-                continue
-            sinfo = st_map[sid]
-            fpath = sinfo["root"] / r["rel_path"]
-            vol_key = sinfo["volume_uuid"] or f"st:{sid}"
-            fut = self._submit_media_sha(sid, mid, fpath, vol_key, sinfo["volume_uuid"])
-            try:
-                res = fut.result(timeout=30.0)
-                if res is not None:
-                    processed += 1
-                else:
+        with self._lock:
+            self._backfill_running = True
+        try:
+            for r in rows:
+                if self._stop_event.is_set() or self._backfill_paused or self.indexer.is_running():
+                    break
+                mid = int(r["id"])
+                sid = int(r["storage_id"])
+                ok_live, _ = self._verify_online_media_row(r, st_map)
+                if not ok_live:
                     with self._lock:
                         self._backfill_failed_until[mid] = time.monotonic() + 600.0
-            except Exception:
+                    continue
+                sinfo = st_map[sid]
+                fpath = sinfo["root"] / r["rel_path"]
                 with self._lock:
-                    self._backfill_failed_until[mid] = time.monotonic() + 600.0
+                    self._backfill_current_storage = sinfo.get("name") or f"DAS #{sid}"
+                    self._backfill_current_file = Path(r["rel_path"]).name
+                self._broadcast_activity_throttled(min_interval_sec=0.8)
+                vol_key = sinfo["volume_uuid"] or f"st:{sid}"
+                fut = self._submit_media_sha(sid, mid, fpath, vol_key, sinfo["volume_uuid"])
+                try:
+                    res = fut.result(timeout=30.0)
+                    if res is not None:
+                        processed += 1
+                    else:
+                        with self._lock:
+                            self._backfill_failed_until[mid] = time.monotonic() + 600.0
+                except Exception:
+                    with self._lock:
+                        self._backfill_failed_until[mid] = time.monotonic() + 600.0
+        finally:
+            with self._lock:
+                self._backfill_running = False
+                self._backfill_current_storage = None
+                self._backfill_current_file = None
+            self._publish_activity()
         return processed
 
     def _background_loop(self) -> None:

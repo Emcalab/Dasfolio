@@ -3,11 +3,11 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Dasfolio"
-VERSION="${DASFOLIO_VERSION:-0.1.1}"
+VERSION="${DASFOLIO_VERSION:-0.1.0}"
 DIST_DIR="$ROOT_DIR/dist"
 SRC_APP="$DIST_DIR/$APP_NAME.app"
 DMG_STAGING="$DIST_DIR/dmg-staging"
-DMG_NAME="$APP_NAME-$VERSION-arm64.dmg"
+DMG_NAME="$APP_NAME-$VERSION-macos-arm64.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 SHA_PATH="$DMG_PATH.sha256"
 

@@ -1445,6 +1445,14 @@ def create_app(
     def mobile_backup_activity(limit: int = Query(50, ge=1, le=100)) -> dict[str, Any]:
         return state.mobile_backup.get_activity_snapshot(limit=limit)
 
+    @app.post("/api/mobile-backup/sha-backfill/pause", dependencies=[Depends(require_access)])
+    def pause_mobile_backup_sha_backfill() -> dict[str, Any]:
+        return state.mobile_backup.pause_sha_backfill()
+
+    @app.post("/api/mobile-backup/sha-backfill/resume", dependencies=[Depends(require_access)])
+    def resume_mobile_backup_sha_backfill() -> dict[str, Any]:
+        return state.mobile_backup.resume_sha_backfill()
+
     @app.get("/api/events", dependencies=[Depends(require_access)])
     async def sse_events(request: Request):
         loop = asyncio.get_running_loop()

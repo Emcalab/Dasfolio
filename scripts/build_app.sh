@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_BUNDLE="$ROOT_DIR/dist/Dasfolio.app"
 CONTENTS="$APP_BUNDLE/Contents"
-VERSION="${DASFOLIO_VERSION:-0.1.1}"
+VERSION="${DASFOLIO_VERSION:-0.1.0}"
 DEV_MODE=false
 
 for arg in "$@"; do
@@ -66,7 +66,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundleIdentifier</key>
   <string>com.dasfolio.app</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>1</string>
   <key>CFBundleShortVersionString</key>
   <string>$VERSION</string>
   <key>CFBundleExecutable</key>
