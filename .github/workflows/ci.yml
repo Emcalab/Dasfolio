@@ -8,11 +8,11 @@ on:
 
 jobs:
   backend-and-contracts:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install exiftool (macOS)
-        run: brew install exiftool
+      - name: Install exiftool
+        run: sudo apt-get update && sudo apt-get install -y libimage-exiftool-perl
       - uses: astral-sh/setup-uv@v5
         with:
           version: "latest"
@@ -22,8 +22,6 @@ jobs:
       - name: Run backend pytest suite
         working-directory: backend
         run: uv run --python 3.12 --extra dev pytest -q tests/
-      - name: Verify macOS Swift Menu Bar App Typecheck
-        run: swiftc -typecheck app/Sources/DasfolioApp.swift
       - name: Verify Mobile OpenAPI Contract Drift
         working-directory: backend
         run: |

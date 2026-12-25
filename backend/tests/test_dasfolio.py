@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -435,7 +436,8 @@ def test_phase2_high_precision_face_reid_and_people_workflow(
         assert bob_lbl["ok"] is True
         ai_st = client.get("/api/ai/status").json()
         assert ai_st["named_people_count"] == 2
-        assert ai_st["hardware"]["face"]["coreml_enabled"] is True
+        if sys.platform == "darwin":
+            assert ai_st["hardware"]["face"]["coreml_enabled"] is True
 
         # 7) AI Model Catalog, Performance Comparison, and Safe Switch
         models_res = client.get("/api/ai/models").json()

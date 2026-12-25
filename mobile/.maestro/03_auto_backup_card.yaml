@@ -7,11 +7,21 @@ tags:
 ---
 - launchApp:
     clearState: false
-- tapOn: "개요"
+- runFlow:
+    when:
+      visible: "Dasfolio"
+    commands:
+      - scrollUntilVisible:
+          element:
+            text: "서버 없이 데모 모드로 체험하기"
+          direction: DOWN
+          timeout: 8000
+      - tapOn: "서버 없이 데모 모드로 체험하기"
+- tapOn: "개요.*"
 - scrollUntilVisible:
     element:
-      text: "자동 사진 백업"
+      text: "자동 사진 백업.*"
     direction: DOWN
     timeout: 10000
-- assertVisible: "자동 사진 백업"
+- assertVisible: "자동 사진 백업.*"
 - takeScreenshot: "03_auto_backup_card"

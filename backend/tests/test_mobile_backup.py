@@ -547,8 +547,16 @@ def test_concurrent_same_content_and_yymmdd_collision_and_live_photo_and_exfat(
         assert comp.status_code == 200, comp.text
         return comp.json()
 
-    r_diff1 = _upload_full(phone1, diff1, "img_5000.JPG", "260601")
-    assert r_diff1["rel_path"] == "999. Users/SharedBackup/img_5000_260601.JPG"
+    import sys
+
+    diff1_name = "img_5000.JPG" if sys.platform == "darwin" else "IMG_5000.jpg"
+    expected_diff1_rel = (
+        "999. Users/SharedBackup/img_5000_260601.JPG"
+        if sys.platform == "darwin"
+        else "999. Users/SharedBackup/IMG_5000_260601.jpg"
+    )
+    r_diff1 = _upload_full(phone1, diff1, diff1_name, "260601")
+    assert r_diff1["rel_path"] == expected_diff1_rel
     # Original file is NEVER overwritten!
     assert (backup_env.root2 / "999. Users" / "SharedBackup" / "IMG_5000.jpg").read_bytes() == same_photo
 
