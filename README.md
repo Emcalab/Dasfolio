@@ -55,42 +55,52 @@
 
 ## 화면 미리보기
 
-> 모든 스크린샷은 개인정보가 전혀 포함되지 않은 합성 예시 데이터(`PhotoDAS 16TB`)로 실제 앱 화면에서 직접 캡처되었습니다.
+### 데스크톱 앱 (macOS · Web)
 
-### 1. 라이브러리 대시보드
-대표 사진, 전체 미디어/RAW, **4단계 장소 태깅 내역(`EXIF · 시간 · 폴더 · AI`)**, 포맷 비율, 분류 완성도, 연도·월별 탐색, 스마트 카테고리, 그리고 하단 실시간 인덱싱·DAS 연결 상태바를 한눈에 확인합니다.
+#### 1. 라이브러리 대시보드 · 외장하드 읽기 전용 보관함
+대표 사진, 전체 미디어/RAW, **4단계 장소 태깅 내역(`EXIF · 시간 · 폴더 · AI`)**, 포맷 비율, 분류 완성도, 연도·월별 탐색 및 실시간 DAS 상태바를 한눈에 확인합니다.
 
-![Dasfolio 대시보드](docs/screenshots/dashboard.png)
+![Dasfolio 대시보드](docs/screenshots/showcase/card_01_dashboard.jpg)
 
-### 2. 전체 사진 타임라인 · 빠른 필터 · 앨범/스마트 필터 저장
-날짜별 타임라인 그리드에서 통합 검색, AI 자연어 검색, 타일 크기 슬라이더, `RAW+JPG 묶기`, **`⚑ 선별` / `✕ 제외` / `폴더추정` / `✦ AI 위치`** 배지를 표시하며, 상단에서 바로 **`앨범에 저장`** 또는 **`스마트 필터 저장`**을 실행할 수 있습니다.
+#### 2. 전체 사진 타임라인 · RAW + ProRAW(.DNG) 통합 필터
+DSLR RAW와 아이폰 ProRAW(`.DNG`), 사진·동영상 다중 선택 필터, `RAW+JPG 묶기`, `비슷한 사진 묶기`, 최신순/오래된순 정렬을 지원합니다.
 
-![Dasfolio 사진 타임라인](docs/screenshots/timeline.png)
+![Dasfolio 사진 타임라인](docs/screenshots/showcase/card_02_timeline.jpg)
 
-### 3. 정적 앨범 & 스마트 카테고리 (한글 조건 칩)
-직접 큐레이션한 **앨범**과 필터 조건을 자동 추적하는 **스마트 카테고리**를 한 화면에서 관리합니다. 각 스마트 카테고리가 어떤 조건으로 구성되어 있는지 읽기 쉬운 컬러 한글 칩으로 표시됩니다.
+#### 3. 폴더 구조 그대로 앨범 · 폴더별 보기 & 스마트 필터
+외장하드의 기존 폴더 구성을 그대로 앨범에 연동해 **전체 보기 ↔ 폴더별 보기**로 탐색하며, `AND / OR` 스마트 필터로 동적 카테고리를 저장합니다.
 
-![Dasfolio 앨범 및 스마트 카테고리](docs/screenshots/albums-smart.png)
+![Dasfolio 폴더별 앨범 보기](docs/screenshots/showcase/card_03_album_folder_view.jpg)
 
-### 4. 상세 인스펙터 · 100%~500% 줌 · AI 추정 위치 메타 & 소속 앨범
-라이트박스 확대/패닝, EXIF(카메라·렌즈·조리개·셔터·ISO), **`✦ AI 추정 (신뢰도 93%)` 배지 및 원클릭 삭제**, 인물 얼굴 박스, `소속 앨범` 원클릭 제거, 폴더·AI 태그 편집, `Finder에서 보기` 연동을 제공합니다.
+#### 4. 상세 뷰어 · EXIF · 카메라/렌즈 메타데이터 & 고속 선별
+고해상도 프리뷰, 카메라·렌즈·노출·GPS 원본 정보, 즐겨찾기(`F`)·별점(`1~5`)·선별(`P`/`X`)·Finder 바로 열기(`O`)를 제공합니다.
 
-![Dasfolio 상세 인스펙터](docs/screenshots/detail.png)
+![Dasfolio 상세 뷰어 및 EXIF](docs/screenshots/showcase/card_04_detail_exif.jpg)
 
-### 5. 로컬 인물 AI — "이 사람이 맞나요?" 애매한 얼굴 검토 큐
-Apple Neural Engine(CoreML) 기반 Face Re-ID에서 자동 확정 기준에는 살짝 못 미치는 얼굴만 별도 `확인 필요` 큐에 모아, 기존 대표 얼굴과 나란히 비교하며 **`맞음`** 또는 **`대표추가`**로 즉시 학습시킬 수 있습니다.
+#### 5. 촬영지 지도 & 3D 지구본
+EXIF GPS · 시간 보간 · 폴더 기반 위치 추정으로 국내외 출사 기록을 **깃발 · 사진 · 히트맵 마커**와 3D 지구본에서 탐색합니다.
 
-![Dasfolio 인물 AI 검토 큐](docs/screenshots/people-review.png)
+![Dasfolio 촬영지 지도](docs/screenshots/showcase/card_05_map_travel.jpg)
 
-### 6. 폴더명 자동 태그 규칙 & 4단계 위치 추정 파이프라인 설정
-상위 폴더 키워드 자동 태그 규칙과 4단계 위치 추정 우선순위(`EXIF → 시간 보간 → 폴더 기반 위치 → 나머지 사진 AI 위치 추정`), Face Re-ID 임계값을 직관적으로 제어하고 기존 라이브러리에 즉시 반영할 수 있습니다.
+#### 6. 로컬 AI 인물 인식 & 정밀 Re-ID (Apple Silicon)
+클라우드 전송 없이 Apple Neural Engine(CoreML)에서 얼굴을 자동 군집화하고, 대표 얼굴 지정 한 번으로 전체 보관함 인물을 정밀 재식별합니다.
 
-![Dasfolio 폴더 태그 및 4단계 위치 설정](docs/screenshots/settings-location.png)
+![Dasfolio 로컬 AI 인물 및 Re-ID](docs/screenshots/showcase/card_06_people_ai_reid.jpg)
 
-### 7. 로컬 AI 3대 모델 관리 & 성능 비교 업그레이드
-얼굴 Re-ID(**InsightFace**), 장면 검색(**SigLIP 2**), 전용 위치 추정(**GeoCLIP**) 모델의 정확도·속도·용량·RAM을 나란히 비교하고 원클릭으로 설치·교체·업그레이드할 수 있습니다.
+---
 
-![Dasfolio 로컬 AI 모델 관리](docs/screenshots/settings-ai.png)
+### 모바일 앱 (iOS & Android)
+
+<p align="center">
+  <img src="docs/screenshots/showcase/mobile_01_timeline_backup.jpg" width="19%" alt="모바일 타임라인 및 백업 배지" />
+  <img src="docs/screenshots/showcase/mobile_02_albums_folders.jpg" width="19%" alt="모바일 폴더별 앨범" />
+  <img src="docs/screenshots/showcase/mobile_03_viewer_exif.jpg" width="19%" alt="모바일 3-슬롯 뷰어 및 EXIF" />
+  <img src="docs/screenshots/showcase/mobile_04_auto_backup.jpg" width="19%" alt="모바일 자동 사진 백업" />
+  <img src="docs/screenshots/showcase/mobile_05_map_privacy.jpg" width="19%" alt="모바일 여행 지도 및 보안 직결" />
+</p>
+
+- **전체 DAS 중복 방지 자동 백업**: 외장하드 전체 SHA-256 해시를 대조해 이미 백업된 사진은 건너뛰고 새 사진만 Wi-Fi 전용으로 안전 미러링하며, 타임라인에 **초록색 백업 완료 배지**를 표시합니다.
+- **3-슬롯 물리 스와이프 뷰어 & Tailscale 3-Factor QR 연결**: 외부 클라우드 구독료 없이 개인 Mac DAS에 E2E 암호화로 직결됩니다.
 
 ---
 
