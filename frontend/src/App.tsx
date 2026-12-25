@@ -213,6 +213,11 @@ export default function App() {
   const [aiStatus, setAiStatus] = useState<AIWorkerStatus>(INITIAL_AI_STATUS)
   const [aiReadiness, setAiReadiness] = useState<AIReadiness>(INITIAL_AI_READINESS)
   const [toast, setToast] = useState<string | null>(null)
+  const [authRequired, setAuthRequired] = useState(false)
+  const [authPassword, setAuthPassword] = useState('')
+  const [authError, setAuthError] = useState<string | null>(null)
+  const [authSubmitting, setAuthSubmitting] = useState(false)
+  const [authSessionVersion, setAuthSessionVersion] = useState(0)
   const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
 
   const [filter, setFilter] = useState<MediaFilter>({ stack_pairs: true })
@@ -406,17 +411,70 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    const onAuthRequired = () => setAuthRequired(true)
+    window.addEventListener('dasfolio:auth-required', onAuthRequired)
+    api
+      .getAuthStatus()
+      .then((res) => {
+        if (res.auth_mode === 'owner_token' && !res.authenticated) {
+          setAuthRequired(true)
+        }
+      })
+      .catch(() => {
+        // ignore if auth status endpoint unavailable
+      })
+    return () => window.removeEventListener('dasfolio:auth-required', onAuthRequired)
+  }, [])
+
+  const handleOwnerLogin = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault()
+      if (!authPassword.trim()) {
+        setAuthError('비밀번호를 입력해 주세요.')
+        return
+      }
+      setAuthSubmitting(true)
+      setAuthError(null)
+      try {
+        await api.loginOwner(authPassword.trim())
+        setAuthPassword('')
+        setAuthRequired(false)
+        setAuthSessionVersion((v) => v + 1)
+        await loadMetaState()
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : '로그인에 실패했습니다.')
+      } finally {
+        setAuthSubmitting(false)
+      }
+    },
+    [authPassword, loadMetaState],
+  )
+
+  useEffect(() => {
+    if (authRequired) return
     loadMetaState()
     let prevIndexerState: string | null = null
     let prevAiState: string | null = null
     let prevAiBusy: boolean | null = null
+    let hadSseError = false
 
     const es = new EventSource('/api/events')
+    es.onopen = () => {
+      if (hadSseError) {
+        hadSseError = false
+        void loadMetaState()
+      }
+    }
+    es.onerror = () => {
+      hadSseError = true
+    }
     es.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(ev.data)
         if (parsed.type === 'albums_updated') {
           void loadMetaState()
+        } else if (parsed.type === 'server_shutdown') {
+          notify('Dasfolio 서버가 안전하게 종료 중입니다.')
         } else if (parsed.type === 'indexer_status' && parsed.data) {
           const nextIdx = parsed.data as IndexerStatus
           setIndexerStatus(nextIdx)
@@ -459,7 +517,7 @@ export default function App() {
       }
     }
     return () => es.close()
-  }, [loadMetaState, notify])
+  }, [loadMetaState, notify, authRequired, authSessionVersion])
 
   const effectiveFilter = useMemo<MediaFilter>(() => {
     if (tab === 'raw') return { ...filter, media_type: 'raw', stack_pairs: false }
@@ -3803,6 +3861,57 @@ export default function App() {
         onNotify={notify}
       />
       {confirmDialog}
+
+      {authRequired && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Dasfolio 소유자 로그인"
+          className="fixed inset-0 z-[70] bg-[#0B0B0D]/92 backdrop-blur-2xl flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleOwnerLogin}
+            className="w-full max-w-sm rounded-2xl border border-white/[0.12] bg-[#1C1C20] shadow-2xl p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#0A84FF]/15 text-[#409CFF] flex items-center justify-center">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-[#F5F5F7]">Dasfolio 잠금 해제</h2>
+                <p className="text-[11px] text-[#98989D]">
+                  소유자 비밀번호를 입력해 아카이브에 접속하세요.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="owner-login-password" className="block text-xs text-[#98989D]">
+                소유자 비밀번호
+              </label>
+              <input
+                id="owner-login-password"
+                type="password"
+                autoFocus
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="비밀번호 입력"
+                className="w-full rounded-lg bg-[#111113] border border-white/[0.12] px-3 py-2 text-sm text-[#F5F5F7] placeholder:text-[#636366] focus:border-[#0A84FF] focus:outline-none"
+              />
+              {authError && <p className="text-[11px] text-[#FF453A]">{authError}</p>}
+            </div>
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white transition"
+            >
+              {authSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              잠금 해제
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   )
 }
