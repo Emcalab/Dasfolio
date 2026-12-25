@@ -18,16 +18,16 @@ jobs:
           version: "latest"
       - name: Install backend dependencies
         working-directory: backend
-        run: uv sync --frozen --extra dev
+        run: uv sync --python 3.12 --frozen --extra dev
       - name: Run backend pytest suite
         working-directory: backend
-        run: uv run --extra dev pytest -q tests/
+        run: uv run --python 3.12 --extra dev pytest -q tests/
       - name: Verify macOS Swift Menu Bar App Typecheck
         run: swiftc -typecheck app/Sources/DasfolioApp.swift
       - name: Verify Mobile OpenAPI Contract Drift
         working-directory: backend
         run: |
-          uv run --extra dev python - <<'PY'
+          uv run --python 3.12 --extra dev python - <<'PY'
           import json
           from pathlib import Path
           from dasfolio.app import create_app
