@@ -8,9 +8,11 @@ on:
 
 jobs:
   backend-and-contracts:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Install exiftool (macOS)
+        run: brew install exiftool
       - uses: astral-sh/setup-uv@v5
         with:
           version: "latest"
@@ -20,6 +22,8 @@ jobs:
       - name: Run backend pytest suite
         working-directory: backend
         run: uv run --extra dev pytest -q tests/
+      - name: Verify macOS Swift Menu Bar App Typecheck
+        run: swiftc -typecheck app/Sources/DasfolioApp.swift
       - name: Verify Mobile OpenAPI Contract Drift
         working-directory: backend
         run: |
@@ -74,7 +78,7 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
       - name: Install mobile dependencies
         working-directory: mobile
-        run: npm ci
+        run: npm ci --legacy-peer-deps
       - name: Run mobile unit tests & strict typecheck
         working-directory: mobile
         run: npm test && npx tsc --noEmit
