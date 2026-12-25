@@ -44,8 +44,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   hydrate: async () => {
     const [prefs, creds] = await Promise.all([loadAppPrefs(), loadCredentials()])
-    if (!creds) {
-      set({ phase: 'unpaired', token: null, meta: null, prefs })
+    if (!creds || isDemoOrigin(creds.meta.origin)) {
+      if (creds && isDemoOrigin(creds.meta.origin)) {
+        await wipeAllCredentialsAndCache()
+      }
+      set({ phase: 'unpaired', token: null, meta: null, isDemoMode: false, prefs })
       return
     }
     configureMobileApi({
@@ -95,10 +98,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       preset: 'owner',
       scopes: [
         'library:read',
+        'preview:read',
+        'video:stream',
+        'ai:search',
         'search:folders',
         'curate:write',
         'people:read',
-        'people:write',
+        'people:review',
+        'audit:read',
         'indexer:control',
         'upload:append',
       ],
@@ -139,16 +146,29 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const wasDemo = get().isDemoMode || isDemoOrigin(get().meta?.origin)
     // Abort in-flight backup chunks & wipe local backup SQLite/prefs BEFORE clearing session!
     await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: !wasDemo })
+    let offlineBanner: string | null = null
     if (!wasDemo) {
       try {
         await mobileApi.logout()
       } catch {
-        // ignore offline logout errors; still wipe local state
+        offlineBanner =
+          '오프라인 상태에서 연결을 해제했습니다. Mac Dasfolio 설정의 기기 목록에서도 이 기기를 해제해 주세요.'
       }
       await wipeAllCredentialsAndCache()
+    } else {
+      const existing = await loadCredentials().catch(() => null)
+      if (existing && isDemoOrigin(existing.meta.origin)) {
+        await wipeAllCredentialsAndCache()
+      }
     }
     configureMobileApi({ origin: '', token: '', onRevoked: null })
-    set({ phase: 'unpaired', token: null, meta: null, isDemoMode: false, revokedBanner: null })
+    set({
+      phase: 'unpaired',
+      token: null,
+      meta: null,
+      isDemoMode: false,
+      revokedBanner: offlineBanner,
+    })
   },
 
   handleRevoked: async (reason) => {
@@ -170,8 +190,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   refreshSessionMeta: async () => {
-    const { token, meta } = get()
-    if (!token || !meta) return
+    const { token, meta, isDemoMode } = get()
+    if (!token || !meta || isDemoMode || isDemoOrigin(meta.origin)) return
     const startedToken = token
     const startedDeviceId = meta.deviceId
     try {
