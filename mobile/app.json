@@ -3,7 +3,7 @@
     "name": "Dasfolio",
     "slug": "dasfolio",
     "scheme": "dasfolio",
-    "version": "0.1.1",
+    "version": "0.1.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
