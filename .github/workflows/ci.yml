@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-and-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --extra dev
+      - name: Run backend pytest suite
+        working-directory: backend
+        run: uv run --extra dev pytest -q tests/
+      - name: Verify Mobile OpenAPI Contract Drift
+        working-directory: backend
+        run: |
+          uv run --extra dev python - <<'PY'
+          import json
+          from pathlib import Path
+          from dasfolio.app import create_app
+          from dasfolio.mobile_app import create_mobile_app
+          import os, tempfile
+
+          with tempfile.TemporaryDirectory() as td:
+              os.environ["DASFOLIO_CONFIG_DIR"] = td
+              os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = "1"
+              app = create_app(enable_mount_watcher=False)
+              mapp = create_mobile_app(app.state.dasfolio)
+              live_paths = set(mapp.openapi()["paths"].keys())
+              spec_path = Path("../packages/mobile-contracts/openapi.mobile.v1.json")
+              spec_paths = set(json.loads(spec_path.read_text())["paths"].keys())
+              missing = live_paths - spec_paths
+              extra = spec_paths - live_paths
+              assert not missing and not extra, f"OpenAPI drift: missing={missing}, extra={extra}"
+              print(f"OpenAPI contract verified ({len(live_paths)} paths in sync)")
+          PY
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Run Vitest unit tests
+        working-directory: frontend
+        run: npm test
+      - name: TypeScript & Vite production build
+        working-directory: frontend
+        run: npm run build
+
+  mobile-and-store-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm ci
+      - name: Run mobile unit tests & strict typecheck
+        working-directory: mobile
+        run: npm test && npx tsc --noEmit
+      - name: Verify iOS & Android store hygiene
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          app_json = json.loads(Path("mobile/app.json").read_text())
+          expo = app_json["expo"]
+          assert expo.get("ios", {}).get("buildNumber"), "Missing ios.buildNumber"
+          assert expo.get("android", {}).get("versionCode"), "Missing android.versionCode"
+          assert expo.get("ios", {}).get("privacyManifests"), "Missing ios.privacyManifests"
+          blocked = set(expo.get("android", {}).get("blockedPermissions", []))
+          for p in [
+              "android.permission.RECORD_AUDIO",
+              "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+          ]:
+              assert p in blocked, f"Missing blockedPermission: {p}"
+          print("Store hygiene OK")
+          PY

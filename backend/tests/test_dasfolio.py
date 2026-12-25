@@ -226,10 +226,12 @@ def test_full_pipeline_indexing_pairing_gps_interpolation_audit_and_settings(
         audit = client.get("/api/audit/summary").json()
         assert audit["summary"]["duplicate_groups"] >= 1
 
-        # Safe eject quiesce (pause only + eject_volumes guard on internal disk)
+        # Safe eject quiesce (pause only: quiesced but disk not ejected yet)
         eject_res = client.post("/api/indexer/safe-eject", json={"eject_volumes": False}).json()
         assert eject_res["state"] == "safe_to_eject"
-        assert eject_res["safe_to_unplug"] is True
+        assert eject_res["tasks_quiesced"] is True
+        assert eject_res["volumes_ejected"] is False
+        assert eject_res["safe_to_unplug"] is False
 
         eject_vol_res = client.post("/api/indexer/safe-eject", json={"eject_volumes": True}).json()
         assert eject_vol_res["safe_to_unplug"] is True

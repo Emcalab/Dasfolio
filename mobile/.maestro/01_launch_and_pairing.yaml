@@ -1,5 +1,5 @@
 appId: com.emcalab.dasfolio
-name: "01 - App Launch, Demo Mode Entry & Core Tabs (iOS & Android)"
+name: "01 - App Launch, Demo Mode Entry, Viewer & Clean Sign-Out (iOS & Android)"
 tags:
   - smoke
   - ios
@@ -18,6 +18,11 @@ tags:
 - assertVisible:
     text: "사진"
 - takeScreenshot: "01_demo_photos_tab"
+- tapOn:
+    text: "IMG_1001.DNG"
+    optional: true
+- takeScreenshot: "01_demo_viewer"
+- back
 - tapOn: "보관함"
 - assertVisible: "2026 여행 하이라이트"
 - takeScreenshot: "01_demo_library_tab"
@@ -25,3 +30,12 @@ tags:
 - takeScreenshot: "01_demo_people_tab"
 - tapOn: "개요"
 - takeScreenshot: "01_demo_overview_tab"
+- scrollUntilVisible:
+    element:
+      text: "로그아웃"
+    direction: DOWN
+    timeout: 5000
+- tapOn:
+    text: "로그아웃"
+    optional: true
+- takeScreenshot: "01_after_signout"
