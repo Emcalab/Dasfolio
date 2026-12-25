@@ -255,6 +255,18 @@ class ResumableIndexer:
             self._emit_status()
             return self._status.to_dict()
 
+    def clear_quiesce(self) -> None:
+        """Clear pause/quiesce flags when no scan worker is running so post-backup indexing can run."""
+        with self._lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            self._quiesce_requested = False
+            self._pause_event.clear()
+            if self._status.state in ("paused", "safe_to_eject"):
+                self._status.state = "idle"
+                self._status.stage_label = "대기 중"
+                self._emit_status()
+
     def request_safe_eject(self, wait_timeout: float = 12.0) -> dict[str, Any]:
         """Stop all DAS I/O, flush SQLite WAL, and verify worker actually stopped before reporting safe."""
         with self._lock:

@@ -627,17 +627,38 @@ class MobileBackupService:
             current_storage = self._backfill_current_storage
             current_file = self._backfill_current_file
             worker_alive = bool(self._worker_thread is not None and self._worker_thread.is_alive())
+            now_mono = time.monotonic()
+            backed_off = sum(1 for exp in self._backfill_failed_until.values() if exp > now_mono)
 
         pending_files = max(0, tf - hf)
-        running = bool(
-            active_now
-            or (
-                not paused
-                and pending_files > 0
-                and worker_alive
-                and not self.indexer.is_running()
-            )
-        )
+        eligible_online_pending = 0
+        if pending_files > 0 and not paused and worker_alive and not self.indexer.is_running():
+            try:
+                with self.db.read() as conn:
+                    st_map, _ = self._load_storage_status_map(conn)
+                    online_sids = [
+                        sid
+                        for sid, info in st_map.items()
+                        if info["online"] and not self.coord.is_quiescing(sid, info["volume_uuid"])
+                    ]
+                    if online_sids:
+                        ph = ",".join("?" for _ in online_sids)
+                        online_unhashed = int(
+                            conn.execute(
+                                f"""
+                                SELECT COUNT(*) FROM media_items
+                                WHERE is_missing = 0 AND index_stage = 'geocoded'
+                                  AND storage_id IN ({ph})
+                                  AND (full_sha256 IS NULL OR full_sha256 = '')
+                                """,
+                                online_sids,
+                            ).fetchone()[0]
+                        )
+                        eligible_online_pending = max(0, online_unhashed - backed_off)
+            except Exception:
+                eligible_online_pending = 0
+
+        running = bool(active_now or eligible_online_pending > 0)
 
         return {
             "active_count": len(active_uploads),
@@ -1555,6 +1576,7 @@ class MobileBackupService:
         chk = self.check_batch(
             items=[{"client_id": "init", "file_size": file_size, "sha256": sha}],
             mode="backup",
+            device_id=device_id,
         )["results"][0]
         if chk["status"] == "verified_existing":
             return {
@@ -2548,7 +2570,35 @@ class MobileBackupService:
                                                 break
                                             continue
                                     elif caps.publish_mode == "exfat_locked_rename":
-                                        # os.lstat(dir_fd=...) detects regular files, dirs, AND dangling symlinks!
+                                        # Prefer atomic link()+unlink() (never overwrites existing targets)
+                                        # and only fall back to locked lstat+rename on filesystems without hardlinks (exFAT).
+                                        linked = False
+                                        try:
+                                            os.link(
+                                                tmp_name,
+                                                cand_name,
+                                                src_dir_fd=staging_dir_fd,
+                                                dst_dir_fd=dest_dir_fd,
+                                            )
+                                            linked = True
+                                        except FileExistsError:
+                                            dedup_result = _handle_same_file_collision(cand_name)
+                                            if dedup_result is not None:
+                                                break
+                                            continue
+                                        except OSError:
+                                            linked = False
+
+                                        if linked:
+                                            try:
+                                                os.unlink(tmp_name, dir_fd=staging_dir_fd)
+                                            except OSError:
+                                                pass
+                                            published_name = cand_name
+                                            published_rel = cand_rel
+                                            break
+
+                                        # exFAT fallback: os.lstat(dir_fd=...) detects regular files, dirs, AND dangling symlinks
                                         target_exists = True
                                         try:
                                             os.lstat(cand_name, dir_fd=dest_dir_fd)
@@ -3077,12 +3127,14 @@ class MobileBackupService:
                     break
                 mid = int(r["id"])
                 sid = int(r["storage_id"])
+                sinfo = st_map.get(sid)
+                if not sinfo or not sinfo["online"] or self.coord.is_quiescing(sid, sinfo["volume_uuid"]):
+                    continue
                 ok_live, _ = self._verify_online_media_row(r, st_map)
                 if not ok_live:
                     with self._lock:
                         self._backfill_failed_until[mid] = time.monotonic() + 600.0
                     continue
-                sinfo = st_map[sid]
                 fpath = sinfo["root"] / r["rel_path"]
                 with self._lock:
                     self._backfill_current_storage = sinfo.get("name") or f"DAS #{sid}"

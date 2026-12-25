@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import mimetypes
 import os
 import shutil
@@ -14,8 +15,9 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -70,7 +72,7 @@ from .album_rules import (
     match_sql,
     select_dashboard_featured_rows,
 )
-from .storage_coord import StorageOperationCoordinator, parse_http_range
+from .storage_coord import StorageOperationCoordinator, StorageQuiescingError, parse_http_range
 from .volumes import (
     compute_root_rel_path,
     eject_external_volume,
@@ -86,6 +88,8 @@ from .volumes import (
     resolve_storage_mount,
     validate_custom_cache_dir,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class FaceAdmission:
@@ -230,12 +234,16 @@ class BootstrapUpdateReq(BaseModel):
     host: str | None = None
     port: int | None = None
     auth_mode: Literal["none", "owner_token"] | None = None
-    owner_password: str | None = None
+    owner_password: str | None = Field(default=None, max_length=256)
     app_window_mode: Literal["browser", "webview"] | None = None
     auto_open_browser: bool | None = None
     mobile_enabled: bool | None = None
     mobile_port: int | None = None
     mobile_tailscale_origin: str | None = None
+
+
+class OwnerLoginReq(BaseModel):
+    password: str = Field(..., min_length=1, max_length=256)
 
 
 class MobilePassphraseReq(BaseModel):
@@ -474,17 +482,57 @@ def create_app(
     )
 
     # Auth middleware slot (Phase 1 default: auth_mode == "none"; ready for Phase 3 external access)
+    def _owner_session_cookie_value(owner_token_hash: str) -> str:
+        # Derive a pure-ASCII opaque session token bound to this server's local secret & password hash.
+        # Raw password is never placed in cookies (safe for Unicode passwords & cross-port isolation).
+        return hmac.new(
+            state.mobile_security._hmac_key,
+            f"dasfolio-owner-session-v1:{owner_token_hash}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _is_owner_request_authenticated(request: Request) -> bool:
+        if state.bootstrap.auth_mode == "none":
+            return True
+        if not state.bootstrap.owner_token_hash:
+            return False
+        bearer = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        if bearer:
+            digest = hashlib.sha256(bearer.encode("utf-8")).hexdigest()
+            if hmac.compare_digest(digest, state.bootstrap.owner_token_hash):
+                return True
+        cookie_val = request.cookies.get("dasfolio_token", "")
+        if cookie_val:
+            expected_cookie = _owner_session_cookie_value(state.bootstrap.owner_token_hash)
+            if hmac.compare_digest(cookie_val, expected_cookie):
+                return True
+        return False
+
+    def _set_owner_session_cookie(response: Response, request: Request, owner_token_hash: str) -> None:
+        response.set_cookie(
+            key="dasfolio_token",
+            value=_owner_session_cookie_value(owner_token_hash),
+            httponly=True,
+            secure=request.url.scheme == "https",
+            samesite="lax",
+            path="/",
+            max_age=60 * 60 * 24 * 30,
+        )
+
+    def _content_disposition_inline(filename: str) -> str:
+        safe_name = Path(filename or "media").name
+        ascii_fallback = (
+            "".join(ch if 32 <= ord(ch) < 127 and ch not in {'"', "\\", ";"} else "_" for ch in safe_name)
+            or "media"
+        )
+        encoded = quote(safe_name, safe="")
+        return f'inline; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
     def require_access(request: Request) -> None:
         if state.bootstrap.auth_mode == "none":
             return
-        token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-        if not token:
-            token = request.cookies.get("dasfolio_token", "")
-        if not token or not state.bootstrap.owner_token_hash:
+        if not _is_owner_request_authenticated(request):
             raise HTTPException(status_code=401, detail="인증이 필요합니다.")
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        if not hmac.compare_digest(digest, state.bootstrap.owner_token_hash):
-            raise HTTPException(status_code=401, detail="유효하지 않은 인증 토큰입니다.")
 
     _REMOTE_PROXY_HEADERS = (
         "x-forwarded-for",
@@ -533,6 +581,31 @@ def create_app(
             "auth_mode": state.bootstrap.auth_mode,
             "indexer_state": state.indexer.get_status()["state"],
         }
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        return {
+            "auth_mode": state.bootstrap.auth_mode,
+            "authenticated": _is_owner_request_authenticated(request),
+            "password_configured": bool(state.bootstrap.owner_token_hash),
+        }
+
+    @app.post("/api/auth/login")
+    def auth_login(req: OwnerLoginReq, request: Request, response: Response) -> dict[str, Any]:
+        if state.bootstrap.auth_mode == "none":
+            return {"ok": True, "auth_mode": "none"}
+        if not state.bootstrap.owner_token_hash:
+            raise HTTPException(status_code=503, detail="소유자 비밀번호가 설정되어 있지 않습니다.")
+        digest = hashlib.sha256(req.password.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(digest, state.bootstrap.owner_token_hash):
+            raise HTTPException(status_code=401, detail="비밀번호가 일치하지 않습니다.")
+        _set_owner_session_cookie(response, request, state.bootstrap.owner_token_hash)
+        return {"ok": True, "auth_mode": state.bootstrap.auth_mode}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(response: Response) -> dict[str, Any]:
+        response.delete_cookie(key="dasfolio_token", path="/")
+        return {"ok": True}
 
     @app.get("/api/system/browse-dirs", dependencies=[Depends(require_access)])
     def browse_dirs(request: Request, path: str | None = None) -> dict[str, Any]:
@@ -660,25 +733,46 @@ def create_app(
         return {"runtime": updated.model_dump(), "reid": reid_stats}
 
     @app.patch("/api/settings/bootstrap", dependencies=[Depends(require_access)])
-    def patch_bootstrap_settings(req: BootstrapUpdateReq, request: Request) -> dict[str, Any]:
+    def patch_bootstrap_settings(
+        req: BootstrapUpdateReq, request: Request, response: Response
+    ) -> dict[str, Any]:
         _require_local_admin(request)
         data = req.model_dump(exclude_none=True)
         owner_pw = data.pop("owner_password", None)
-        if owner_pw:
-            state.bootstrap.owner_token_hash = hashlib.sha256(owner_pw.encode("utf-8")).hexdigest()
+        next_port = int(data["port"]) if "port" in data else state.bootstrap.port
+        next_mobile_port = int(data["mobile_port"]) if "mobile_port" in data else state.bootstrap.mobile_port
         if "mobile_port" in data:
-            mp = int(data["mobile_port"])
-            if mp < 1024 or mp > 65535 or mp == state.bootstrap.port:
+            if next_mobile_port < 1024 or next_mobile_port > 65535 or next_mobile_port == next_port:
                 raise HTTPException(status_code=400, detail="모바일 포트는 데스크톱 포트와 다른 1024~65535 값이어야 합니다.")
         if "mobile_tailscale_origin" in data:
             origin = str(data["mobile_tailscale_origin"]).strip().rstrip("/")
             if origin and not origin.startswith("https://"):
                 raise HTTPException(status_code=400, detail="Tailscale 주소는 https:// 형식이어야 합니다.")
             data["mobile_tailscale_origin"] = origin or None
+
+        next_auth_mode = data.get("auth_mode", state.bootstrap.auth_mode)
+        next_hash = (
+            hashlib.sha256(owner_pw.encode("utf-8")).hexdigest()
+            if owner_pw
+            else state.bootstrap.owner_token_hash
+        )
+        if next_auth_mode == "owner_token" and not next_hash:
+            raise HTTPException(
+                status_code=400,
+                detail="소유자 인증(owner_token)을 활성화하려면 먼저 비밀번호를 입력해 주세요.",
+            )
+
+        # Apply mutations ONLY after all validations succeed
+        if owner_pw:
+            state.bootstrap.owner_token_hash = next_hash
         for k, v in data.items():
             setattr(state.bootstrap, k, v)
         save_bootstrap_config(state.bootstrap)
         state.indexer.update_dependencies(state.db, state.bootstrap)
+        if owner_pw and state.bootstrap.auth_mode == "owner_token" and state.bootstrap.owner_token_hash:
+            _set_owner_session_cookie(response, request, state.bootstrap.owner_token_hash)
+        elif state.bootstrap.auth_mode == "none":
+            response.delete_cookie(key="dasfolio_token", path="/")
         return {
             "bootstrap": state.bootstrap.model_dump(exclude={"owner_token_hash"}),
             "restart_required": any(k in data for k in ("host", "port", "mobile_enabled", "mobile_port")),
@@ -819,7 +913,8 @@ def create_app(
         return {"ok": True, "device_id": device_id, "terminated_streams": terminated}
 
     @app.post("/api/settings/db-path", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
-    def switch_db_path(req: DbPathSwitchReq) -> dict[str, Any]:
+    def switch_db_path(req: DbPathSwitchReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
         try:
             state.switch_database(req.db_path, req.mode)
         except FileNotFoundError as exc:
@@ -875,7 +970,8 @@ def create_app(
         return {"ok": True, "created": created}
 
     @app.post("/api/settings/restore", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
-    def restore_backup(req: RestoreBackupReq) -> dict[str, Any]:
+    def restore_backup(req: RestoreBackupReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
         src = Path(req.backup_path).expanduser().resolve()
         if not src.exists():
             raise HTTPException(status_code=404, detail="백업 파일을 찾을 수 없습니다.")
@@ -961,7 +1057,8 @@ def create_app(
         return {"ok": True, "restored_from": str(src), "rollback_backup": str(rollback_bak)}
 
     @app.post("/api/settings/clear-cache", dependencies=[Depends(require_access)])
-    def clear_cache(target: Literal["previews", "local_thumbs"] = "previews") -> dict[str, Any]:
+    def clear_cache(request: Request, target: Literal["previews", "local_thumbs"] = "previews") -> dict[str, Any]:
+        _require_local_admin(request)
         removed = 0
         settings = state.db.get_runtime_settings()
 
@@ -1024,7 +1121,8 @@ def create_app(
         return {"storages": result}
 
     @app.post("/api/storages", dependencies=[Depends(require_access)])
-    def create_storage(req: StorageCreateReq) -> dict[str, Any]:
+    def create_storage(req: StorageCreateReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
         root = Path(req.root_abs_path).expanduser().resolve()
         if not root.exists() or not root.is_dir():
             raise HTTPException(status_code=400, detail=f"유효한 디렉토리가 아닙니다: {root}")
@@ -1092,7 +1190,8 @@ def create_app(
         return {"id": sid, "volume_uuid": vol.volume_uuid, "volume_name": vol.volume_name}
 
     @app.patch("/api/storages/{storage_id}", dependencies=[Depends(require_access)])
-    def update_storage(storage_id: int, req: StorageUpdateReq) -> dict[str, Any]:
+    def update_storage(storage_id: int, req: StorageUpdateReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
         updates: list[str] = []
         params: list[Any] = []
         if req.name is not None:
@@ -1157,8 +1256,10 @@ def create_app(
         return {"ok": True}
 
     @app.delete("/api/storages/{storage_id}", dependencies=[Depends(require_access)])
-    def delete_storage(storage_id: int) -> dict[str, Any]:
-        if state.indexer.is_running():
+    def delete_storage(storage_id: int, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        was_running = state.indexer.is_running()
+        if was_running:
             state.indexer.pause()
         vol_uuid: str | None = None
         with state.db.read() as conn:
@@ -1192,6 +1293,8 @@ def create_app(
                 )
         finally:
             state.storage_coord.resume(storage_id=storage_id, volume_uuid=vol_uuid)
+            if was_running:
+                state.indexer.clear_quiesce()
         state.broadcaster.publish(
             "storage_status",
             {"storage_id": storage_id, "action": "deleted"},
@@ -1199,8 +1302,10 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/storages/refresh", dependencies=[Depends(require_access)])
-    def refresh_storages() -> dict[str, Any]:
+    def refresh_storages(request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
         state.storage_coord.resume()
+        state.indexer.clear_quiesce()
         state.db.start_background(state)
         transitions = state.mount_watcher.check_once()
         return {"transitions": transitions}
@@ -1314,12 +1419,14 @@ def create_app(
             return {
                 **idx_status,
                 "eject_requested": False,
+                "tasks_quiesced": True,
+                "volumes_ejected": False,
                 "ejected": [],
                 "skipped_internal": [],
                 "failed": [],
-                "safe_to_unplug": True,
+                "safe_to_unplug": False,
                 "ai_stopped": True,
-                "message": "모든 인덱싱·AI 작업과 DB 체크포인트를 안전하게 멈췄습니다. 이제 Finder에서 DAS를 추출하거나 분리할 수 있습니다.",
+                "message": "모든 인덱싱·AI 작업과 DB 체크포인트를 안전하게 멈췄습니다. 이제 Finder에서 DAS를 추출한 뒤 케이블을 분리하세요.",
             }
 
         with state.db.read() as conn:
@@ -1413,6 +1520,8 @@ def create_app(
         return {
             **idx_status,
             "eject_requested": True,
+            "tasks_quiesced": True,
+            "volumes_ejected": len(failed) == 0 and len(ejected) > 0,
             "ejected": ejected,
             "skipped_internal": skipped_internal,
             "failed": failed,
@@ -1425,8 +1534,9 @@ def create_app(
         return state.indexer.cancel()
 
     @app.post("/api/system/prepare-shutdown", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
-    def prepare_shutdown() -> dict[str, Any]:
+    def prepare_shutdown(request: Request) -> dict[str, Any]:
         """Gracefully quiesce workers, mobile reads, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
+        _require_local_admin(request)
         mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0)
         state.mobile_backup.stop()
         stacks_stopped = state.db.stop_background()
@@ -3672,7 +3782,7 @@ def create_app(
                              (req.cover_face_id, utcnow_iso(), person_id))
         return {"ok": True}
 
-    @app.post("/api/ai/people/merge", dependencies=[Depends(require_access)])
+    @app.post("/api/ai/people/merge", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def merge_people(req: PersonMergeReq) -> dict[str, Any]:
         if req.source_person_id == req.target_person_id:
             raise HTTPException(status_code=400, detail="서로 다른 두 인물을 선택해 주세요.")
@@ -3707,7 +3817,7 @@ def create_app(
         )
         return {"ok": True, "reid": reid_stats}
 
-    @app.delete("/api/ai/people/{person_id}", dependencies=[Depends(require_access)])
+    @app.delete("/api/ai/people/{person_id}", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def delete_person(person_id: int) -> dict[str, Any]:
         with state.db.write() as conn:
             mids = [
@@ -3905,21 +4015,28 @@ def create_app(
             # Graceful fallback to local grid thumb when DAS is offline
             return serve_thumb(media_id)
 
-        src_path = Path(root_abs) / m["rel_path"]
-        if not src_path.exists():
-            raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
+        vol_uuid = (st_dict.get("volume_uuid") or "").strip() or None
+        try:
+            with state.storage_coord.track_read(int(m["storage_id"]), volume_uuid=vol_uuid) as cancel_ev:
+                if cancel_ev.is_set():
+                    return serve_thumb(media_id)
+                src_path = Path(root_abs) / m["rel_path"]
+                if not src_path.exists():
+                    raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
 
-        mark_managed_cache_dir(cache_base)
-        with state.storage_coord.get_preview_lock(media_id):
-            if not preview_path.exists():
-                generate_webp_image(
-                    src_path=src_path,
-                    dest_path=preview_path,
-                    media_type=m["media_type"],
-                    max_edge=1920,
-                    quality=86,
-                )
-                evict_lru_cache(cache_base, settings.preview_cache_max_gb)
+                mark_managed_cache_dir(cache_base)
+                with state.storage_coord.get_preview_lock(media_id):
+                    if not preview_path.exists():
+                        generate_webp_image(
+                            src_path=src_path,
+                            dest_path=preview_path,
+                            media_type=m["media_type"],
+                            max_edge=1920,
+                            quality=86,
+                        )
+                        evict_lru_cache(cache_base, settings.preview_cache_max_gb)
+        except StorageQuiescingError:
+            return serve_thumb(media_id)
 
         with state.db.write() as conn:
             conn.execute(
@@ -3951,6 +4068,8 @@ def create_app(
                 raise HTTPException(status_code=404, detail="스토리지가 없습니다.")
 
         st_dict = dict(st)
+        vol_uuid = (st_dict.get("volume_uuid") or "").strip() or None
+        storage_id_val = int(m["storage_id"])
         is_online, root_abs, _ = resolve_storage_mount(st_dict)
         if not is_online:
             raise HTTPException(status_code=503, detail="DAS가 연결되어 있지 않습니다.")
@@ -3959,17 +4078,35 @@ def create_app(
         if not is_path_within_root(file_path, root_abs) or not file_path.exists():
             raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
 
+        if state.storage_coord.is_quiescing(storage_id_val, vol_uuid):
+            raise HTTPException(status_code=503, detail="DAS 안전 분리가 진행 중입니다.")
+
         file_size = file_path.stat().st_size
         mime, _ = mimetypes.guess_type(m["filename"])
         media_type_hdr = mime or "application/octet-stream"
         range_header = request.headers.get("range")
 
         if not range_header:
-            return FileResponse(
-                file_path,
+            def iter_full():
+                try:
+                    with state.storage_coord.track_read(storage_id_val, volume_uuid=vol_uuid) as cancel_ev:
+                        with file_path.open("rb") as f:
+                            while not cancel_ev.is_set():
+                                chunk = f.read(65536)
+                                if not chunk:
+                                    break
+                                yield chunk
+                except StorageQuiescingError:
+                    return
+
+            return StreamingResponse(
+                iter_full(),
                 media_type=media_type_hdr,
-                filename=m["filename"],
-                headers={"Accept-Ranges": "bytes"},
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(file_size),
+                    "Content-Disposition": _content_disposition_inline(m["filename"]),
+                },
             )
 
         # HTTP Range streaming for video scrubbing (RFC 9110 including suffix ranges like bytes=-500)
@@ -3985,15 +4122,19 @@ def create_app(
         length = end - start + 1
 
         def iter_range():
-            with file_path.open("rb") as f:
-                f.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = f.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
+            try:
+                with state.storage_coord.track_read(storage_id_val, volume_uuid=vol_uuid) as cancel_ev:
+                    with file_path.open("rb") as f:
+                        f.seek(start)
+                        remaining = length
+                        while remaining > 0 and not cancel_ev.is_set():
+                            chunk = f.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            remaining -= len(chunk)
+                            yield chunk
+            except StorageQuiescingError:
+                return
 
         return StreamingResponse(
             iter_range(),

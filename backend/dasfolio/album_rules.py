@@ -311,6 +311,8 @@ def _build_media_filter_sql(
         params.append(lens_model)
     if favorite is True:
         where.append("m.favorite = 1")
+    elif favorite is False:
+        where.append("m.favorite = 0")
     if min_rating is not None and int(min_rating) > 0:
         where.append("m.rating >= ?")
         params.append(int(min_rating))
