@@ -448,6 +448,57 @@ def add_rules(conn, aid, filters, recursive, now):
     return added
 
 
+def update_rule(conn, aid, rule_id, filter_data, recursive, now):
+    existing = conn.execute(
+        "SELECT id, filter_json, recursive FROM album_rules WHERE id=? AND album_id=?",
+        (rule_id, aid),
+    ).fetchone()
+    if not existing:
+        raise HTTPException(404, "연동 조건을 찾을 수 없습니다.")
+    raw_filter = filter_data if filter_data is not None else json.loads(existing["filter_json"])
+    f = {k: v for k, v in raw_filter.items() if v is not None and v != "" and k not in ("sort", "stack_similar")}
+    # Preserve empty string dir_path only if explicitly provided (represents storage root)
+    if "dir_path" in raw_filter and raw_filter["dir_path"] == "":
+        f["dir_path"] = ""
+    if "storage_id" in f and not conn.execute("SELECT 1 FROM storages WHERE id=?", (f["storage_id"],)).fetchone():
+        raise HTTPException(422, "등록된 저장소를 선택해 주세요.")
+    next_rec = bool(existing["recursive"]) if recursive is None else bool(recursive)
+    tree = bool(next_rec and "dir_path" in f)
+    where, args = match_sql(f, tree, linked=True)
+    f_json = json.dumps(f, sort_keys=True, ensure_ascii=False)
+
+    dup = conn.execute(
+        "SELECT id FROM album_rules WHERE album_id=? AND filter_json=? AND recursive=? AND id!=?",
+        (aid, f_json, int(tree), rule_id),
+    ).fetchone()
+    merged = False
+    kept_id = int(rule_id)
+    if dup:
+        conn.execute("DELETE FROM album_rules WHERE id=? AND album_id=?", (rule_id, aid))
+        kept_id = int(dup["id"])
+        merged = True
+    else:
+        conn.execute(
+            "UPDATE album_rules SET filter_json=?, recursive=? WHERE id=? AND album_id=?",
+            (f_json, int(tree), rule_id, aid),
+        )
+
+    added = conn.execute(
+        f"""INSERT OR IGNORE INTO album_items(album_id,media_id,added_at)
+            SELECT ?,m.id,? FROM media_items m WHERE {where}
+            AND NOT EXISTS (SELECT 1 FROM album_exclusions WHERE album_id=? AND media_id=m.id)""",
+        (aid, now, *args, aid),
+    ).rowcount
+    conn.execute("UPDATE albums SET updated_at=? WHERE id=?", (now, aid))
+    return {
+        "rule_id": kept_id,
+        "filter": f,
+        "recursive": tree,
+        "added_count": added,
+        "merged_duplicate": merged,
+    }
+
+
 def refresh(db, stop=None):
     """Match on a read connection so large text searches do not hold the writer lock."""
     with db.read() as conn:

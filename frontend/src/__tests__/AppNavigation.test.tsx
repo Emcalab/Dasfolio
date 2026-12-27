@@ -534,4 +534,60 @@ describe('App Sidebar Actions', () => {
     expect(screen.getAllByText('2025년').length).toBeGreaterThan(0)
     expect(screen.getByText('즐겨찾기')).toBeInTheDocument()
   })
+
+  it('shows linked album rules inside album view and allows editing them via updateAlbumRule', async () => {
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        {
+          id: 42,
+          name: '누적 여행 앨범',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 10,
+          rules: [
+            { id: 7, filter: { storage_id: 1, dir_path: '2025/Tokyo' }, recursive: false },
+          ],
+        },
+      ],
+    })
+    const updateRuleSpy = vi.spyOn(api, 'updateAlbumRule').mockResolvedValue({
+      ok: true,
+      rule_id: 7,
+      filter: { storage_id: 1, dir_path: '2025/Tokyo' },
+      recursive: true,
+      added_count: 4,
+      merged_duplicate: false,
+      total_in_album: 14,
+      total_rules: 1,
+    })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    fireEvent.click(await screen.findByText('누적 여행 앨범'))
+
+    // Open in-album linked conditions panel
+    const rulesBtn = await screen.findByRole('button', { name: /연동 조건 \(1\)/ })
+    fireEvent.click(rulesBtn)
+
+    const panel = await screen.findByRole('region', { name: '앨범 연동 조건' })
+    expect(panel).toBeInTheDocument()
+
+    // Click '수정' to open Edit Album Rule modal and toggle recursive
+    fireEvent.click(screen.getByRole('button', { name: '수정' }))
+    const editDialog = await screen.findByRole('dialog', { name: '연동 조건 수정' })
+    expect(editDialog).toBeInTheDocument()
+
+    const recBox = screen.getByLabelText('하위 폴더 포함') as HTMLInputElement
+    expect(recBox.checked).toBe(false)
+    fireEvent.click(recBox)
+    fireEvent.click(screen.getByRole('button', { name: '조건 저장 및 반영' }))
+
+    await waitFor(() =>
+      expect(updateRuleSpy).toHaveBeenCalledWith(42, 7, {
+        filter: { storage_id: 1, dir_path: '2025/Tokyo' },
+        recursive: true,
+      }),
+    )
+  })
 })

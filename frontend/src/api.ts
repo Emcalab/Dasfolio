@@ -381,6 +381,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name, description, media_ids }),
     }),
+  updateAlbumRule: (
+    albumId: number,
+    ruleId: number,
+    payload: { filter?: MediaFilter; recursive?: boolean },
+  ) =>
+    apiFetch<{
+      ok: boolean
+      rule_id: number
+      filter: MediaFilter
+      recursive: boolean
+      added_count: number
+      merged_duplicate: boolean
+      total_in_album: number
+      total_rules: number
+    }>(`/api/albums/${albumId}/rules/${ruleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
   unlinkAlbum: (albumId: number, ruleId: number) =>
     apiFetch<{ ok: boolean }>(`/api/albums/${albumId}/rules/${ruleId}`, { method: 'DELETE' }),
   saveToAlbumFromFilter: (payload: {
@@ -400,6 +418,8 @@ export const api = {
       album_name: string
       added_count: number
       total_in_album: number
+      rules_added?: number
+      total_rules?: number
     }>('/api/albums/save-from-filter', {
       method: 'POST',
       body: JSON.stringify(payload),

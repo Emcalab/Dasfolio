@@ -107,4 +107,33 @@ describe('FolderTreeView', () => {
     expect(onLink).toHaveBeenCalledTimes(1)
     expect(onLink).toHaveBeenCalledWith([{ storage_id: 2, dir_path: '2025/Tokyo' }])
   })
+
+  it('clears checked folder selections when clearSelectionKey increments', () => {
+    const { rerender } = render(
+      <FolderTreeView
+        directories={DIRECTORIES}
+        isLocalClient={true}
+        clearSelectionKey={0}
+        onSelectFolder={vi.fn()}
+        onLink={vi.fn()}
+        onRevealFinder={vi.fn()}
+      />,
+    )
+
+    const tokyoBox = screen.getByLabelText('Tokyo 연동 선택') as HTMLInputElement
+    fireEvent.click(tokyoBox)
+    expect(tokyoBox.checked).toBe(true)
+
+    rerender(
+      <FolderTreeView
+        directories={DIRECTORIES}
+        isLocalClient={true}
+        clearSelectionKey={1}
+        onSelectFolder={vi.fn()}
+        onLink={vi.fn()}
+        onRevealFinder={vi.fn()}
+      />,
+    )
+    expect((screen.getByLabelText('Tokyo 연동 선택') as HTMLInputElement).checked).toBe(false)
+  })
 })

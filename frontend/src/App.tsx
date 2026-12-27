@@ -283,6 +283,18 @@ export default function App() {
   const [saveTargetAlbumId, setSaveTargetAlbumId] = useState<string>('')
   const [savingToAlbum, setSavingToAlbum] = useState(false)
   const [saveAlbumError, setSaveAlbumError] = useState<string | null>(null)
+  const [folderSelectionClearKey, setFolderSelectionClearKey] = useState(0)
+  const [lastAppendAlbumId, setLastAppendAlbumId] = useState<string>('')
+  const [showAlbumRulesPanel, setShowAlbumRulesPanel] = useState(false)
+  const [editingAlbumRule, setEditingAlbumRule] = useState<{
+    albumId: number
+    albumName: string
+    ruleId: number
+    filter: MediaFilter
+    recursive: boolean
+  } | null>(null)
+  const [savingAlbumRule, setSavingAlbumRule] = useState(false)
+  const [editRuleError, setEditRuleError] = useState<string | null>(null)
   const [showSmartFilterModal, setShowSmartFilterModal] = useState(false)
   const [smartFilterName, setSmartFilterName] = useState('')
   const [savingSmartFilter, setSavingSmartFilter] = useState(false)
@@ -894,8 +906,16 @@ export default function App() {
     setSaveAlbumError(null)
     setSaveAlbumName(special?.name ?? suggestAlbumNameFromFilter())
     setSaveAlbumDesc('')
-    setSaveAlbumMode('create')
-    setSaveTargetAlbumId(albums[0] ? String(albums[0].id) : '')
+    const rememberedAlbum = lastAppendAlbumId
+      ? albums.find((a) => String(a.id) === lastAppendAlbumId)
+      : undefined
+    if (rememberedAlbum) {
+      setSaveAlbumMode('append')
+      setSaveTargetAlbumId(String(rememberedAlbum.id))
+    } else {
+      setSaveAlbumMode('create')
+      setSaveTargetAlbumId(albums[0] ? String(albums[0].id) : '')
+    }
     setShowSaveAlbumModal(true)
   }
 
@@ -911,6 +931,7 @@ export default function App() {
     setSavingToAlbum(true)
     setSaveAlbumError(null)
     try {
+      const hasFolderScope = linkedFolders.length > 0 || albumFilter.dir_path != null
       const res = await api.saveToAlbumFromFilter({
         mode: saveAlbumMode,
         album_id: saveAlbumMode === 'append' ? Number(saveTargetAlbumId) : null,
@@ -918,19 +939,26 @@ export default function App() {
         description: saveAlbumMode === 'create' ? saveAlbumDesc.trim() : '',
         filter: saveAlbumSource === 'filter' ? albumFilter : undefined,
         auto_add: autoAdd,
-        recursive: autoAdd && includeChildren,
+        recursive: hasFolderScope ? includeChildren : false,
         folders: linkedFolders,
         media_ids: saveAlbumSource === 'selection' ? Array.from(selectedIds) : null,
       })
       setShowSaveAlbumModal(false)
       setSaveAlbumName('')
       setSaveAlbumDesc('')
+      if (saveAlbumMode === 'append' || linkedFolders.length > 0) {
+        setLastAppendAlbumId(String(res.album_id))
+      }
+      if (linkedFolders.length > 0) {
+        setFolderSelectionClearKey((k) => k + 1)
+      }
       if (saveAlbumSource === 'selection') setSelectedIds(new Set())
       notify(
-        autoAdd ? `'${res.album_name}' 자동 추가 설정 완료 · 지금 ${res.added_count}개 추가` :
-        saveAlbumMode === 'create'
-          ? `'${res.album_name}' 앨범을 만들고 ${res.total_in_album.toLocaleString()}장을 저장했습니다.`
-          : `'${res.album_name}' 앨범에 ${res.added_count.toLocaleString()}장을 추가했습니다. (총 ${res.total_in_album.toLocaleString()}장)`,
+        autoAdd
+          ? `'${res.album_name}' 자동 추가 조건 누적 완료 (총 조건 ${res.total_rules ?? 1}개 · 새 사진 +${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장)`
+          : saveAlbumMode === 'create'
+            ? `'${res.album_name}' 앨범을 만들고 ${res.total_in_album.toLocaleString()}장을 저장했습니다.`
+            : `'${res.album_name}' 앨범에 ${res.added_count.toLocaleString()}장을 누적 추가했습니다. (총 ${res.total_in_album.toLocaleString()}장)`,
       )
       const alb = await api.listAlbums()
       setAlbums(alb.albums)
@@ -941,6 +969,36 @@ export default function App() {
       notify(msg)
     } finally {
       setSavingToAlbum(false)
+    }
+  }
+
+  async function handleSaveEditedAlbumRule() {
+    if (!editingAlbumRule) return
+    setSavingAlbumRule(true)
+    setEditRuleError(null)
+    try {
+      const res = await api.updateAlbumRule(editingAlbumRule.albumId, editingAlbumRule.ruleId, {
+        filter: editingAlbumRule.filter,
+        recursive: editingAlbumRule.recursive,
+      })
+      setEditingAlbumRule(null)
+      notify(
+        res.merged_duplicate
+          ? `'${editingAlbumRule.albumName}' 중복 조건을 정리했습니다. (총 ${res.total_in_album.toLocaleString()}장)`
+          : `'${editingAlbumRule.albumName}' 연동 조건을 수정했습니다. (+${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장)`,
+      )
+      const alb = await api.listAlbums()
+      setAlbums(alb.albums)
+      if (tab === 'timeline' && filter.album_id === editingAlbumRule.albumId) {
+        void loadMedia(true)
+      }
+      loadMetaState()
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '연동 조건 수정 실패'
+      setEditRuleError(msg)
+      notify(msg)
+    } finally {
+      setSavingAlbumRule(false)
     }
   }
 
@@ -2143,6 +2201,24 @@ export default function App() {
                           </button>
                         </div>
                       )}
+                      {(() => {
+                        const activeAlbum = albums.find((a) => a.id === filter.album_id)
+                        const ruleCount = activeAlbum?.rules?.length ?? 0
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setShowAlbumRulesPanel((v) => !v)}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition ${
+                              showAlbumRulesPanel || ruleCount > 0
+                                ? 'bg-[#0A84FF]/15 border-[#0A84FF]/35 text-[#64B5FF] hover:bg-[#0A84FF]/25'
+                                : 'bg-white/[0.06] border-white/[0.08] text-[#AEAEB2] hover:text-white'
+                            }`}
+                          >
+                            <Layers className="w-3 h-3" />
+                            연동 조건{ruleCount > 0 ? ` (${ruleCount})` : ''}
+                          </button>
+                        )
+                      })()}
                     </>
                   )}
                   {filter.person_id != null && (
@@ -2276,6 +2352,160 @@ export default function App() {
                   )}
                 </div>
               ) : null}
+
+              {/* In-Album Linked Conditions Panel */}
+              {filter.album_id != null && showAlbumRulesPanel && (() => {
+                const activeAlbum = albums.find((a) => a.id === filter.album_id)
+                if (!activeAlbum) return null
+                const rules = activeAlbum.rules || []
+                return (
+                  <div
+                    role="region"
+                    aria-label="앨범 연동 조건"
+                    className="rounded-xl border border-[#0A84FF]/25 bg-[#161820] px-3.5 py-3 space-y-2.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Layers className="w-3.5 h-3.5 text-[#64B5FF]" />
+                        <span className="font-semibold text-[#F5F5F7]">
+                          ‘{activeAlbum.name}’ 연동 · 자동 추가 조건 ({rules.length}개)
+                        </span>
+                        <span className="text-[11px] text-[#98989D]">
+                          기존 사진과 조건은 누적 유지됩니다
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLastAppendAlbumId(String(activeAlbum.id))
+                            setTab('directories')
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-white text-[11px] font-medium transition"
+                        >
+                          <Plus className="w-3 h-3" />
+                          폴더 더 추가
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowAlbumRulesPanel(false)}
+                          aria-label="연동 조건 패널 닫기"
+                          className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-white"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {rules.length === 0 ? (
+                      <div className="text-[11px] text-[#98989D] py-1">
+                        아직 자동 추가 조건이 없습니다. 우측 <strong>「폴더 더 추가」</strong>를 눌러 폴더를 연결하거나, 필터 검색 후 「앨범에 저장」으로 조건을 누적할 수 있습니다.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {rules.map((rule) => {
+                          const chips = describeFilterChips(rule.filter)
+                          const hasDir = rule.filter.dir_path != null
+                          return (
+                            <div
+                              key={rule.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#111115] border border-white/[0.07] px-3 py-2"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                {chips.length > 0 ? (
+                                  chips.map((c, idx) => (
+                                    <span
+                                      key={`${rule.id}-${idx}`}
+                                      className={`px-2 py-0.5 rounded text-[11px] font-medium ${c.className}`}
+                                    >
+                                      {c.label}
+                                    </span>
+                                  ))
+                                ) : (
+                                  <span className="text-[#AEAEB2]">조건 #{rule.id}</span>
+                                )}
+                                {hasDir && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        const res = await api.updateAlbumRule(activeAlbum.id, rule.id, {
+                                          recursive: !rule.recursive,
+                                        })
+                                        notify(
+                                          `하위 폴더 포함을 ${!rule.recursive ? '켰습니다' : '껐습니다'} (+${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장)`,
+                                        )
+                                        const alb = await api.listAlbums()
+                                        setAlbums(alb.albums)
+                                        void loadMedia(true)
+                                      } catch (e) {
+                                        notify(e instanceof Error ? e.message : '조건 변경 실패')
+                                      }
+                                    }}
+                                    className={`px-2 py-0.5 rounded text-[10.5px] border transition ${
+                                      rule.recursive
+                                        ? 'bg-[#30D158]/15 border-[#30D158]/35 text-[#30D158]'
+                                        : 'bg-white/[0.05] border-white/[0.1] text-[#98989D] hover:text-white'
+                                    }`}
+                                    title="클릭하여 하위 폴더 포함 여부 전환"
+                                  >
+                                    {rule.recursive ? '하위 폴더 포함 ✓' : '현재 폴더만'}
+                                  </button>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditRuleError(null)
+                                    if (directories.length === 0) {
+                                      api.getDirectories().then((d) => setDirectories(d.directories)).catch(() => {})
+                                    }
+                                    setEditingAlbumRule({
+                                      albumId: activeAlbum.id,
+                                      albumName: activeAlbum.name,
+                                      ruleId: rule.id,
+                                      filter: { ...rule.filter },
+                                      recursive: Boolean(rule.recursive),
+                                    })
+                                  }}
+                                  className="px-2 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-[#64B5FF] text-[11px] font-medium transition"
+                                >
+                                  수정
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const ok = await confirmAction({
+                                      title: '자동 추가 중단',
+                                      message: '이 조건의 자동 추가를 중단할까요?\n이미 앨범에 담긴 사진은 유지됩니다.',
+                                      confirmLabel: '연동 해제',
+                                      destructive: true,
+                                    })
+                                    if (!ok) return
+                                    try {
+                                      await api.unlinkAlbum(activeAlbum.id, rule.id)
+                                      const alb = await api.listAlbums()
+                                      setAlbums(alb.albums)
+                                      notify('연동 조건을 해제했습니다. (기존 사진 유지)')
+                                    } catch {
+                                      notify('연동을 해제하지 못했습니다.')
+                                    }
+                                  }}
+                                  className="px-2 py-1 rounded-md bg-white/[0.05] hover:bg-[#FF453A]/20 text-[#FF6961] text-[11px] transition"
+                                >
+                                  연동 해제
+                                </button>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
+              })()}
 
               {/* Active Year / Month Bar */}
               {filter.year != null && (
@@ -2759,6 +2989,7 @@ export default function App() {
               <FolderTreeView
                 directories={visibleDirs}
                 isLocalClient={isLocalClient}
+                clearSelectionKey={folderSelectionClearKey}
                 onLink={folders => openSaveToAlbumModal('filter', {
                   folders, filter: { stack_pairs: false },
                   name: folders[0].dir_path.split('/').pop() || storages.find(s => s.id === folders[0].storage_id)?.name || '',
@@ -3187,7 +3418,14 @@ export default function App() {
                     </div>
                     <div className="flex items-start justify-between gap-2 px-0.5">
                       <div className="min-w-0">
-                        <div className="font-medium text-[13px] text-[#F5F5F7] truncate">
+                        <div
+                          onClick={() => {
+                            setAlbumInnerView('all')
+                            setFilter({ album_id: a.id, stack_pairs: true })
+                            setTab('timeline')
+                          }}
+                          className="font-medium text-[13px] text-[#F5F5F7] hover:text-[#0A84FF] truncate cursor-pointer"
+                        >
                           {a.name}
                         </div>
                         <div className="text-[11px] text-[#636366] tabular-nums">
@@ -3200,7 +3438,23 @@ export default function App() {
                               <div key={rule.id} className="mt-2 break-all text-[#AEAEB2]">
                                 {describeFilterChips(rule.filter).map(c => c.label).join(' · ') || '필터'}
                                 {rule.recursive && ' (하위 포함)'}
-                                <button className="ml-1 text-[#FF6961]" onClick={async () => {
+                                <button
+                                  type="button"
+                                  className="ml-1.5 text-[#64B5FF] hover:underline"
+                                  onClick={() => {
+                                    setEditRuleError(null)
+                                    setEditingAlbumRule({
+                                      albumId: a.id,
+                                      albumName: a.name,
+                                      ruleId: rule.id,
+                                      filter: { ...rule.filter },
+                                      recursive: Boolean(rule.recursive),
+                                    })
+                                  }}
+                                >
+                                  수정
+                                </button>
+                                <button className="ml-1.5 text-[#FF6961] hover:underline" onClick={async () => {
                                   const ok = await confirmAction({
                                     title: '자동 추가 중단',
                                     message: '이 조건의 자동 추가를 중단할까요?\n기존 사진은 유지됩니다.',
@@ -3593,22 +3847,23 @@ export default function App() {
             <div className="p-5 space-y-4 text-xs">
               {saveAlbumSource === 'filter' && !albumFilter.album_id && (
                 <div className="rounded-xl bg-[#111113] p-3 space-y-2">
-                  <label className="flex items-center gap-2 text-[#64B5FF]">
-                    <input type="checkbox" checked={autoAdd} disabled={!!linkedFolders.length}
+                  <label className="flex items-center gap-2 text-[#64B5FF] cursor-pointer">
+                    <input type="checkbox" checked={autoAdd}
                       onChange={e => setAutoAdd(e.target.checked)} />조건에 맞는 사진 자동 추가
                   </label>
-                  {autoAdd && <>
-                    <div className="max-h-24 overflow-y-auto text-[#AEAEB2] break-all">
-                      {(linkedFolders.length ? linkedFolders : [albumFilter]).map((f,i) =>
-                        <div key={i}>{describeFilterChips(f).map(c => c.label).join(' · ')}</div>)}
-                    </div>
-                    {(linkedFolders.length > 0 || albumFilter.dir_path != null) &&
-                      <label className="flex items-center gap-2">
-                        <input type="checkbox" checked={includeChildren} onChange={e => setIncludeChildren(e.target.checked)} />
-                        하위 폴더 포함
-                      </label>}
-                    <p className="text-[#98989D] leading-relaxed">기존 사진은 유지하며 직접 뺀 사진은 다시 추가하지 않습니다. 새 파일 확인 주기는 설정에서 변경할 수 있습니다.</p>
-                  </>}
+                  <div className="max-h-24 overflow-y-auto text-[#AEAEB2] break-all space-y-0.5">
+                    {(linkedFolders.length ? linkedFolders : [albumFilter]).map((f,i) =>
+                      <div key={i}>• {describeFilterChips(f).map(c => c.label).join(' · ') || '현재 조건'}</div>)}
+                  </div>
+                  {(linkedFolders.length > 0 || albumFilter.dir_path != null) && (
+                    <label className="flex items-center gap-2 cursor-pointer text-[#E5E5EA]">
+                      <input type="checkbox" checked={includeChildren} onChange={e => setIncludeChildren(e.target.checked)} />
+                      하위 폴더 포함
+                    </label>
+                  )}
+                  <p className="text-[#98989D] leading-relaxed">
+                    기존 사진과 연동 조건은 덮어쓰지 않고 그대로 누적 유지됩니다.
+                  </p>
                 </div>
               )}
               {/* 2-way mode switcher */}
@@ -3666,6 +3921,33 @@ export default function App() {
                       placeholder="예: 2025 오키나와 여행"
                       className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
                     />
+                    {(() => {
+                      const dup = saveAlbumName.trim()
+                        ? albums.find(
+                            (a) =>
+                              a.name.trim().toLowerCase() === saveAlbumName.trim().toLowerCase(),
+                          )
+                        : undefined
+                      if (!dup) return null
+                      return (
+                        <div className="rounded-lg bg-[#FF9F0A]/12 border border-[#FF9F0A]/35 px-3 py-2 text-[11px] text-[#FFD60A] space-y-1.5">
+                          <div>
+                            이미 <strong>‘{dup.name}’</strong> 앨범({dup.item_count.toLocaleString()}장)이 있습니다. 새로 만들면 같은 이름의 앨범이 하나 더 생깁니다.
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSaveAlbumMode('append')
+                              setSaveTargetAlbumId(String(dup.id))
+                              setSaveAlbumError(null)
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-white font-medium text-[11px]"
+                          >
+                            기존 ‘{dup.name}’ 앨범에 누적 추가하기
+                          </button>
+                        </div>
+                      )
+                    })()}
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-[#98989D] font-medium block">설명 (선택)</label>
@@ -3699,12 +3981,31 @@ export default function App() {
                         >
                           <span className="font-medium truncate">{a.name}</span>
                           <span className="text-[11px] text-[#98989D] tabular-nums shrink-0">
-                            {a.item_count.toLocaleString()}장
+                            {a.item_count.toLocaleString()}장{a.rules?.length ? ` · 조건 ${a.rules.length}` : ''}
                           </span>
                         </button>
                       )
                     })}
                   </div>
+                  {(() => {
+                    const targetAlb = albums.find((a) => String(a.id) === saveTargetAlbumId)
+                    if (!targetAlb?.rules?.length) return null
+                    return (
+                      <div className="rounded-lg bg-[#141417] border border-white/[0.07] p-2.5 space-y-1 text-[11px]">
+                        <div className="text-[#64B5FF] font-medium">
+                          현재 ‘{targetAlb.name}’에 누적된 조건 ({targetAlb.rules.length}개 · 유지됨)
+                        </div>
+                        <div className="max-h-20 overflow-y-auto space-y-0.5 text-[#98989D]">
+                          {targetAlb.rules.map((r) => (
+                            <div key={r.id} className="truncate">
+                              • {describeFilterChips(r.filter).map((c) => c.label).join(' · ') || '필터'}
+                              {r.recursive ? ' (하위 포함)' : ''}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )
+                  })()}
                 </div>
               )}
 
@@ -3804,6 +4105,222 @@ export default function App() {
               >
                 {creatingAlbum && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 앨범 생성
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editingAlbumRule && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-label="연동 조건 수정"
+            className="w-full max-w-md max-h-[90vh] rounded-2xl border border-white/[0.12] bg-[#1B1B1F] shadow-2xl overflow-y-auto"
+          >
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-[#F5F5F7]">연동 조건 수정</h2>
+                <p className="text-[11px] text-[#98989D] mt-0.5">
+                  ‘{editingAlbumRule.albumName}’ 앨범의 자동 추가 조건을 수정합니다. 기존 사진은 유지됩니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingAlbumRule(null)}
+                className="p-1 rounded-md hover:bg-white/[0.08] text-[#98989D] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5 text-xs">
+              {storages.length > 0 && (
+                <div className="space-y-1.5">
+                  <label className="text-[#98989D] font-medium block">DAS 스토리지</label>
+                  <select
+                    value={editingAlbumRule.filter.storage_id ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value ? Number(e.target.value) : undefined
+                      setEditingAlbumRule((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              filter: {
+                                ...prev.filter,
+                                storage_id: val,
+                                dir_path: val == null ? undefined : (prev.filter.dir_path ?? ''),
+                              },
+                            }
+                          : null,
+                      )
+                    }}
+                    className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7]"
+                  >
+                    <option value="">전체 스토리지</option>
+                    {storages.map((st) => (
+                      <option key={st.id} value={st.id}>
+                        {st.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {editingAlbumRule.filter.storage_id != null && (
+                <div className="space-y-1.5">
+                  <label className="text-[#98989D] font-medium block">폴더 경로 (스토리지 기준 상대 경로)</label>
+                  <input
+                    value={editingAlbumRule.filter.dir_path ?? ''}
+                    onChange={(e) =>
+                      setEditingAlbumRule((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              filter: { ...prev.filter, dir_path: e.target.value },
+                            }
+                          : null,
+                      )
+                    }
+                    placeholder="비워두면 스토리지 최상단 전체"
+                    className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 font-mono text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                  />
+                  {directories.filter((d) => d.storage_id === editingAlbumRule.filter.storage_id).length > 0 && (
+                    <select
+                      value=""
+                      onChange={(e) => {
+                        if (e.target.value === '__NONE__') return
+                        setEditingAlbumRule((prev) =>
+                          prev
+                            ? { ...prev, filter: { ...prev.filter, dir_path: e.target.value } }
+                            : null,
+                        )
+                      }}
+                      className="w-full rounded-lg bg-[#141417] border border-white/[0.08] px-2.5 py-1.5 text-[11px] text-[#AEAEB2]"
+                    >
+                      <option value="__NONE__">인덱싱된 폴더에서 빠른 선택...</option>
+                      {directories
+                        .filter((d) => d.storage_id === editingAlbumRule.filter.storage_id)
+                        .slice(0, 100)
+                        .map((d) => (
+                          <option key={`${d.storage_id}:${d.dir_path}`} value={d.dir_path}>
+                            /{d.dir_path || '루트'} ({d.item_count}장)
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                  <label className="flex items-center gap-2 pt-1 text-[#E5E5EA] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editingAlbumRule.recursive}
+                      onChange={(e) =>
+                        setEditingAlbumRule((prev) =>
+                          prev ? { ...prev, recursive: e.target.checked } : null,
+                        )
+                      }
+                    />
+                    하위 폴더 포함
+                  </label>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label className="text-[#98989D] font-medium block">검색어 / #태그 (선택)</label>
+                <input
+                  value={editingAlbumRule.filter.q ?? ''}
+                  onChange={(e) =>
+                    setEditingAlbumRule((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            filter: {
+                              ...prev.filter,
+                              q: e.target.value.trim() ? e.target.value : undefined,
+                            },
+                          }
+                        : null,
+                    )
+                  }
+                  placeholder="예: #스냅사진, 오키나와"
+                  className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-[#98989D] font-medium block">미디어 유형</label>
+                  <select
+                    value={editingAlbumRule.filter.media_type ?? ''}
+                    onChange={(e) =>
+                      setEditingAlbumRule((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              filter: {
+                                ...prev.filter,
+                                media_type: e.target.value || undefined,
+                              },
+                            }
+                          : null,
+                      )
+                    }
+                    className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-2.5 py-2 text-[#F5F5F7]"
+                  >
+                    <option value="">전체</option>
+                    <option value="photo">사진</option>
+                    <option value="raw">RAW</option>
+                    <option value="video">동영상</option>
+                    <option value="photo,raw">사진 · RAW</option>
+                  </select>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-[#98989D] font-medium block">즐겨찾기 조건</label>
+                  <label className="flex items-center gap-2 pt-2 text-[#E5E5EA] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editingAlbumRule.filter.favorite === true}
+                      onChange={(e) =>
+                        setEditingAlbumRule((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                filter: {
+                                  ...prev.filter,
+                                  favorite: e.target.checked ? true : undefined,
+                                },
+                              }
+                            : null,
+                        )
+                      }
+                    />
+                    즐겨찾기만 포함
+                  </label>
+                </div>
+              </div>
+
+              {editRuleError && (
+                <div className="rounded-lg bg-[#FF453A]/12 border border-[#FF453A]/35 px-3 py-2 text-[11px] text-[#FF6961]">
+                  {editRuleError}
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#161619] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingAlbumRule(null)}
+                className="px-3.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA] text-xs font-medium"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={savingAlbumRule}
+                onClick={handleSaveEditedAlbumRule}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 text-white text-xs font-medium"
+              >
+                {savingAlbumRule && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                조건 저장 및 반영
               </button>
             </div>
           </div>
