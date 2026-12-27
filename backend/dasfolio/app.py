@@ -71,6 +71,7 @@ from .album_rules import (
     add_rules,
     match_sql,
     select_dashboard_featured_rows,
+    update_rule,
 )
 from .storage_coord import StorageOperationCoordinator, StorageQuiescingError, parse_http_range
 from .volumes import (
@@ -318,6 +319,11 @@ class AlbumItemsReq(BaseModel):
 class AlbumFolder(BaseModel):
     storage_id: int
     dir_path: str
+
+
+class AlbumRuleUpdateReq(BaseModel):
+    filter: dict[str, Any] | None = None
+    recursive: bool | None = None
 
 
 class AlbumSaveFromFilterReq(BaseModel):
@@ -2734,6 +2740,24 @@ def create_app(
                     })
         return {"albums": list(albums.values())}
 
+    @app.patch("/api/albums/{album_id}/rules/{rule_id}", dependencies=[Depends(require_access)])
+    def edit_album_rule(album_id: int, rule_id: int, req: AlbumRuleUpdateReq) -> dict[str, Any]:
+        now = utcnow_iso()
+        with state.db.write() as conn:
+            result = update_rule(conn, album_id, rule_id, req.filter, req.recursive, now)
+            total_in_album = int(
+                conn.execute("SELECT COUNT(*) FROM album_items WHERE album_id = ?", (album_id,)).fetchone()[0]
+            )
+            total_rules = int(
+                conn.execute("SELECT COUNT(*) FROM album_rules WHERE album_id = ?", (album_id,)).fetchone()[0]
+            )
+        return {
+            "ok": True,
+            **result,
+            "total_in_album": total_in_album,
+            "total_rules": total_rules,
+        }
+
     @app.delete("/api/albums/{album_id}/rules/{rule_id}", dependencies=[Depends(require_access)])
     def unlink_album(album_id: int, rule_id: int):
         with state.db.write() as conn:
@@ -2789,6 +2813,11 @@ def create_app(
                     "SELECT COUNT(*) FROM album_items WHERE album_id = ?", (aid,)
                 ).fetchone()[0]
             )
+            before_rules = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM album_rules WHERE album_id = ?", (aid,)
+                ).fetchone()[0]
+            )
 
             if req.auto_add:
                 if req.media_ids is not None:
@@ -2796,7 +2825,16 @@ def create_app(
                 filters = [{**req.filter, **folder.model_dump()} for folder in req.folders] or [req.filter]
                 add_rules(conn, aid, filters, req.recursive, now)
             elif req.folders:
-                raise HTTPException(422, "여러 폴더는 자동 추가로 연결해 주세요.")
+                for folder in req.folders:
+                    folder_filter = {**req.filter, **folder.model_dump()}
+                    where_sql, params = match_sql(folder_filter, req.recursive)
+                    conn.execute(
+                        f"""
+                        INSERT OR IGNORE INTO album_items (album_id, media_id, added_at)
+                        SELECT ?, m.id, ? FROM media_items m WHERE {where_sql}
+                        """,
+                        (aid, now, *params),
+                    )
             elif req.media_ids is not None:
                 if req.media_ids:
                     conn.executemany(
@@ -2818,6 +2856,11 @@ def create_app(
                     "SELECT COUNT(*) FROM album_items WHERE album_id = ?", (aid,)
                 ).fetchone()[0]
             )
+            after_rules = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM album_rules WHERE album_id = ?", (aid,)
+                ).fetchone()[0]
+            )
 
         return {
             "ok": True,
@@ -2825,6 +2868,8 @@ def create_app(
             "album_name": album_name,
             "added_count": max(0, after_cnt - before_cnt),
             "total_in_album": after_cnt,
+            "rules_added": max(0, after_rules - before_rules),
+            "total_rules": after_rules,
         }
 
     @app.patch("/api/albums/{album_id}", dependencies=[Depends(require_access)])

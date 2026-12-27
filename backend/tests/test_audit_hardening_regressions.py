@@ -377,3 +377,111 @@ def test_sha_backfill_pause_resume_and_offline_not_running(
         r_resume = client.post("/api/mobile-backup/sha-backfill/resume")
         assert r_resume.status_code == 200
         assert r_resume.json()["sha_backfill"]["paused"] is False
+
+
+def test_cumulative_folder_append_and_album_rule_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _setup_app(tmp_path, monkeypatch)
+    das = tmp_path / "das"
+    _make_jpeg(das / "TripA" / "a1.jpg", (255, 0, 0))
+    _make_jpeg(das / "TripB" / "b1.jpg", (0, 255, 0))
+    _make_jpeg(das / "TripB" / "Sub" / "b2.jpg", (0, 200, 100))
+    _make_jpeg(das / "TripC" / "c1.jpg", (0, 0, 255))
+    _make_jpeg(das / "TripC" / "Nested" / "c2.jpg", (100, 0, 255))
+
+    with TestClient(app) as client:
+        sid = client.post(
+            "/api/storages",
+            json={"name": "AlbumDAS", "root_abs_path": str(das), "thumb_location": "local", "start_scan_now": False},
+        ).json()["id"]
+        now = utcnow_iso()
+        with state.db.write() as conn:
+            for mid, rel, dp, fn in [
+                (1, "TripA/a1.jpg", "TripA", "a1.jpg"),
+                (2, "TripB/b1.jpg", "TripB", "b1.jpg"),
+                (3, "TripB/Sub/b2.jpg", "TripB/Sub", "b2.jpg"),
+                (4, "TripC/c1.jpg", "TripC", "c1.jpg"),
+                (5, "TripC/Nested/c2.jpg", "TripC/Nested", "c2.jpg"),
+            ]:
+                conn.execute(
+                    """
+                    INSERT INTO media_items (
+                        id, storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                        file_size, mtime_ns, index_stage, is_missing, hidden, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, '.jpg', 'photo', 100, 1, 'geocoded', 0, 0, ?, ?)
+                    """,
+                    (mid, sid, rel, dp, fn, fn.removesuffix(".jpg"), now, now),
+                )
+
+        # 1. Create album linked to TripA
+        r1 = client.post(
+            "/api/albums/save-from-filter",
+            json={
+                "mode": "create",
+                "name": "여행 모음",
+                "auto_add": True,
+                "recursive": True,
+                "folders": [{"storage_id": sid, "dir_path": "TripA"}],
+            },
+        )
+        assert r1.status_code == 200, r1.text
+        aid = r1.json()["album_id"]
+        assert r1.json()["total_in_album"] == 1
+        assert r1.json()["total_rules"] == 1
+
+        # 2. Append TripB (non-recursive first) -> strictly accumulates (TripA + TripB/b1)
+        r2 = client.post(
+            "/api/albums/save-from-filter",
+            json={
+                "mode": "append",
+                "album_id": aid,
+                "auto_add": True,
+                "recursive": False,
+                "folders": [{"storage_id": sid, "dir_path": "TripB"}],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["added_count"] == 1
+        assert r2.json()["total_in_album"] == 2
+        assert r2.json()["total_rules"] == 2
+
+        # 3. Edit TripB rule to recursive=True via PATCH -> immediately pulls TripB/Sub/b2.jpg without losing TripA
+        albums = client.get("/api/albums").json()["albums"]
+        alb = next(a for a in albums if a["id"] == aid)
+        assert len(alb["rules"]) == 2
+        trip_b_rule = next(r for r in alb["rules"] if r["filter"].get("dir_path") == "TripB")
+        r_edit = client.patch(
+            f"/api/albums/{aid}/rules/{trip_b_rule['id']}",
+            json={"recursive": True},
+        )
+        assert r_edit.status_code == 200, r_edit.text
+        assert r_edit.json()["recursive"] is True
+        assert r_edit.json()["added_count"] == 1
+        assert r_edit.json()["total_in_album"] == 3
+
+        # 4. Append TripC with auto_add=False & recursive=True (one-shot multi-folder append) -> accumulates C + Nested!
+        r3 = client.post(
+            "/api/albums/save-from-filter",
+            json={
+                "mode": "append",
+                "album_id": aid,
+                "auto_add": False,
+                "recursive": True,
+                "folders": [{"storage_id": sid, "dir_path": "TripC"}],
+            },
+        )
+        assert r3.status_code == 200, r3.text
+        assert r3.json()["added_count"] == 2
+        assert r3.json()["total_in_album"] == 5
+
+        # 5. Editing TripB rule to match TripA rule cleanly merges duplicates (no 500 IntegrityError)
+        r_dup = client.patch(
+            f"/api/albums/{aid}/rules/{trip_b_rule['id']}",
+            json={"filter": {"storage_id": sid, "dir_path": "TripA"}, "recursive": True},
+        )
+        assert r_dup.status_code == 200, r_dup.text
+        assert r_dup.json()["merged_duplicate"] is True
+        assert r_dup.json()["total_rules"] == 1
+        assert r_dup.json()["total_in_album"] == 5
+

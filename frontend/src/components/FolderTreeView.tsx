@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, Folder, FolderOpen, HardDrive } from 'lucide-react'
 import { formatBytes } from '../api'
 import type { DirectoryEntry } from '../types'
@@ -113,6 +113,7 @@ function collectExpandableKeys(nodes: FolderNode[], out: string[] = []): string[
 interface Props {
   directories: DirectoryEntry[]
   isLocalClient: boolean
+  clearSelectionKey?: number
   onLink: (folders: { storage_id: number; dir_path: string }[]) => void
   onSelectFolder: (storageId: number, dirPath: string) => void
   onRevealFinder: (storageId: number, dirPath: string) => void
@@ -121,11 +122,15 @@ interface Props {
 export function FolderTreeView({
   directories,
   isLocalClient,
+  clearSelectionKey,
   onSelectFolder,
   onLink,
   onRevealFinder,
 }: Props) {
   const [picked, setPicked] = useState<Record<string, { storage_id: number; dir_path: string }>>({})
+  useEffect(() => {
+    if (clearSelectionKey) setPicked({})
+  }, [clearSelectionKey])
   const roots = useMemo(() => buildStorageFolderTrees(directories), [directories])
   const allBranchKeys = useMemo(() => collectExpandableKeys(roots), [roots])
   // Default expanded: store only collapsed keys so every branch starts expanded automatically
@@ -240,7 +245,7 @@ export function FolderTreeView({
         <button disabled={!Object.keys(picked).length}
           onClick={() => onLink(Object.values(picked))}
           className="rounded-lg bg-[#0A84FF] text-white px-3 py-2 disabled:opacity-45">
-          선택한 폴더 앨범 연동 ({Object.keys(picked).length})
+          선택한 폴더 앨범에 추가 · 연동 ({Object.keys(picked).length})
         </button>
         {Object.keys(picked).length > 0 && <button onClick={() => setPicked({})}>선택 해제</button>}
       </div>
