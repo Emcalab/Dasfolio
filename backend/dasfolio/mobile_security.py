@@ -975,11 +975,13 @@ class MobileSecurityStore:
             ).fetchone()
             if not d or d["revoked_at"] is not None:
                 raise AuthError("DEVICE_REVOKED", "연결이 해제된 기기입니다.", 401)
-            new_tid, raw_token, expires_at = self._issue_token_unlocked(conn, device.device_id, now)
-            conn.execute(
-                "UPDATE mobile_tokens SET revoked_at = ? WHERE token_id = ?",
+            cur = conn.execute(
+                "UPDATE mobile_tokens SET revoked_at = ? WHERE token_id = ? AND revoked_at IS NULL",
                 (now.isoformat(), device.token_id),
             )
+            if cur.rowcount != 1:
+                raise AuthError("TOKEN_REVOKED", "이미 교체되었거나 만료된 토큰입니다.", 401)
+            new_tid, raw_token, expires_at = self._issue_token_unlocked(conn, device.device_id, now)
             self._log_event(conn, "token_rotated", device_id=device.device_id)
         return {
             "token": raw_token,

@@ -108,10 +108,12 @@ def test_safe_eject_and_prepare_shutdown_and_atomic_restore(
         )
         assert st.status_code == 200
 
-        # Safe eject (pause only)
+        # Safe eject (pause only: quiesced but disk not ejected yet)
         ej = client.post("/api/indexer/safe-eject", json={"eject_volumes": False}).json()
         assert ej["quiesced"] is True
-        assert ej["safe_to_unplug"] is True
+        assert ej["tasks_quiesced"] is True
+        assert ej["volumes_ejected"] is False
+        assert ej["safe_to_unplug"] is False
 
         # Safe eject (eject_volumes=True on internal tmp_path skips internal disk safely)
         ej2 = client.post("/api/indexer/safe-eject", json={"eject_volumes": True}).json()

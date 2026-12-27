@@ -207,7 +207,9 @@ export function MapPlacesView({ onOpenDetail, onJumpWithFilter }: Props) {
   const mapRef = useRef<maplibregl.Map | null>(null)
   const markersRef = useRef<maplibregl.Marker[]>([])
   const initialFittedRef = useRef(false)
+  const basemapInitializedRef = useRef(false)
   const fetchTimerRef = useRef<number | null>(null)
+  const scheduleFetchRef = useRef<() => void>(() => {})
 
   const [markerMode, setMarkerMode] = useState<MapMarkerMode>(() => {
     try {
@@ -282,10 +284,15 @@ export function MapPlacesView({ onOpenDetail, onJumpWithFilter }: Props) {
         if (zoom >= 2.6) {
           const b = map.getBounds()
           if (b) {
+            const rawEast = b.getEast()
+            const rawWest = b.getWest()
             north = Math.min(90, b.getNorth() + 0.5)
             south = Math.max(-90, b.getSouth() - 0.5)
-            east = Math.max(-180, Math.min(180, b.getEast()))
-            west = Math.max(-180, Math.min(180, b.getWest()))
+            if (rawEast - rawWest < 350) {
+              const wrapLon = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180
+              east = wrapLon(rawEast)
+              west = wrapLon(rawWest)
+            }
           }
         }
       }
@@ -320,6 +327,10 @@ export function MapPlacesView({ onOpenDetail, onJumpWithFilter }: Props) {
       void fetchClusters({ useViewport: true })
     }, 160)
   }, [fetchClusters])
+
+  useEffect(() => {
+    scheduleFetchRef.current = scheduleClusterFetch
+  }, [scheduleClusterFetch])
 
   // Load cluster photos into right drawer
   const loadClusterMedia = useCallback(
@@ -446,23 +457,32 @@ export function MapPlacesView({ onOpenDetail, onJumpWithFilter }: Props) {
 
     map.on('moveend', () => {
       setCurrentZoom(map.getZoom())
-      scheduleClusterFetch()
+      scheduleFetchRef.current()
     })
 
     return () => {
+      if (fetchTimerRef.current != null) {
+        window.clearTimeout(fetchTimerRef.current)
+        fetchTimerRef.current = null
+      }
       markersRef.current.forEach((m) => m.remove())
       markersRef.current = []
       map.remove()
       mapRef.current = null
+      basemapInitializedRef.current = false
       setMapReady(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapFallbackMode])
 
-  // Switch basemap style dynamically
+  // Switch basemap style dynamically (skip redundant initial mount setStyle)
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
+    if (!basemapInitializedRef.current) {
+      basemapInitializedRef.current = true
+      return
+    }
     setTileError(false)
     map.setStyle(STYLE_URLS[basemapStyle])
     // style.load event will re-apply globe projection and re-trigger heatmap layer sync
@@ -633,6 +653,9 @@ export function MapPlacesView({ onOpenDetail, onJumpWithFilter }: Props) {
       syncLayersAndMarkers()
     } else {
       map.once('style.load', syncLayersAndMarkers)
+    }
+    return () => {
+      map.off('style.load', syncLayersAndMarkers)
     }
   }, [payload, markerMode, selectedCluster?.id, mapReady, basemapStyle, handleSelectCluster])
 

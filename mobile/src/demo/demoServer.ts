@@ -221,10 +221,14 @@ export function handleDemoRequest<T>(path: string, init: RequestInit = {}): T {
       preset: 'owner',
       scopes: [
         'library:read',
+        'preview:read',
+        'video:stream',
+        'ai:search',
         'search:folders',
         'curate:write',
         'people:read',
-        'people:write',
+        'people:review',
+        'audit:read',
         'indexer:control',
         'upload:append',
       ],
@@ -278,7 +282,12 @@ export function handleDemoRequest<T>(path: string, init: RequestInit = {}): T {
       cleanPath === '/search'
         ? ((body.filter as Record<string, unknown>) || body)
         : cleanPath === '/search/semantic'
-          ? { ...((body.filter as Record<string, unknown>) || {}), q: body.query }
+          ? {
+              ...((body.filters as Record<string, unknown>) ||
+                (body.filter as Record<string, unknown>) ||
+                {}),
+              q: body.q ?? body.query,
+            }
           : {
               media_type: params.get('media_type') || undefined,
               q: params.get('q') || undefined,
@@ -303,7 +312,7 @@ export function handleDemoRequest<T>(path: string, init: RequestInit = {}): T {
   }
 
   if (/^\/media\/\d+\/similar$/.test(cleanPath)) {
-    return { items: [] } as T
+    return [] as T
   }
 
   if (cleanPath === '/albums') {
@@ -336,7 +345,7 @@ export function handleDemoRequest<T>(path: string, init: RequestInit = {}): T {
   }
 
   if (cleanPath === '/faces/reid/status') {
-    return { running: false, progress: 100, message: '' } as T
+    return { state: 'idle', revision: 1, done: 0, total: 0, percent: 100 } as T
   }
 
   if (cleanPath === '/map/clusters') {
@@ -430,14 +439,34 @@ export function handleDemoRequest<T>(path: string, init: RequestInit = {}): T {
   if (cleanPath === '/status') {
     return {
       catalog_epoch: 1,
-      state: 'idle',
-      indexer: { state: 'idle', stage_label: '대기 중', percent: 100 },
-      ai: { state: 'idle', running: false },
+      indexer: {
+        state: 'idle',
+        stage_label: '대기 중',
+        percent: 100,
+        processed: DEMO_MEDIA.length,
+        total: DEMO_MEDIA.length,
+      },
+      ai: {
+        state: 'idle',
+        stage_label: '대기 중',
+        percent: 100,
+        needs_review_count: 0,
+        scene_ready: true,
+        face_ready: true,
+      },
+      storages_online: 1,
+      storages_total: 1,
     } as T
   }
 
   if (cleanPath === '/audit/summary') {
-    return { missing_count: 0, error_count: 0 } as T
+    return {
+      summary: {
+        total_indexed: DEMO_MEDIA.length,
+        missing_thumbs: 0,
+        duplicate_files: 0,
+      },
+    } as T
   }
 
   if (cleanPath === '/backup/targets') {

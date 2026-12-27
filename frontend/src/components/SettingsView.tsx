@@ -323,6 +323,14 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
 
   async function saveBootstrap() {
     if (!bootstrap) return
+    if (
+      bootstrap.auth_mode === 'owner_token' &&
+      settings?.bootstrap.auth_mode !== 'owner_token' &&
+      !ownerPassword.trim()
+    ) {
+      onNotify('소유자 인증 모드를 켜려면 비밀번호를 먼저 입력해 주세요.')
+      return
+    }
     try {
       const payload: Record<string, unknown> = {
         local_thumb_dir: bootstrap.local_thumb_dir,
@@ -448,9 +456,13 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           </h2>
           <button
             onClick={async () => {
-              await api.refreshStorages()
-              onReloadAll()
-              onNotify('마운트 상태를 새로고침했습니다.')
+              try {
+                await api.refreshStorages()
+                onReloadAll()
+                onNotify('마운트 상태를 새로고침했습니다.')
+              } catch (e) {
+                onNotify(e instanceof Error ? e.message : '마운트 상태 확인 실패')
+              }
             }}
             className="inline-flex items-center gap-1 text-xs text-[#0A84FF] hover:underline"
           >
@@ -527,8 +539,12 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     onClick={async () => {
-                      await api.startIndexer(st.id, 'incremental')
-                      onNotify(`'${st.name}' 증분 스캔을 시작했습니다.`)
+                      try {
+                        await api.startIndexer(st.id, 'incremental')
+                        onNotify(`'${st.name}' 증분 스캔을 시작했습니다.`)
+                      } catch (e) {
+                        onNotify(e instanceof Error ? e.message : '스캔 시작 실패')
+                      }
                     }}
                     className="px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-xs text-[#E5E5EA]"
                   >
@@ -552,10 +568,14 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                   )}
                   <button
                     onClick={async () => {
-                      await api.updateStorage(st.id, {
-                        thumb_location: st.thumb_location === 'local' ? 'das' : 'local',
-                      })
-                      onReloadAll()
+                      try {
+                        await api.updateStorage(st.id, {
+                          thumb_location: st.thumb_location === 'local' ? 'das' : 'local',
+                        })
+                        onReloadAll()
+                      } catch (e) {
+                        onNotify(e instanceof Error ? e.message : '썸네일 위치 변경 실패')
+                      }
                     }}
                     className="px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-xs text-[#98989D]"
                   >
@@ -781,9 +801,13 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                 </span>
                 <button
                   onClick={async () => {
-                    const res = await api.clearCache('local_thumbs')
-                    onNotify(`로컬 썸네일 ${res.removed_files}개를 정리했습니다.`)
-                    onReloadAll()
+                    try {
+                      const res = await api.clearCache('local_thumbs')
+                      onNotify(`로컬 썸네일 ${res.removed_files}개를 정리했습니다.`)
+                      onReloadAll()
+                    } catch (e) {
+                      onNotify(e instanceof Error ? e.message : '로컬 썸네일 정리 실패')
+                    }
                   }}
                   className="text-[#FF453A] hover:underline"
                 >
@@ -812,9 +836,13 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                 </span>
                 <button
                   onClick={async () => {
-                    const res = await api.clearCache('previews')
-                    onNotify(`프리뷰 캐시 ${res.removed_files}개를 비웠습니다.`)
-                    onReloadAll()
+                    try {
+                      const res = await api.clearCache('previews')
+                      onNotify(`프리뷰 캐시 ${res.removed_files}개를 비웠습니다.`)
+                      onReloadAll()
+                    } catch (e) {
+                      onNotify(e instanceof Error ? e.message : '프리뷰 캐시 정리 실패')
+                    }
                   }}
                   className="text-[#FF453A] hover:underline"
                 >
@@ -897,13 +925,17 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
               <span className="text-[#98989D]">DAS 스냅샷 백업</span>
               <button
                 onClick={async () => {
-                  const res = await api.triggerBackup()
-                  await loadBackups()
-                  onNotify(
-                    res.created.length > 0
-                      ? `백업 ${res.created.length}건을 생성했습니다.`
-                      : '연결된 DAS가 없습니다.',
-                  )
+                  try {
+                    const res = await api.triggerBackup()
+                    await loadBackups()
+                    onNotify(
+                      res.created.length > 0
+                        ? `백업 ${res.created.length}건을 생성했습니다.`
+                        : '연결된 DAS가 없습니다.',
+                    )
+                  } catch (e) {
+                    onNotify(e instanceof Error ? e.message : '백업 생성 실패')
+                  }
                 }}
                 className="px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA]"
               >

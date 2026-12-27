@@ -83,7 +83,7 @@ export function getAuthHeaders(): Record<string, string> {
 }
 
 export function notifyMobileApiRevoked(code: string | undefined, detail: string): void {
-  if (code === 'DEVICE_REVOKED' || code === 'TOKEN_REVOKED') {
+  if (code === 'DEVICE_REVOKED' || code === 'TOKEN_REVOKED' || code === 'TOKEN_EXPIRED') {
     _onRevoked?.(detail)
   }
 }
@@ -146,7 +146,10 @@ async function rawRequest<T>(
     } catch {
       // ignore non-json error body
     }
-    if (res.status === 401 && (code === 'DEVICE_REVOKED' || code === 'TOKEN_REVOKED')) {
+    if (
+      res.status === 401 &&
+      (code === 'DEVICE_REVOKED' || code === 'TOKEN_REVOKED' || code === 'TOKEN_EXPIRED')
+    ) {
       _onRevoked?.(detail)
     }
     throw new MobileApiError(detail, res.status, code)
@@ -293,6 +296,10 @@ export const mobileApi = {
   getMediaDetail: async (
     mediaId: number,
   ): Promise<{ item: MobileMediaDetail; etag: string | null }> => {
+    if (isDemoOrigin(_origin)) {
+      const item = await handleDemoRequest<MobileMediaDetail>(`/media/${mediaId}`, {})
+      return { item, etag: null }
+    }
     const { data, etag } = await rawRequest<MobileMediaDetail>(_origin, `/media/${mediaId}`)
     return { item: data, etag }
   },

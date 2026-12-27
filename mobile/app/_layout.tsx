@@ -123,12 +123,18 @@ function RootNavigator() {
     void hydrate()
   }, [hydrate])
 
+  const isDemoMode = useSessionStore((s) => s.isDemoMode)
+
   useEffect(() => {
+    if (isDemoMode) {
+      void ScreenCapture.allowScreenCaptureAsync().catch(() => undefined)
+      return
+    }
     void ScreenCapture.preventScreenCaptureAsync().catch(() => undefined)
     return () => {
       void ScreenCapture.allowScreenCaptureAsync().catch(() => undefined)
     }
-  }, [])
+  }, [isDemoMode])
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {

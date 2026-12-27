@@ -7,8 +7,18 @@ tags:
 ---
 - launchApp:
     clearState: false
+- runFlow:
+    when:
+      visible: "Dasfolio"
+    commands:
+      - scrollUntilVisible:
+          element:
+            text: "서버 없이 데모 모드로 체험하기"
+          direction: DOWN
+          timeout: 8000
+      - tapOn: "서버 없이 데모 모드로 체험하기"
 - assertVisible:
-    text: "사진"
+    text: "사진.*"
 - takeScreenshot: "02_photos_tab"
 # Verify Photo / RAW / Video filter pills respond without crash
 - tapOn:
@@ -25,13 +35,13 @@ tags:
     optional: true
 - takeScreenshot: "02_filter_video"
 # Navigate across core tabs
-- tapOn: "보관함"
+- tapOn: "보관함.*"
 - takeScreenshot: "02_library_tab"
-- tapOn: "검색"
+- tapOn: "검색.*"
 - takeScreenshot: "02_search_tab"
-- tapOn: "인물"
+- tapOn: "인물.*"
 - takeScreenshot: "02_people_tab"
-- tapOn: "지도"
+- tapOn: "지도.*"
 - takeScreenshot: "02_map_tab"
-- tapOn: "개요"
+- tapOn: "개요.*"
 - takeScreenshot: "02_overview_tab"

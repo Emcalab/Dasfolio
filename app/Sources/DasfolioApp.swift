@@ -195,10 +195,6 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
            fm.isExecutableFile(atPath: "\(infoPath)/backend/.venv/bin/python") {
             return infoPath
         }
-        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().path
-        if fm.isExecutableFile(atPath: "\(bundleParent)/backend/.venv/bin/python") {
-            return bundleParent
-        }
         return nil
     }
 
@@ -217,7 +213,8 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var bundleVersionStamp: String {
         let shortVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
         let buildVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
-        return "\(shortVer)-\(buildVer)"
+        let lockHash = (Bundle.main.object(forInfoDictionaryKey: "DasfolioLockHash") as? String) ?? "nolock"
+        return "\(shortVer)-\(buildVer)-\(lockHash)"
     }
 
     private var configPath: URL {
@@ -627,6 +624,9 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                     proc.standardOutput = h
                     proc.standardError = h
                 }
+                defer {
+                    try? logHandle?.close()
+                }
                 do {
                     try proc.run()
                     proc.waitUntilExit()
@@ -946,26 +946,63 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = "{\"eject_volumes\":\(ejectVolumes ? "true" : "false")}".data(using: .utf8)
-        req.timeoutInterval = 20.0
+        req.timeoutInterval = 25.0
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            var title = "이제 DAS를 분리해도 됩니다"
-            var body = "모든 디스크 작업과 SQLite DB 체크포인트가 안전하게 정리되었습니다."
-            var style: NSAlert.Style = .informational
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            // Fail-safe default: NEVER tell the user it is safe to unplug unless explicitly verified.
+            var title = "DAS 안전 분리 확인 실패"
+            var body = "서버 응답을 확인하지 못했습니다. 데이터 손상을 방지하기 위해 지금 케이블을 뽑지 마세요."
+            var style: NSAlert.Style = .warning
+            var menuTitle = "⚠ DAS 분리 상태 확인 필요"
 
-            if let data = data,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let msg = json["message"] as? String {
-                    body = msg
+            if let error = error {
+                body = "로컬 서버와 통신하지 못했습니다 (\(error.localizedDescription)). 지금 케이블을 뽑지 마세요."
+            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                var detail = "HTTP \(http.statusCode)"
+                if let data = data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let msg = (json["detail"] as? String) ?? (json["message"] as? String) {
+                    detail = "\(msg) (HTTP \(http.statusCode))"
                 }
-                if let ok = json["safe_to_unplug"] as? Bool, !ok {
-                    title = "일부 디스크 추출이 보류되었습니다"
-                    style = .warning
+                title = http.statusCode == 401 ? "인증이 필요합니다" : "DAS 안전 분리 실패"
+                body = "\(detail)\n\n작업이 정상 종료되지 않았을 수 있으니 케이블을 뽑지 마세요."
+            } else if let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let serverMsg = json["message"] as? String
+                let tasksQuiesced = (json["tasks_quiesced"] as? Bool) ?? (json["quiesced"] as? Bool) ?? false
+                let safeToUnplug = (json["safe_to_unplug"] as? Bool) ?? false
+
+                if ejectVolumes {
+                    if safeToUnplug {
+                        title = "이제 DAS를 분리해도 됩니다"
+                        body = serverMsg ?? "모든 디스크 작업 정리 및 외장 볼륨 추출이 안전하게 완료되었습니다."
+                        style = .informational
+                        menuTitle = "✓ DAS 안전 분리 가능"
+                    } else {
+                        title = "일부 디스크 추출이 보류되었습니다"
+                        body = serverMsg ?? "진행 중인 작업 또는 파일 핸들이 남아 있습니다. 케이블을 뽑지 마세요."
+                        style = .warning
+                        menuTitle = "⚠ DAS 사용 중 확인 필요"
+                    }
+                } else {
+                    if tasksQuiesced {
+                        title = "디스크 작업 일시정지 완료"
+                        body = serverMsg ?? "모든 인덱싱·AI 작업과 DB 체크포인트를 멈췄습니다. Finder에서 DAS를 추출한 뒤 분리하세요."
+                        style = .informational
+                        menuTitle = "⏸ 작업 일시정지됨 (Finder 추출 필요)"
+                    } else {
+                        title = "작업 일시정지가 완료되지 않았습니다"
+                        body = serverMsg ?? "일부 작업이 아직 실행 중입니다. 잠시 후 다시 시도해 주세요."
+                        style = .warning
+                        menuTitle = "⚠ 작업 정지 대기 중"
+                    }
                 }
+            } else {
+                body = "서버 응답 형식이 올바르지 않습니다. 데이터 보호를 위해 케이블을 뽑지 마세요."
             }
 
             DispatchQueue.main.async {
-                self?.statusMenuItem.title = style == .informational ? "✓ DAS 안전 분리 가능" : "⚠ DAS 사용 중 확인 필요"
+                self?.statusMenuItem.title = menuTitle
                 NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
                 alert.messageText = title
@@ -1051,15 +1088,17 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 self.shutdownHUD.appendLog(line)
             })
             self.shutdownHUD.appendLog("› [4/4] 새 백엔드 서버 시작 중...")
-            self.startBackendServer()
-            Thread.sleep(forTimeInterval: 0.45)
-            self.shutdownHUD.close()
-
             DispatchQueue.main.async {
-                self.isRestarting = false
-                self.setMenuBarGrayedOut(false)
-                self.setMenuItemsEnabled(true)
-                self.refreshStatus()
+                self.startBackendServer()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    if !self.isBootstrapping {
+                        self.shutdownHUD.close()
+                    }
+                    self.isRestarting = false
+                    self.setMenuBarGrayedOut(false)
+                    self.setMenuItemsEnabled(true)
+                    self.refreshStatus()
+                }
             }
         }
     }

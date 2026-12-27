@@ -100,7 +100,7 @@ export default function PairScreen() {
         passphrase: passphrase.trim(),
         device_name: deviceName.trim() || 'Mobile',
         platform: Platform.OS,
-        app_version: Constants.expoConfig?.version ?? '0.1.1',
+        app_version: Constants.expoConfig?.version ?? '0.1.0',
       })
       setPendingPairId(res.pair_id)
       setPollSecret(res.poll_secret)

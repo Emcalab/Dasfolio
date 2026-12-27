@@ -29,6 +29,9 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('dasfolio:auth-required'))
+    }
     let msg = `요청 실패 (${res.status})`
     try {
       const data = await res.json()
@@ -74,6 +77,17 @@ export function formatEta(sec: number | null | undefined): string {
 }
 
 export const api = {
+  getAuthStatus: () =>
+    apiFetch<{ auth_mode: 'none' | 'owner_token'; authenticated: boolean; password_configured: boolean }>(
+      '/api/auth/status',
+    ),
+  loginOwner: (password: string) =>
+    apiFetch<{ ok: boolean; auth_mode: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  logoutOwner: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
   getSettings: () => apiFetch<SettingsPayload>('/api/settings'),
   patchRuntimeSettings: (payload: Record<string, unknown>) =>
     apiFetch<{
@@ -174,6 +188,16 @@ export const api = {
   getIndexerStatus: () => apiFetch<IndexerStatus>('/api/indexer/status'),
   getMobileBackupActivity: (limit = 50) =>
     apiFetch<MobileBackupActivity>(`/api/mobile-backup/activity?limit=${limit}`),
+  pauseShaBackfill: () =>
+    apiFetch<{ ok: boolean; sha_backfill: MobileBackupActivity['sha_backfill'] }>(
+      '/api/mobile-backup/sha-backfill/pause',
+      { method: 'POST' },
+    ),
+  resumeShaBackfill: () =>
+    apiFetch<{ ok: boolean; sha_backfill: MobileBackupActivity['sha_backfill'] }>(
+      '/api/mobile-backup/sha-backfill/resume',
+      { method: 'POST' },
+    ),
   startIndexer: (storage_id?: number, job_type = 'incremental') =>
     apiFetch<IndexerStatus>('/api/indexer/start', {
       method: 'POST',
@@ -183,8 +207,10 @@ export const api = {
   resumeIndexer: () => apiFetch<IndexerStatus>('/api/indexer/resume', { method: 'POST' }),
   safeEject: (eject_volumes = false, storage_id?: number) =>
     apiFetch<
-      IndexerStatus & {
+      Omit<IndexerStatus, 'failed'> & {
         eject_requested?: boolean
+        tasks_quiesced?: boolean
+        volumes_ejected?: boolean
         ejected?: Array<{ storage_id: number; storage_name: string; mount_point: string; detail: string }>
         skipped_internal?: Array<{ storage_id: number; storage_name: string; reason: string }>
         failed?: Array<{ storage_id: number; storage_name: string; error: string }>

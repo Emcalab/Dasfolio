@@ -148,8 +148,11 @@ def test_strict_das_readonly_and_external_mount_guards(tmp_path: Path) -> None:
     assert p_loc == "local" and p_dir == local_p
     assert get_storage_backup_dir(st, strict_das_readonly=True) is None
 
+    import sys
+
     assert is_external_volume_mount("/") is False
-    assert is_external_volume_mount("/Volumes/Macintosh HD") is False
+    if sys.platform == "darwin":
+        assert is_external_volume_mount("/Volumes/Macintosh HD") is False
     assert is_external_volume_mount("/Volumes/PhotoDAS") is True
     assert is_path_within_root(tmp_path / "a" / "b", tmp_path / "a") is True
     assert is_path_within_root(tmp_path / "other", tmp_path / "a") is False

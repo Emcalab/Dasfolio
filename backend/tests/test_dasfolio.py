@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -226,10 +227,12 @@ def test_full_pipeline_indexing_pairing_gps_interpolation_audit_and_settings(
         audit = client.get("/api/audit/summary").json()
         assert audit["summary"]["duplicate_groups"] >= 1
 
-        # Safe eject quiesce (pause only + eject_volumes guard on internal disk)
+        # Safe eject quiesce (pause only: quiesced but disk not ejected yet)
         eject_res = client.post("/api/indexer/safe-eject", json={"eject_volumes": False}).json()
         assert eject_res["state"] == "safe_to_eject"
-        assert eject_res["safe_to_unplug"] is True
+        assert eject_res["tasks_quiesced"] is True
+        assert eject_res["volumes_ejected"] is False
+        assert eject_res["safe_to_unplug"] is False
 
         eject_vol_res = client.post("/api/indexer/safe-eject", json={"eject_volumes": True}).json()
         assert eject_vol_res["safe_to_unplug"] is True
@@ -259,10 +262,11 @@ def test_full_pipeline_indexing_pairing_gps_interpolation_audit_and_settings(
         assert new_db.exists()
         assert client.get("/api/media").json()["total"] == expected_count
 
-        # Built React SPA served directly by FastAPI
-        spa_res = client.get("/")
-        assert spa_res.status_code == 200
-        assert "Dasfolio" in spa_res.text
+        # Built React SPA served directly by FastAPI (when frontend/dist is present)
+        if (Path(__file__).resolve().parents[2] / "frontend" / "dist" / "index.html").is_file():
+            spa_res = client.get("/")
+            assert spa_res.status_code == 200
+            assert "Dasfolio" in spa_res.text
 
         # Dashboard analytics endpoint check
         dash = client.get("/api/dashboard").json()
@@ -433,7 +437,8 @@ def test_phase2_high_precision_face_reid_and_people_workflow(
         assert bob_lbl["ok"] is True
         ai_st = client.get("/api/ai/status").json()
         assert ai_st["named_people_count"] == 2
-        assert ai_st["hardware"]["face"]["coreml_enabled"] is True
+        if sys.platform == "darwin":
+            assert ai_st["hardware"]["face"]["coreml_enabled"] is True
 
         # 7) AI Model Catalog, Performance Comparison, and Safe Switch
         models_res = client.get("/api/ai/models").json()

@@ -167,4 +167,68 @@ describe('FooterStatusBar Activity Monitor', () => {
     expect(screen.getByText('최근 백업 로그')).toBeInTheDocument()
     expect(screen.getByText('50.0%')).toBeInTheDocument()
   })
+
+  it('controls SHA backfill pause/resume and distinguishes pause-only safe eject from volume ejection', async () => {
+    const pauseShaSpy = vi.spyOn(api, 'pauseShaBackfill').mockResolvedValue({
+      ok: true,
+      sha_backfill: { hashed_files: 500, total_files: 1000, percent: 50, paused: true, running: false },
+    })
+    const safeEjectSpy = vi.spyOn(api, 'safeEject').mockResolvedValue({
+      ...RUNNING_INDEXER,
+      state: 'safe_to_eject',
+      eject_requested: false,
+      tasks_quiesced: true,
+      volumes_ejected: false,
+      safe_to_unplug: false,
+      ejected: [],
+      failed: [],
+      message: 'Dasfolio 작업을 안전하게 일시정지했습니다. Finder에서 외장 DAS를 추출한 뒤 분리하세요.',
+    })
+
+    const onRefresh = vi.fn()
+    render(
+      <FooterStatusBar
+        status={{ ...RUNNING_INDEXER, state: 'idle' }}
+        aiStatus={IDLE_AI}
+        aiReadiness={READY_AI}
+        mobileBackupActivity={{
+          active_count: 0,
+          active_uploads: [],
+          sha_backfill: {
+            hashed_files: 500,
+            total_files: 1000,
+            percent: 50.0,
+            paused: false,
+            running: true,
+            current_storage: 'BackupDAS',
+            current_file: '2025/IMG_001.JPG',
+          },
+          recent_logs: [],
+        }}
+        storages={[]}
+        onOpenAudit={vi.fn()}
+        onOpenPeople={vi.fn()}
+        onRefresh={onRefresh}
+        onNotify={vi.fn()}
+      />,
+    )
+
+    // Open Activity Monitor and pause SHA backfill
+    fireEvent.click(screen.getByTitle('클릭하여 현재 인덱싱·AI 작업 상세 모니터 열기'))
+    expect(screen.getByText(/\[BackupDAS\] 2025\/IMG_001\.JPG/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '일시정지' }))
+    await waitFor(() => expect(pauseShaSpy).toHaveBeenCalledTimes(1))
+
+    // Open Safe Eject modal and run pause-only mode (eject_volumes=false)
+    fireEvent.click(screen.getByTitle('작업 중지 및 외장 DAS 디스크 자동 추출'))
+    fireEvent.click(screen.getByText('안전 일시정지만 수행 (마운트 유지)'))
+    await waitFor(() => expect(safeEjectSpy).toHaveBeenCalledWith(false))
+
+    // Must NOT falsely say "이제 DAS를 분리해도 됩니다"
+    expect(screen.getByText('안전 일시정지 완료 — Finder에서 추출하세요')).toBeInTheDocument()
+    expect(screen.queryByText('이제 DAS를 분리해도 됩니다')).not.toBeInTheDocument()
+
+    pauseShaSpy.mockRestore()
+    safeEjectSpy.mockRestore()
+  })
 })

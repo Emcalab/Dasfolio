@@ -483,7 +483,12 @@ export function PeopleAIView({
         <div className="flex flex-wrap items-center gap-2">
           {isRunning ? (
             <button
-              onClick={() => api.pauseAI().then(onRefreshAI)}
+              onClick={() =>
+                api
+                  .pauseAI()
+                  .then(onRefreshAI)
+                  .catch((e) => onNotify(e instanceof Error ? e.message : 'AI 일시정지 실패'))
+              }
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.09] hover:bg-white/[0.14] text-[#F5F5F7] text-xs font-medium"
             >
               <Pause className="w-3.5 h-3.5" />
@@ -494,7 +499,12 @@ export function PeopleAIView({
               {aiStatus.state === 'paused' && (
                 <button
                   disabled={matching}
-                  onClick={() => api.resumeAI().then(onRefreshAI)}
+                  onClick={() =>
+                    api
+                      .resumeAI()
+                      .then(onRefreshAI)
+                      .catch((e) => onNotify(e instanceof Error ? e.message : 'AI 재개 실패'))
+                  }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium"
                 >
                   <Play className="w-3.5 h-3.5" />
@@ -550,9 +560,13 @@ export function PeopleAIView({
                 onClick={async () => {
                   onOpenInstallProgress()
                   if (!aiReadiness.any_busy) {
-                    await api.installAIModels('both')
-                    onNotify('AI 모델 1회성 설치를 시작했습니다.')
-                    onRefreshAI()
+                    try {
+                      await api.installAIModels('both')
+                      onNotify('AI 모델 1회성 설치를 시작했습니다.')
+                      onRefreshAI()
+                    } catch (e) {
+                      onNotify(e instanceof Error ? e.message : 'AI 모델 설치 시작 실패')
+                    }
                   }
                 }}
                 title="1회성으로 동작됩니다. 최초 1회 다운로드 후 오프라인으로 동작합니다."
@@ -779,9 +793,13 @@ export function PeopleAIView({
                           destructive: true,
                         })
                         if (!ok) return
-                        await api.deletePerson(p.id)
-                        loadAll()
-                        onRefreshAI()
+                        try {
+                          await api.deletePerson(p.id)
+                          await loadAll()
+                          onRefreshAI()
+                        } catch (e) {
+                          onNotify(e instanceof Error ? e.message : '인물 삭제 실패')
+                        }
                       }}
                       className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#FF453A]"
                       disabled={labeling || editingPersonId === p.id}
