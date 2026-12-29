@@ -62,7 +62,7 @@ function LazyViewFallback() {
 }
 
 export class LazyErrorBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; overlay?: boolean; onDismiss?: () => void },
   { hasError: boolean }
 > {
   state = { hasError: false }
@@ -74,18 +74,40 @@ export class LazyErrorBoundary extends Component<
   }
   render() {
     if (this.state.hasError) {
-      return (
-        <div className="flex-1 flex flex-col items-center justify-center gap-3 py-24 text-xs text-[#8E8E93]">
+      const content = (
+        <div className="flex flex-col items-center justify-center gap-3 py-24 text-xs text-[#8E8E93]">
           <p>화면을 불러오는 중 오류가 발생했습니다.</p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="px-3 py-1.5 rounded-lg bg-[#0A84FF] text-white font-medium"
-          >
-            새로고침
-          </button>
+          <div className="flex items-center gap-2">
+            {this.props.onDismiss && (
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ hasError: false })
+                  this.props.onDismiss?.()
+                }}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium"
+              >
+                닫기
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3 py-1.5 rounded-lg bg-[#0A84FF] text-white font-medium"
+            >
+              새로고침
+            </button>
+          </div>
         </div>
       )
+      if (this.props.overlay) {
+        return (
+          <div className="fixed inset-0 z-50 bg-[#0A0A0C]/90 backdrop-blur-xl flex items-center justify-center">
+            {content}
+          </div>
+        )
+      }
+      return <div className="flex-1 flex items-center justify-center">{content}</div>
     }
     return this.props.children
   }
@@ -4510,7 +4532,13 @@ export default function App() {
       />
 
       {detailId != null && (
-        <LazyErrorBoundary>
+        <LazyErrorBoundary
+          overlay
+          onDismiss={() => {
+            setDetailId(null)
+            setDetailNavIds(null)
+          }}
+        >
           <Suspense fallback={null}>
             <DetailModal
               reid={aiStatus.reid}
