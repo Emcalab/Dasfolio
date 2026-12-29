@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Check,
   Download,
@@ -75,6 +75,24 @@ function ProposalBlock({ groups, renderCard }: {
   )
 }
 
+const koNameCollator = new Intl.Collator('ko-KR', { sensitivity: 'base', numeric: true })
+
+function getNameSortGroup(name: string): number {
+  const ch = name.trim().charAt(0)
+  if (!ch) return 3
+  if (/[\uAC00-\uD7A3\u3131-\u318E]/.test(ch)) return 0 // 한글 (ㄱㄴㄷ)
+  if (/[A-Za-z]/.test(ch)) return 1 // 영문 (ABC)
+  if (/[0-9]/.test(ch)) return 2 // 숫자
+  return 3
+}
+
+function comparePersonNames(a: PersonItem, b: PersonItem): number {
+  const ga = getNameSortGroup(a.name)
+  const gb = getNameSortGroup(b.name)
+  if (ga !== gb) return ga - gb
+  return koNameCollator.compare(a.name, b.name)
+}
+
 export function PeopleAIView({
   snapshot,
   aiStatus,
@@ -131,6 +149,7 @@ export function PeopleAIView({
   const [editingPersonName, setEditingPersonName] = useState('')
   const [mergeSource, setMergeSource] = useState('')
   const [mergeTarget, setMergeTarget] = useState('')
+  const peopleSortedByName = useMemo(() => [...people].sort(comparePersonNames), [people])
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
   const batchReviewing = operation?.startsWith('batch:') ?? false
 
@@ -427,7 +446,7 @@ export function PeopleAIView({
               className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
             >
               <option value="">또는 기존 인물 대표 얼굴로 추가...</option>
-              {people.map((p) => (
+              {peopleSortedByName.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name} (대표 {p.prototype_count})
                 </option>
@@ -677,12 +696,13 @@ export function PeopleAIView({
               <GitMerge className="w-3.5 h-3.5 text-[#98989D]" />
               <span className="text-[#98989D]">인물 병합</span>
               <select
+                aria-label="합칠 인물"
                 value={mergeSource}
                 onChange={(e) => setMergeSource(e.target.value)}
                 className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
               >
                 <option value="">합칠 인물...</option>
-                {people.map((p) => (
+                {peopleSortedByName.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.photo_count})
                   </option>
@@ -690,12 +710,13 @@ export function PeopleAIView({
               </select>
               <span className="text-[#636366]">→</span>
               <select
+                aria-label="대상 인물"
                 value={mergeTarget}
                 onChange={(e) => setMergeTarget(e.target.value)}
                 className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
               >
                 <option value="">대상 인물...</option>
-                {people.map((p) => (
+                {peopleSortedByName.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.photo_count})
                   </option>

@@ -132,3 +132,35 @@ it('renames a registered person from their card without merging', async () => {
   fireEvent.click(screen.getByTitle('저장'))
   await waitFor(() => expect(update).toHaveBeenCalledWith(9, { name: 'Corrected', expected_name: 'Original' }))
 })
+
+it('sorts person merge dropdown options in Korean ㄱㄴㄷ then ABC order', async () => {
+  vi.spyOn(api, 'listPeople').mockResolvedValue({
+    people: [
+      { id: 1, name: 'Charlie', cover_face_id: null, crop_url: null, photo_count: 50, review_count: 0, prototype_count: 1 },
+      { id: 2, name: '하늘', cover_face_id: null, crop_url: null, photo_count: 40, review_count: 0, prototype_count: 1 },
+      { id: 3, name: 'Alice', cover_face_id: null, crop_url: null, photo_count: 30, review_count: 0, prototype_count: 1 },
+      { id: 4, name: '가람', cover_face_id: null, crop_url: null, photo_count: 20, review_count: 0, prototype_count: 1 },
+      { id: 5, name: '나영', cover_face_id: null, crop_url: null, photo_count: 10, review_count: 0, prototype_count: 1 },
+    ],
+  })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({ proposals: [] })
+  render(
+    <PeopleAIView
+      aiStatus={{ state: 'idle' } as AIWorkerStatus}
+      aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+      storages={[]}
+      onRefreshAI={vi.fn()}
+      onOpenInstallProgress={vi.fn()}
+      onJumpToPerson={vi.fn()}
+      onOpenPhoto={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  )
+  const sourceSelect = (await screen.findByLabelText('합칠 인물')) as HTMLSelectElement
+  const optionLabels = Array.from(sourceSelect.options)
+    .slice(1)
+    .map((o) => o.textContent)
+  expect(optionLabels).toEqual(['가람 (20)', '나영 (10)', '하늘 (40)', 'Alice (30)', 'Charlie (50)'])
+  vi.restoreAllMocks()
+})
