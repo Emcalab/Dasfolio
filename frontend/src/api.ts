@@ -18,6 +18,10 @@ import type {
   MobilePairingCreated,
   MobilePreset,
   PersonItem,
+  PublicShareConfigStatus,
+  PublicShareJob,
+  PublicSharePreflight,
+  PublicSharesPayload,
   SettingsPayload,
   SmartCategory,
   StorageItem,
@@ -35,13 +39,50 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `요청 실패 (${res.status})`
     try {
       const data = await res.json()
-      if (data?.detail) msg = String(data.detail)
+      if (data?.detail) {
+        if (typeof data.detail === 'string') msg = data.detail
+        else if (typeof data.detail?.message === 'string') msg = data.detail.message
+        else msg = JSON.stringify(data.detail)
+      }
     } catch {
       // ignore
     }
     throw new Error(msg)
   }
   return res.json() as Promise<T>
+}
+
+let _cachedPublicShareCsrf: string | null = null
+
+async function getPublicShareCsrf(forceRefresh = false): Promise<string> {
+  if (_cachedPublicShareCsrf && !forceRefresh) return _cachedPublicShareCsrf
+  const res = await apiFetch<{ csrf_token: string }>('/api/public-share/csrf')
+  _cachedPublicShareCsrf = res.csrf_token
+  return _cachedPublicShareCsrf
+}
+
+async function publicShareMutate<T>(url: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown): Promise<T> {
+  const send = async (csrf: string) =>
+    apiFetch<T>(url, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Dasfolio-CSRF': csrf,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+
+  const csrf = await getPublicShareCsrf(false)
+  try {
+    return await send(csrf)
+  } catch (err) {
+    // Retry once if server restarted and rotated per-boot CSRF token
+    if (err instanceof Error && err.message.includes('CSRF')) {
+      const fresh = await getPublicShareCsrf(true)
+      return send(fresh)
+    }
+    throw err
+  }
 }
 
 export function formatBytes(bytes: number): string {
@@ -611,5 +652,51 @@ export const api = {
     apiFetch<{ ok: boolean; terminated_streams: number }>(
       `/api/mobile-admin/devices/${device_id}`,
       { method: 'DELETE' },
+    ),
+
+  // Public Link Share (Mac Local Owner Only, CSRF + Keychain protected)
+  getPublicShareConfig: () => apiFetch<PublicShareConfigStatus>('/api/public-share/config'),
+  savePublicShareConfig: (payload: {
+    worker_url: string
+    admin_token?: string
+    provider?: 'cloudflare_r2'
+  }) => publicShareMutate<PublicShareConfigStatus>('/api/public-share/config', 'PUT', payload),
+  clearPublicShareConfig: () =>
+    publicShareMutate<PublicShareConfigStatus>('/api/public-share/config', 'DELETE'),
+  testPublicShareConnection: () =>
+    publicShareMutate<{ ok: boolean; provider: string; health: Record<string, unknown> }>(
+      '/api/public-share/test',
+      'POST',
+    ),
+  preflightPublicShare: (payload: { album_id?: number; media_ids?: number[] }) =>
+    publicShareMutate<PublicSharePreflight>('/api/public-share/preflight', 'POST', payload),
+  createPublicShare: (payload: {
+    album_id?: number
+    media_ids?: number[]
+    title: string
+    ttl_hours: number
+    allow_download: boolean
+    show_captured_date: boolean
+    pin?: string | null
+    skip_offline?: boolean
+  }) => publicShareMutate<PublicShareJob>('/api/public-share/shares', 'POST', payload),
+  getPublicShareJob: (jobId: string) =>
+    apiFetch<PublicShareJob>(`/api/public-share/jobs/${encodeURIComponent(jobId)}`),
+  cancelPublicShareJob: (jobId: string) =>
+    publicShareMutate<PublicShareJob>(`/api/public-share/jobs/${encodeURIComponent(jobId)}/cancel`, 'POST'),
+  ackPublicShareJobPin: (jobId: string) =>
+    publicShareMutate<{ ok: boolean }>(`/api/public-share/jobs/${encodeURIComponent(jobId)}/ack-pin`, 'POST'),
+  listPublicShares: (sync = true) =>
+    apiFetch<PublicSharesPayload>(`/api/public-share/shares?sync=${sync ? 'true' : 'false'}`),
+  resetPublicSharePin: (shareId: string, pin: string | null) =>
+    publicShareMutate<{ ok: boolean; pin_required: boolean; pin_version: number }>(
+      `/api/public-share/shares/${encodeURIComponent(shareId)}/pin`,
+      'POST',
+      { pin },
+    ),
+  revokePublicShare: (shareId: string) =>
+    publicShareMutate<{ ok: boolean; share_id: string; status: string }>(
+      `/api/public-share/shares/${encodeURIComponent(shareId)}`,
+      'DELETE',
     ),
 }

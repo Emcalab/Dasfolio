@@ -7,6 +7,7 @@ export type NavTab =
   | 'directories'
   | 'explore'
   | 'albums'
+  | 'shares'
   | 'audit'
   | 'settings'
 
@@ -678,4 +679,100 @@ export interface MapClustersPayload {
     }>
     years: Array<{ year: number; count: number }>
   }
+}
+
+export interface PublicShareConfigStatus {
+  provider: 'cloudflare_r2'
+  worker_url: string
+  has_admin_token: boolean
+  configured: boolean
+  updated_at: string | null
+  token_storage: 'macos_keychain' | 'memory'
+}
+
+export interface PublicShareQuotaLimits {
+  max_total_bytes: number
+  max_active_shares: number
+  max_share_bytes: number
+  max_items_per_share: number
+  max_ttl_days: number
+}
+
+export interface PublicShareUsage {
+  accounted_bytes: number
+  active_bytes: number
+  reserved_bytes: number
+  active_shares: number
+  uploading_shares: number
+  deleting_shares: number
+  limits: PublicShareQuotaLimits
+}
+
+export interface PublicSharePreflight {
+  shareable_photos: number
+  skipped_videos: number
+  offline_count: number
+  offline_storages: Array<{ name: string; count: number }>
+  estimated_bytes: number
+  max_items: number
+  max_share_bytes: number
+  configured: boolean
+}
+
+export interface PublicShareJob {
+  job_id: string
+  provider: string
+  share_id: string | null
+  title: string
+  status: 'queued' | 'converting' | 'uploading' | 'finalizing' | 'unknown_commit' | 'done' | 'failed' | 'cancelled'
+  phase: string
+  total_items: number
+  converted_items: number
+  uploaded_items: number
+  total_bytes: number
+  uploaded_bytes: number
+  skipped_videos: number
+  skipped_offline: number
+  error: string | null
+  share_url: string | null
+  expires_at: string | null
+  pin_required: boolean
+  ephemeral_pin?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface PublicShareRecord {
+  share_id: string
+  internal_id: string | null
+  provider: string
+  title: string
+  share_url: string
+  status: 'uploading' | 'active' | 'revoked' | 'expired' | 'deleting' | 'deleted' | 'revoke_pending'
+  expires_at: string
+  allow_download: boolean
+  show_captured_date: boolean
+  pin_required: boolean
+  pin_version: number
+  pin_locked: boolean
+  item_count: number
+  committed_bytes: number
+  created_at: string
+  updated_at: string
+}
+
+export interface PublicShareAuditItem {
+  id: number
+  event_type: string
+  share_id: string | null
+  detail: string
+  created_at: string
+}
+
+export interface PublicSharesPayload {
+  config: PublicShareConfigStatus
+  usage: PublicShareUsage | null
+  sync_error: string | null
+  shares: PublicShareRecord[]
+  audit: PublicShareAuditItem[]
 }

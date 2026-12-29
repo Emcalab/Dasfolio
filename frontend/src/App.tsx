@@ -19,6 +19,7 @@ import {
   Image as ImageIcon,
   Layers,
   LayoutDashboard,
+  Link2,
   Loader2,
   MapPin,
   Maximize2,
@@ -39,6 +40,7 @@ import { AddStorageModal } from './components/AddStorageModal'
 import { AIInstallProgressModal } from './components/AIInstallProgressModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
 import { FolderTreeView, type PickedFolderMap } from './components/FolderTreeView'
+import { PublicShareModal } from './components/PublicShareModal'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
@@ -47,6 +49,7 @@ const DashboardView = lazy(() => import('./components/DashboardView').then((m) =
 const DetailModal = lazy(() => import('./components/DetailModal').then((m) => ({ default: m.DetailModal })))
 const MapPlacesView = lazy(() => import('./components/MapPlacesView').then((m) => ({ default: m.MapPlacesView })))
 const PeopleAIView = lazy(() => import('./components/PeopleAIView').then((m) => ({ default: m.PeopleAIView })))
+const PublicSharesView = lazy(() => import('./components/PublicSharesView').then((m) => ({ default: m.PublicSharesView })))
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
 
 function LazyViewFallback() {
@@ -292,6 +295,11 @@ export default function App() {
   const restoreFolderScrollRef = useRef<boolean>(false)
   const [lastAppendAlbumId, setLastAppendAlbumId] = useState<string>('')
   const [showAlbumRulesPanel, setShowAlbumRulesPanel] = useState(false)
+  const [publicShareTarget, setPublicShareTarget] = useState<{
+    albumId?: number
+    mediaIds?: number[]
+    sourceLabel: string
+  } | null>(null)
   const [editingAlbumRule, setEditingAlbumRule] = useState<{
     albumId: number
     albumName: string
@@ -1203,6 +1211,12 @@ export default function App() {
       key: 'system',
       title: '관리 · 시스템',
       items: [
+        {
+          key: 'shares',
+          label: '외부 공유',
+          icon: Link2,
+          iconColor: 'text-[#64D2FF]',
+        },
         {
           key: 'audit',
           label: '인덱싱 검사',
@@ -2264,18 +2278,36 @@ export default function App() {
                         const activeAlbum = albums.find((a) => a.id === filter.album_id)
                         const ruleCount = activeAlbum?.rules?.length ?? 0
                         return (
-                          <button
-                            type="button"
-                            onClick={() => setShowAlbumRulesPanel((v) => !v)}
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition ${
-                              showAlbumRulesPanel || ruleCount > 0
-                                ? 'bg-[#0A84FF]/15 border-[#0A84FF]/35 text-[#64B5FF] hover:bg-[#0A84FF]/25'
-                                : 'bg-white/[0.06] border-white/[0.08] text-[#AEAEB2] hover:text-white'
-                            }`}
-                          >
-                            <Layers className="w-3 h-3" />
-                            연동 조건{ruleCount > 0 ? ` (${ruleCount})` : ''}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setShowAlbumRulesPanel((v) => !v)}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition ${
+                                showAlbumRulesPanel || ruleCount > 0
+                                  ? 'bg-[#0A84FF]/15 border-[#0A84FF]/35 text-[#64B5FF] hover:bg-[#0A84FF]/25'
+                                  : 'bg-white/[0.06] border-white/[0.08] text-[#AEAEB2] hover:text-white'
+                              }`}
+                            >
+                              <Layers className="w-3 h-3" />
+                              연동 조건{ruleCount > 0 ? ` (${ruleCount})` : ''}
+                            </button>
+                            {isLocalClient && activeAlbum && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPublicShareTarget({
+                                    albumId: activeAlbum.id,
+                                    sourceLabel: `앨범 ‘${activeAlbum.name}’`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#64D2FF]/15 hover:bg-[#64D2FF]/25 border border-[#64D2FF]/35 text-[#64D2FF] transition"
+                                title="이 앨범의 사진을 EXIF 제거 후 만료 링크로 외부 공유합니다"
+                              >
+                                <Link2 className="w-3 h-3" />
+                                링크 공유
+                              </button>
+                            )}
+                          </>
                         )
                       })()}
                     </>
@@ -3694,6 +3726,14 @@ export default function App() {
           />
         )}
 
+        {tab === 'shares' && (
+          <PublicSharesView
+            isLocalClient={isLocalClient}
+            onOpenSettings={() => setTab('settings')}
+            onNotify={notify}
+          />
+        )}
+
         {tab === 'settings' && (
           <SettingsView
             settings={settings}
@@ -3806,6 +3846,23 @@ export default function App() {
             <Layers className="w-3 h-3" />
             앨범에 저장
           </button>
+
+          {isLocalClient && (
+            <button
+              type="button"
+              onClick={() =>
+                setPublicShareTarget({
+                  mediaIds: Array.from(selectedIds),
+                  sourceLabel: `선택한 ${selectedIds.size}장`,
+                })
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#64D2FF]/15 hover:bg-[#64D2FF]/25 border border-[#64D2FF]/35 text-[#64D2FF] font-medium transition"
+              title="선택한 사진을 EXIF 제거 후 만료 웹 링크로 외부 공유합니다"
+            >
+              <Link2 className="w-3 h-3" />
+              링크 공유
+            </button>
+          )}
 
           {albums.length > 0 && (
             <div className="flex items-center gap-1">
@@ -4545,6 +4602,23 @@ export default function App() {
             </button>
           </form>
         </div>
+      )}
+
+      {publicShareTarget && (
+        <PublicShareModal
+          albumId={publicShareTarget.albumId}
+          mediaIds={publicShareTarget.mediaIds}
+          sourceLabel={publicShareTarget.sourceLabel}
+          onClose={() => setPublicShareTarget(null)}
+          onOpenSettings={() => {
+            setPublicShareTarget(null)
+            setTab('settings')
+          }}
+          onShareCreated={() => {
+            notify('외부 공유 링크를 생성했습니다.')
+          }}
+          onNotify={notify}
+        />
       )}
     </div>
   )

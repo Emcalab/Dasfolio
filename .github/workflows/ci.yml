@@ -100,3 +100,28 @@ jobs:
               assert p in blocked, f"Missing blockedPermission: {p}"
           print("Store hygiene OK")
           PY
+
+  share-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Cloudflare Worker BYOC hygiene (zero secrets or account IDs)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          cfg = Path("cloudflare/share-worker/wrangler.jsonc").read_text()
+          for forbidden in ["account_id", "routes", "ADMIN_TOKEN", "PIN_PEPPER_SECRET", "COOKIE_SIGNING_SECRET", "/Users/"]:
+              assert forbidden not in cfg, f"Forbidden key/token in wrangler.jsonc: {forbidden}"
+          print("Share Worker BYOC hygiene OK")
+          PY
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloudflare/share-worker/package-lock.json
+      - name: Install Share Worker dependencies
+        working-directory: cloudflare/share-worker
+        run: npm ci
+      - name: TypeScript check & workerd Vitest suite
+        working-directory: cloudflare/share-worker
+        run: npm run typecheck && npm test

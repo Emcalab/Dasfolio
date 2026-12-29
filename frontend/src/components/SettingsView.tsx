@@ -6,6 +6,7 @@ import { AIModelManager } from './AIModelManager'
 import { useConfirmDialog } from './ConfirmDialog'
 import { DirPickerModal } from './DirPickerModal'
 import { MobileConnectSettings } from './MobileConnectSettings'
+import { PublicShareSettings } from './PublicShareSettings'
 
 type RuntimeSettings = SettingsPayload['runtime']
 
@@ -1515,6 +1516,11 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
         isLocalClient={settings.is_local_client}
         onNotify={onNotify}
         onReloadSettings={onReloadAll}
+      />
+
+      <PublicShareSettings
+        isLocalClient={settings.is_local_client}
+        onNotify={onNotify}
       />
 
       {hasUnsavedRuntimeChanges && (

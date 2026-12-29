@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import os
+import secrets
 import shutil
 import subprocess
 import threading
@@ -65,6 +66,7 @@ from .media_utils import (
 )
 from .mobile_backup import MobileBackupService, record_presence_event
 from .mobile_security import ALL_SCOPES, PRESET_SCOPES, MobileSecurityStore
+from .public_share import PublicShareError, PublicShareManager
 from .mount_watcher import DasMountWatcher
 from .album_rules import (
     BEST_SHOT_SCORE_SQL,
@@ -144,6 +146,8 @@ class AppState:
         )
         self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
         self.mobile_security: MobileSecurityStore = MobileSecurityStore()
+        self.public_share_csrf_token: str = secrets.token_urlsafe(32)
+        self.public_share: PublicShareManager = PublicShareManager()
         self.mobile_backup: MobileBackupService = MobileBackupService(
             self.db, self.storage_coord, self.indexer, self.broadcaster
         )
@@ -413,6 +417,32 @@ class ModelInstallReq(BaseModel):
     kind: Literal["both", "face", "scene", "geo", "all"] = "both"
 
 
+class PublicShareConfigReq(BaseModel):
+    provider: Literal["cloudflare_r2"] = "cloudflare_r2"
+    worker_url: str = Field(..., min_length=8, max_length=256)
+    admin_token: str | None = Field(default=None, max_length=256)
+
+
+class PublicSharePreflightReq(BaseModel):
+    album_id: int | None = None
+    media_ids: list[int] | None = None
+
+
+class PublicShareCreateReq(BaseModel):
+    album_id: int | None = None
+    media_ids: list[int] | None = None
+    title: str = Field(default="공유 사진첩", max_length=100)
+    ttl_hours: int = Field(default=72, ge=1, le=720)
+    allow_download: bool = True
+    show_captured_date: bool = False
+    pin: str | None = Field(default=None, max_length=16)
+    skip_offline: bool = False
+
+
+class PublicSharePinResetReq(BaseModel):
+    pin: str | None = Field(default=None, max_length=16)
+
+
 def create_app(
     enable_mount_watcher: bool = True,
     shared_state: AppState | None = None,
@@ -426,6 +456,11 @@ def create_app(
             state.mount_watcher.start()
         state.db.start_background(state)
         state.mobile_backup.start()
+        threading.Thread(
+            target=state.public_share.recover_orphaned_jobs,
+            daemon=True,
+            name="public-share-recovery",
+        ).start()
 
         # Quietly backfill SigLIP 2 aesthetic best-shot scores for already-embedded photos (no image re-read)
         if enable_mount_watcher:
@@ -566,6 +601,60 @@ def create_app(
                 status_code=403,
                 detail="이 관리 기능은 로컬 Mac 접속에서만 허용됩니다.",
             )
+
+    def _require_public_share_guard(request: Request) -> None:
+        """Strict defense against DNS rebinding, CSRF, and remote/friend access on /api/public-share/*."""
+        _require_local_admin(request)
+        require_access(request)
+
+        port = state.bootstrap.port
+        allowed_hosts = {
+            f"127.0.0.1:{port}",
+            f"localhost:{port}",
+            f"[::1]:{port}",
+            "127.0.0.1:8765",
+            "localhost:8765",
+            "[::1]:8765",
+            "127.0.0.1:5173",
+            "localhost:5173",
+        }
+        client_host = request.client.host if request.client else ""
+        if client_host == "testclient":
+            allowed_hosts.add("testserver")
+
+        host_hdr = (request.headers.get("host") or "").strip().lower()
+        if host_hdr not in allowed_hosts:
+            raise HTTPException(status_code=403, detail="허용되지 않은 Host 헤더입니다.")
+
+        if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+            csrf_hdr = (request.headers.get("x-dasfolio-csrf") or "").strip()
+            if not csrf_hdr or not hmac.compare_digest(csrf_hdr, state.public_share_csrf_token):
+                raise HTTPException(status_code=403, detail="유효한 CSRF 토큰이 필요합니다.")
+
+            allowed_origins = {f"http://{h}" for h in allowed_hosts}
+            origin_hdr = (request.headers.get("origin") or "").strip().lower()
+            fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if origin_hdr:
+                if origin_hdr == "null" or origin_hdr not in allowed_origins:
+                    raise HTTPException(status_code=403, detail="허용되지 않은 Origin입니다.")
+            elif fetch_site:
+                if fetch_site != "same-origin":
+                    raise HTTPException(status_code=403, detail="교차 출처 요청이 차단되었습니다.")
+            else:
+                raise HTTPException(status_code=403, detail="Origin 또는 Sec-Fetch-Site 헤더가 필요합니다.")
+
+            if request.method in ("POST", "PUT", "PATCH"):
+                cl = request.headers.get("content-length")
+                has_body = cl is not None and cl not in ("", "0")
+                ct = (request.headers.get("content-type") or "").lower()
+                if has_body and "application/json" not in ct:
+                    raise HTTPException(status_code=415, detail="application/json 본문만 허용됩니다.")
+
+    def _raise_share_http(exc: PublicShareError) -> None:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
+        )
 
     def _enrich_media_row(row: dict[str, Any], storage_status_map: dict[int, str]) -> dict[str, Any]:
         item = dict(row)
@@ -1061,6 +1150,11 @@ def create_app(
         state.storage_coord.resume()
         state.db.start_background(state)
         state.mobile_backup.start()
+        threading.Thread(
+            target=state.public_share.recover_orphaned_jobs,
+            daemon=True,
+            name="public-share-recovery",
+        ).start()
         return {"ok": True, "restored_from": str(src), "rollback_backup": str(rollback_bak)}
 
     @app.post("/api/settings/clear-cache", dependencies=[Depends(require_access)])
@@ -4192,6 +4286,115 @@ def create_app(
                 "Content-Length": str(length),
             },
         )
+
+    # -------------------- PUBLIC LINK SHARE (LOCAL OWNER ONLY) --------------------
+    @app.get("/api/public-share/csrf", dependencies=[Depends(_require_public_share_guard)])
+    def get_public_share_csrf():
+        return {"csrf_token": state.public_share_csrf_token}
+
+    @app.get("/api/public-share/config", dependencies=[Depends(_require_public_share_guard)])
+    def get_public_share_config():
+        return state.public_share.get_config_status()
+
+    @app.put("/api/public-share/config", dependencies=[Depends(_require_public_share_guard)])
+    async def save_public_share_config(req: PublicShareConfigReq):
+        try:
+            return await run_in_threadpool(
+                state.public_share.save_config,
+                worker_url=req.worker_url,
+                admin_token=req.admin_token,
+                provider=req.provider,
+            )
+        except PublicShareError as exc:
+            _raise_share_http(exc)
+
+    @app.delete("/api/public-share/config", dependencies=[Depends(_require_public_share_guard)])
+    def clear_public_share_config():
+        return state.public_share.clear_config()
+
+    @app.post("/api/public-share/test", dependencies=[Depends(_require_public_share_guard)])
+    async def test_public_share_connection():
+        try:
+            return await run_in_threadpool(state.public_share.test_connection)
+        except PublicShareError as exc:
+            _raise_share_http(exc)
+
+    @app.post("/api/public-share/preflight", dependencies=[Depends(_require_public_share_guard)])
+    def preflight_public_share(req: PublicSharePreflightReq):
+        try:
+            return state.public_share.preflight(
+                state.db, album_id=req.album_id, media_ids=req.media_ids
+            )
+        except PublicShareError as exc:
+            _raise_share_http(exc)
+
+    @app.post("/api/public-share/shares", dependencies=[Depends(_require_public_share_guard)])
+    def create_public_share(req: PublicShareCreateReq):
+        try:
+            return state.public_share.start_share_job(
+                state.db,
+                album_id=req.album_id,
+                media_ids=req.media_ids,
+                title=req.title,
+                ttl_hours=req.ttl_hours,
+                allow_download=req.allow_download,
+                show_captured_date=req.show_captured_date,
+                pin=req.pin,
+                skip_offline=req.skip_offline,
+            )
+        except PublicShareError as exc:
+            _raise_share_http(exc)
+
+    @app.get("/api/public-share/jobs/{job_id}", dependencies=[Depends(_require_public_share_guard)])
+    def get_public_share_job(job_id: str):
+        job = state.public_share.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="공유 작업을 찾을 수 없습니다.")
+        return job
+
+    @app.post(
+        "/api/public-share/jobs/{job_id}/cancel",
+        dependencies=[Depends(_require_public_share_guard)],
+    )
+    def cancel_public_share_job(job_id: str):
+        try:
+            return state.public_share.cancel_job(job_id)
+        except PublicShareError as exc:
+            _raise_share_http(exc)
+
+    @app.post(
+        "/api/public-share/jobs/{job_id}/ack-pin",
+        dependencies=[Depends(_require_public_share_guard)],
+    )
+    def ack_public_share_job_pin(job_id: str):
+        state.public_share.ack_job_pin(job_id)
+        return {"ok": True}
+
+    @app.get("/api/public-share/shares", dependencies=[Depends(_require_public_share_guard)])
+    async def list_public_shares(sync: bool = Query(default=True)):
+        return await run_in_threadpool(state.public_share.list_shares, sync_remote=sync)
+
+    @app.post(
+        "/api/public-share/shares/{share_id}/pin",
+        dependencies=[Depends(_require_public_share_guard)],
+    )
+    async def reset_public_share_pin(share_id: str, req: PublicSharePinResetReq):
+        try:
+            return await run_in_threadpool(
+                state.public_share.reset_share_pin, share_id, req.pin
+            )
+        except PublicShareError as exc:
+            _raise_share_http(exc)
+
+    @app.delete(
+        "/api/public-share/shares/{share_id}",
+        dependencies=[Depends(_require_public_share_guard)],
+    )
+    async def revoke_public_share(share_id: str):
+        try:
+            return await run_in_threadpool(state.public_share.revoke_share, share_id)
+        except PublicShareError as exc:
+            _raise_share_http(exc)
 
     # -------------------- STATIC FRONTEND SPA --------------------
     frontend_dist = _find_frontend_dist()
