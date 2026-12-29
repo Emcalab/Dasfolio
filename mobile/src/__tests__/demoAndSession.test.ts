@@ -14,12 +14,14 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 describe('Demo Mode Server Contracts', () => {
-  it('recognizes demo origin and returns valid SVG image sources', () => {
+  it('recognizes demo origin and returns valid Base64 JPEG image sources', () => {
     assert.equal(isDemoOrigin(DEMO_ORIGIN), true)
     assert.equal(isDemoOrigin('https://example.ts.net'), false)
     assert.equal(isDemoOrigin(null), false)
-    const src = buildDemoImageSource(101)
-    assert.ok(src.uri.startsWith('data:image/svg+xml;utf8,'))
+    const src = buildDemoImageSource('thumb', 101)
+    assert.ok(src.uri.startsWith('data:image/jpeg;base64,'))
+    const fallback = buildDemoImageSource('preview', 9999)
+    assert.ok(fallback.uri.startsWith('data:image/jpeg;base64,'))
   })
 
   it('serves /media/:id detail and /media/:id/similar as an array', () => {

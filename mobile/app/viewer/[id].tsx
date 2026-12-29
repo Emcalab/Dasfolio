@@ -56,9 +56,11 @@ import { formatBytes } from '@contracts/types'
 import {
   buildMediaImageSource,
   buildVideoStreamSource,
+  getApiOrigin,
   getAuthHeaders,
   mobileApi,
 } from '@/api/client'
+import { isDemoOrigin } from '@/demo/demoServer'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
@@ -125,6 +127,49 @@ const NeighborImageSlot = memo(function NeighborImageSlot({
 })
 
 function VideoLightboxPlayer({ mediaId, visible, pausedByGesture }: {
+  mediaId: number
+  visible: boolean
+  pausedByGesture: boolean
+}) {
+  if (isDemoOrigin(getApiOrigin())) {
+    return (
+      <View style={[styles.fullMedia, { alignItems: 'center', justifyContent: 'center' }]}>
+        <Image
+          source={buildMediaImageSource('preview', mediaId)}
+          style={styles.fullMedia}
+          contentFit="contain"
+        />
+        <View
+          style={{
+            position: 'absolute',
+            bottom: 110,
+            paddingHorizontal: 14,
+            paddingVertical: 8,
+            borderRadius: 999,
+            backgroundColor: 'rgba(0,0,0,0.72)',
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+          }}
+        >
+          <Play color="#FFFFFF" size={14} fill="#FFFFFF" />
+          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+            데모 모드 샘플 동영상 · Mac 서버 연결 시 재생
+          </Text>
+        </View>
+      </View>
+    )
+  }
+  return (
+    <LiveVideoLightboxPlayer
+      mediaId={mediaId}
+      visible={visible}
+      pausedByGesture={pausedByGesture}
+    />
+  )
+}
+
+function LiveVideoLightboxPlayer({ mediaId, visible, pausedByGesture }: {
   mediaId: number
   visible: boolean
   pausedByGesture: boolean
@@ -660,6 +705,17 @@ export default function MediaViewerScreen() {
   async function downloadPreviewToCache(): Promise<string | null> {
     if (!item) return null
     const src = buildMediaImageSource('preview', item.id, item.updated_at)
+    if (src.uri.startsWith('data:')) {
+      const match = /^data:image\/([a-zA-Z0-9.+-]+);base64,(.+)$/.exec(src.uri)
+      if (!match) throw new Error('샘플 이미지 데이터를 읽을 수 없습니다.')
+      const rawExt = match[1].toLowerCase()
+      const ext = rawExt === 'jpeg' ? 'jpg' : rawExt === 'png' || rawExt === 'webp' ? rawExt : 'jpg'
+      const dest = `${FileSystem.cacheDirectory}dasfolio_preview_${item.id}.${ext}`
+      await FileSystem.writeAsStringAsync(dest, match[2], {
+        encoding: FileSystem.EncodingType.Base64,
+      })
+      return dest
+    }
     const dest = `${FileSystem.cacheDirectory}dasfolio_preview_${item.id}.webp`
     const result = await FileSystem.downloadAsync(src.uri, dest, { headers: getAuthHeaders() })
     if (result.status !== 200) throw new Error('프리뷰 다운로드에 실패했습니다.')
