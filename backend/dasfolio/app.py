@@ -2137,17 +2137,77 @@ def create_app(
         }
 
     @app.get("/api/timeline/buckets", dependencies=[Depends(require_access)])
-    def timeline_buckets() -> dict[str, Any]:
+    def timeline_buckets(
+        q: str | None = None,
+        storage_id: int | None = None,
+        dir_path: str | None = None,
+        media_type: str | None = None,
+        raw_ext: str | None = None,
+        raw_pair_filter: str | None = None,
+        stack_pairs: bool = True,
+        tag_ids: str | None = None,
+        tag_match: Literal["and", "or"] = "and",
+        album_id: int | None = None,
+        person_id: int | None = None,
+        place_country: str | None = None,
+        place_admin1: str | None = None,
+        place_admin2: str | None = None,
+        gps_source: str | None = None,
+        min_lat: float | None = None,
+        max_lat: float | None = None,
+        min_lon: float | None = None,
+        max_lon: float | None = None,
+        camera_model: str | None = None,
+        lens_model: str | None = None,
+        favorite: bool | None = None,
+        min_rating: int | None = None,
+        pick_flag: str | None = None,
+        include_hidden: bool = False,
+        sort: Literal["newest", "oldest"] = "newest",
+    ) -> dict[str, Any]:
+        where, params = _build_media_filter_sql(
+            q=q,
+            storage_id=storage_id,
+            dir_path=dir_path,
+            media_type=media_type,
+            raw_ext=raw_ext,
+            raw_pair_filter=raw_pair_filter,
+            stack_pairs=stack_pairs,
+            tag_ids=tag_ids,
+            tag_match=tag_match,
+            album_id=album_id,
+            person_id=person_id,
+            place_country=place_country,
+            place_admin1=place_admin1,
+            place_admin2=place_admin2,
+            gps_source=gps_source,
+            min_lat=min_lat,
+            max_lat=max_lat,
+            min_lon=min_lon,
+            max_lon=max_lon,
+            year=None,
+            month=None,
+            camera_model=camera_model,
+            lens_model=lens_model,
+            favorite=favorite,
+            min_rating=min_rating,
+            pick_flag=pick_flag,
+            include_hidden=include_hidden,
+        )
+        where.append("m.capture_year IS NOT NULL")
+        where.append("m.date_source IS NOT 'mtime'")
+        order_dir = "ASC" if sort == "oldest" else "DESC"
+        where_sql = " AND ".join(where)
         with state.db.read() as conn:
             rows = conn.execute(
-                """
-                SELECT capture_year AS year, capture_month AS month, COUNT(*) AS count
-                FROM media_items
-                WHERE is_missing = 0 AND hidden = 0 AND index_stage = 'geocoded'
-                  AND index_error IS NULL AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
-                GROUP BY capture_year, capture_month
-                ORDER BY capture_year DESC, capture_month DESC
-                """
+                f"""
+                SELECT m.capture_year AS year, m.capture_month AS month, COUNT(*) AS count
+                FROM media_items m
+                WHERE {where_sql}
+                GROUP BY m.capture_year, m.capture_month
+                ORDER BY m.capture_year {order_dir}, m.capture_month {order_dir}
+                """,
+                params,
             ).fetchall()
         return {"buckets": [dict(r) for r in rows]}
 

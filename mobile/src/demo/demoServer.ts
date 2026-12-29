@@ -178,8 +178,11 @@ function filterDemoMedia(filter: Record<string, unknown> = {}): MobileMediaItem[
   const q = typeof filter.q === 'string' ? filter.q.trim().toLowerCase() : ''
   const albumId = typeof filter.album_id === 'number' ? filter.album_id : null
   const favorite = filter.favorite === true
+  const startYear = typeof filter.start_year === 'number' ? filter.start_year : null
+  const startMonth = typeof filter.start_month === 'number' ? filter.start_month : null
+  const sort = filter.sort === 'oldest' ? 'oldest' : 'newest'
 
-  return DEMO_MEDIA.filter((it) => {
+  const filtered = DEMO_MEDIA.filter((it) => {
     if (types.length > 0) {
       const ext = (it.ext || '').toLowerCase()
       const ok = types.some((t) => {
@@ -191,12 +194,21 @@ function filterDemoMedia(filter: Record<string, unknown> = {}): MobileMediaItem[
     if (favorite && !it.favorite) return false
     if (albumId === 1 && ![101, 102, 103, 104].includes(it.id)) return false
     if (albumId === 2 && ![101, 102].includes(it.id)) return false
+    if (startYear != null && it.captured_at) {
+      const m = /^(\d{4})-(\d{2})/.exec(it.captured_at)
+      if (m) {
+        const ym = Number(m[1]) * 100 + Number(m[2])
+        const targetYm = startYear * 100 + (startMonth ?? (sort === 'oldest' ? 1 : 12))
+        if (sort === 'oldest' ? ym < targetYm : ym > targetYm) return false
+      }
+    }
     if (q) {
       const hay = `${it.filename} ${it.place_display ?? ''} ${it.camera_model ?? ''}`.toLowerCase()
       if (!hay.includes(q)) return false
     }
     return true
   })
+  return sort === 'oldest' ? [...filtered].reverse() : filtered
 }
 
 export function handleDemoRequest<T>(path: string, init: RequestInit = {}): T {
@@ -265,16 +277,30 @@ export function handleDemoRequest<T>(path: string, init: RequestInit = {}): T {
   }
 
   if (cleanPath === '/timeline/buckets') {
-    return {
-      buckets: [
-        { year: 2026, month: 11, count: 1 },
-        { year: 2026, month: 10, count: 1 },
-        { year: 2026, month: 9, count: 1 },
-        { year: 2026, month: 8, count: 1 },
-        { year: 2026, month: 4, count: 1 },
-        { year: 2025, month: 10, count: 1 },
-      ],
-    } as T
+    const sort = params.get('sort') === 'oldest' ? 'oldest' : 'newest'
+    const matched = filterDemoMedia({
+      media_type: params.get('media_type') || undefined,
+      q: params.get('q') || undefined,
+      album_id: params.get('album_id') ? Number(params.get('album_id')) : undefined,
+      favorite: params.get('favorite') === 'true',
+    })
+    const counts = new Map<string, { year: number; month: number; count: number }>()
+    for (const it of matched) {
+      const m = it.captured_at ? /^(\d{4})-(\d{2})/.exec(it.captured_at) : null
+      if (!m) continue
+      const year = Number(m[1])
+      const month = Number(m[2])
+      const key = `${year}-${month}`
+      const existing = counts.get(key)
+      if (existing) existing.count += 1
+      else counts.set(key, { year, month, count: 1 })
+    }
+    const buckets = Array.from(counts.values()).sort((a, b) =>
+      sort === 'oldest'
+        ? a.year - b.year || a.month - b.month
+        : b.year - a.year || b.month - a.month,
+    )
+    return { buckets } as T
   }
 
   if (cleanPath === '/media' || cleanPath === '/search' || cleanPath === '/search/semantic') {
