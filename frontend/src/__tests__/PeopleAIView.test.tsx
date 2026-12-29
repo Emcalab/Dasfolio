@@ -203,3 +203,56 @@ it('toggles group (multi-person) mode on a registered person card', async () => 
   await waitFor(() => expect(update).toHaveBeenCalledWith(32, { is_group: true }))
   vi.restoreAllMocks()
 })
+
+it('shows Re-ID action history tab and lets the user undo a mistake', async () => {
+  vi.spyOn(api, 'listPeople').mockResolvedValue({
+    people: [
+      { id: 52, name: 'WIPRO', is_group: true, cover_face_id: null, crop_url: null, photo_count: 10, review_count: 0, prototype_count: 3 },
+    ],
+  })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({ proposals: [] })
+  vi.spyOn(api, 'getFaceHistory').mockResolvedValue({
+    total: 1,
+    items: [
+      {
+        id: 77,
+        action_type: 'label',
+        person_id: 52,
+        person_name: 'WIPRO',
+        summary: "'WIPRO' 대표 얼굴 지정",
+        primary_face_id: 159772,
+        primary_media_id: 111306,
+        face_crop_url: '/api/ai/faces/159772/crop',
+        filename: 'P20150606.JPG',
+        face_count: 1,
+        undone_at: null,
+        created_at: '2026-12-29T10:30:22Z',
+      },
+    ],
+  })
+  const undo = vi.spyOn(api, 'undoFaceHistory').mockResolvedValue({
+    ok: true,
+    history_id: 77,
+    action_type: 'label',
+    restored_faces: 1,
+    reid_queued: true,
+  })
+  render(
+    <PeopleAIView
+      aiStatus={{ state: 'idle' } as AIWorkerStatus}
+      aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+      storages={[]}
+      onRefreshAI={vi.fn()}
+      onOpenInstallProgress={vi.fn()}
+      onJumpToPerson={vi.fn()}
+      onOpenPhoto={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  )
+  fireEvent.click(await screen.findByRole('button', { name: '작업 내역' }))
+  expect(await screen.findByText("'WIPRO' 대표 얼굴 지정")).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: '되돌리기' }))
+  await waitFor(() => expect(undo).toHaveBeenCalledWith(77))
+  vi.restoreAllMocks()
+})

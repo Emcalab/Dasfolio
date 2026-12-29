@@ -3714,6 +3714,8 @@ def create_app(
 
     @app.post("/api/ai/faces/label", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def label_face(req: FaceLabelReq) -> dict[str, Any]:
+        from .face_history import record_face_action, snapshot_faces_before
+
         now = utcnow_iso()
         db = state.db
         with db.write() as conn:
@@ -3723,6 +3725,10 @@ def create_app(
             if not f:
                 raise HTTPException(status_code=404, detail="얼굴을 찾을 수 없습니다.")
 
+            before_faces = snapshot_faces_before(conn, [req.face_id])
+            created_person_id: int | None = None
+            person_name = ""
+
             pid = req.person_id
             if pid is None:
                 clean_name = normalize_person_name(req.name)
@@ -3731,6 +3737,8 @@ def create_app(
                 existing_pid = find_existing_person_id(conn, clean_name)
                 if existing_pid is not None:
                     pid = existing_pid
+                    row_ex = conn.execute("SELECT name FROM people WHERE id = ?", (pid,)).fetchone()
+                    person_name = str(row_ex["name"]) if row_ex else clean_name
                 else:
                     cur = conn.execute(
                         """
@@ -3740,10 +3748,13 @@ def create_app(
                         (clean_name, req.face_id, now, now),
                     )
                     pid = int(cur.lastrowid)
+                    created_person_id = pid
+                    person_name = clean_name
             else:
-                p_row = conn.execute("SELECT id, cover_face_id FROM people WHERE id = ?", (pid,)).fetchone()
+                p_row = conn.execute("SELECT id, name, cover_face_id FROM people WHERE id = ?", (pid,)).fetchone()
                 if not p_row:
                     raise HTTPException(status_code=404, detail="지정한 인물을 찾을 수 없습니다.")
+                person_name = str(p_row["name"] or "")
                 if not p_row["cover_face_id"]:
                     conn.execute(
                         "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
@@ -3767,6 +3778,18 @@ def create_app(
                     (pid, req.face_id, now),
                 )
             _sync_person_tags_for_media(conn, int(f["media_id"]))
+            record_face_action(
+                conn,
+                action_type="label",
+                person_id=pid,
+                person_name=person_name,
+                summary=f"'{person_name}' {'대표 얼굴 지정' if req.add_as_prototype else '얼굴 지정'}",
+                before={"faces": before_faces, "created_person_id": created_person_id},
+                primary_face_id=int(req.face_id),
+                primary_media_id=int(f["media_id"]),
+                face_count=1,
+                created_at=now,
+            )
 
         reid_stats = None
         if req.background_reid and req.run_reid_now:
@@ -3829,6 +3852,10 @@ def create_app(
                         seen_ids.add(dfid)
                         target_ids.append(dfid)
 
+        from .face_history import record_face_action, snapshot_faces_before
+
+        before_map = {s["id"]: s for s in snapshot_faces_before(conn, target_ids)}
+        mutated_snaps: list[dict[str, Any]] = []
         affected_mids: set[int] = set()
         processed = 0
         for fid in target_ids:
@@ -3876,26 +3903,90 @@ def create_app(
                 )
                 conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (fid,))
 
+            if fid in before_map:
+                mutated_snaps.append(before_map[fid])
             affected_mids.add(mid)
             processed += 1
 
         for mid in affected_mids:
             _sync_person_tags_for_media(conn, mid)
+
+        if mutated_snaps:
+            action_key_map = {
+                "confirm": "review_confirm",
+                "confirm_as_prototype": "review_prototype",
+                "reject": "review_reject",
+                "ignore": "review_ignore",
+            }
+            label_map = {
+                "confirm": "검토 확정",
+                "confirm_as_prototype": "대표 얼굴 추가",
+                "reject": "매칭 해제",
+                "ignore": "얼굴 무시",
+            }
+            first_snap = mutated_snaps[0]
+            first_pid = first_snap.get("person_id")
+            first_pname = ""
+            if first_pid is not None:
+                pr = conn.execute("SELECT name FROM people WHERE id = ?", (first_pid,)).fetchone()
+                first_pname = str(pr["name"]) if pr else ""
+            prefix = f"'{first_pname}' " if first_pname else ""
+            suffix = f" ({len(mutated_snaps)}건)" if len(mutated_snaps) > 1 else ""
+            record_face_action(
+                conn,
+                action_type=action_key_map.get(action, f"review_{action}"),
+                person_id=first_pid,
+                person_name=first_pname,
+                summary=f"{prefix}{label_map.get(action, action)}{suffix}",
+                before={"faces": mutated_snaps, "created_person_id": None},
+                primary_face_id=int(first_snap["id"]),
+                primary_media_id=int(first_snap["media_id"]),
+                face_count=len(mutated_snaps),
+                created_at=now,
+            )
         return processed
 
     @app.post("/api/ai/faces/proposals/ignore", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def ignore_face_proposal(req: IgnoreProposalReq) -> dict[str, Any]:
+        from .face_history import record_face_action, snapshot_faces_before
+
         # A queued Re-ID may have assigned some members since the card was shown.
-        ids = set(req.face_ids)
+        ids = list(dict.fromkeys(int(fid) for fid in req.face_ids))
         with state.db.write() as conn:
-            processed = conn.executemany(
-                """
-                UPDATE face_detections
-                SET match_state = 'ignored', match_score = NULL, margin_score = NULL
-                WHERE id = ? AND match_state = 'unassigned' AND person_id IS NULL
-                """,
-                [(fid,) for fid in ids],
-            ).rowcount
+            ph = ",".join("?" for _ in ids)
+            eligible = [
+                int(r["id"])
+                for r in conn.execute(
+                    f"""
+                    SELECT id FROM face_detections
+                    WHERE id IN ({ph}) AND match_state = 'unassigned' AND person_id IS NULL
+                    """,
+                    ids,
+                ).fetchall()
+            ]
+            before_faces = snapshot_faces_before(conn, eligible)
+            processed = 0
+            if eligible:
+                processed = conn.executemany(
+                    """
+                    UPDATE face_detections
+                    SET match_state = 'ignored', match_score = NULL, margin_score = NULL
+                    WHERE id = ? AND match_state = 'unassigned' AND person_id IS NULL
+                    """,
+                    [(fid,) for fid in eligible],
+                ).rowcount
+                if before_faces:
+                    record_face_action(
+                        conn,
+                        action_type="proposal_ignore",
+                        person_id=None,
+                        person_name="",
+                        summary=f"대표 얼굴 제안 무시 ({len(before_faces)}건)",
+                        before={"faces": before_faces, "created_person_id": None},
+                        primary_face_id=int(before_faces[0]["id"]),
+                        primary_media_id=int(before_faces[0]["media_id"]),
+                        face_count=len(before_faces),
+                    )
         return {"ok": True, "processed": processed, "skipped": len(ids) - processed}
 
     @app.post("/api/ai/faces/review/batch", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
@@ -3958,6 +4049,43 @@ def create_app(
         )
         return {"ok": True, "reid": stats}
 
+    @app.get("/api/ai/faces/history", dependencies=[Depends(require_access)])
+    def get_face_history(
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        person_id: int | None = Query(default=None),
+        include_undone: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        from .face_history import list_face_history
+
+        with state.db.read() as conn:
+            return list_face_history(
+                conn,
+                limit=limit,
+                offset=offset,
+                person_id=person_id,
+                include_undone=include_undone,
+            )
+
+    @app.post("/api/ai/faces/history/{history_id}/undo", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
+    def undo_face_history_item(history_id: int) -> dict[str, Any]:
+        from .face_history import undo_face_action
+
+        with state.db.write() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                res = undo_face_action(state.db, conn, history_id, _sync_person_tags_for_media)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc).strip("'"))
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+
+        reid_queued = False
+        if res.get("needs_reid"):
+            state.ai_worker.queue_reid(state.db)
+            reid_queued = True
+        return {**res, "reid_queued": reid_queued}
+
     @app.get("/api/ai/people", dependencies=[Depends(require_access)])
     def list_people() -> dict[str, Any]:
         rows = state.db.face_directory.people()
@@ -3973,12 +4101,31 @@ def create_app(
 
     @app.patch("/api/ai/people/{person_id}", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def update_person(person_id: int, req: PersonUpdateReq) -> dict[str, Any]:
+        from .face_history import record_face_action
         from .person_edit import rename_person
 
         with state.db.write() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            before_row = conn.execute(
+                "SELECT id, name, cover_face_id, COALESCE(is_group, 0) AS is_group FROM people WHERE id=? AND hidden=0",
+                (person_id,),
+            ).fetchone()
             if req.name is not None:
                 rename_person(state.db, conn, person_id, req.name, req.expected_name)
+                if before_row:
+                    after_name = normalize_person_name(req.name)
+                    if after_name and after_name != str(before_row["name"]):
+                        record_face_action(
+                            conn,
+                            action_type="rename",
+                            person_id=person_id,
+                            person_name=after_name,
+                            summary=f"이름 변경: '{before_row['name']}' → '{after_name}'",
+                            before={"person_id": person_id, "old_name": str(before_row["name"])},
+                            primary_face_id=int(before_row["cover_face_id"]) if before_row["cover_face_id"] else None,
+                            primary_media_id=None,
+                            face_count=0,
+                        )
             if req.cover_face_id is not None:
                 conn.execute("UPDATE people SET cover_face_id=?, updated_at=? WHERE id=?",
                              (req.cover_face_id, utcnow_iso(), person_id))
@@ -3989,6 +4136,23 @@ def create_app(
                 )
                 if cur.rowcount == 0:
                     raise HTTPException(status_code=404, detail="인물을 찾을 수 없습니다.")
+                if before_row and bool(before_row["is_group"]) != bool(req.is_group):
+                    cur_name = str(
+                        (conn.execute("SELECT name FROM people WHERE id=?", (person_id,)).fetchone() or {})["name"]
+                        if before_row
+                        else ""
+                    )
+                    record_face_action(
+                        conn,
+                        action_type="group_toggle",
+                        person_id=person_id,
+                        person_name=cur_name,
+                        summary=f"'{cur_name}' {'그룹(여러 명)' if req.is_group else '일반(1인)'} 모드 전환",
+                        before={"person_id": person_id, "old_is_group": int(before_row["is_group"])},
+                        primary_face_id=int(before_row["cover_face_id"]) if before_row["cover_face_id"] else None,
+                        primary_media_id=None,
+                        face_count=0,
+                    )
         if req.is_group is not None:
             state.ai_worker.queue_reid(state.db)
         return {"ok": True}

@@ -5,10 +5,12 @@ import {
   Edit3,
   EyeOff,
   GitMerge,
+  History,
   Loader2,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Star,
   Trash2,
   Users,
@@ -21,6 +23,7 @@ import { api, formatEta } from '../api'
 import type {
   AIReadiness,
   AIWorkerStatus,
+  FaceHistoryItem,
   FaceProposal,
   FaceReviewItem,
   MediaFilter,
@@ -50,7 +53,25 @@ interface Props {
   onNotify: (msg: string) => void
 }
 
-type SubTab = 'people' | 'proposals' | 'review' | 'engine'
+type SubTab = 'people' | 'proposals' | 'review' | 'history' | 'engine'
+
+const HISTORY_BADGE_MAP: Record<string, { label: string; cls: string }> = {
+  label: { label: '대표 지정', cls: 'bg-[#0A84FF]/15 text-[#64B5FF] border-[#0A84FF]/30' },
+  review_confirm: { label: '검토 확정', cls: 'bg-[#30D158]/15 text-[#30D158] border-[#30D158]/30' },
+  review_prototype: { label: '대표 추가', cls: 'bg-[#0A84FF]/15 text-[#64B5FF] border-[#0A84FF]/30' },
+  review_reject: { label: '매칭 해제', cls: 'bg-[#FF9F0A]/15 text-[#FFD60A] border-[#FF9F0A]/30' },
+  review_ignore: { label: '얼굴 무시', cls: 'bg-white/[0.08] text-[#AEAEB2] border-white/[0.12]' },
+  proposal_ignore: { label: '제안 무시', cls: 'bg-white/[0.08] text-[#AEAEB2] border-white/[0.12]' },
+  rename: { label: '이름 변경', cls: 'bg-[#BF5AF2]/15 text-[#DA8FFF] border-[#BF5AF2]/30' },
+  group_toggle: { label: '그룹 전환', cls: 'bg-[#64D2FF]/15 text-[#64D2FF] border-[#64D2FF]/30' },
+}
+
+function formatHistoryTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
 
 // Keep offscreen cards (especially the person selectors) out of the DOM.
 function ProposalBlock({ groups, renderCard }: {
@@ -176,6 +197,12 @@ export function PeopleAIView({
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
   const batchReviewing = operation?.startsWith('batch:') ?? false
 
+  const [historyItems, setHistoryItems] = useState<FaceHistoryItem[]>([])
+  const [historyTotal, setHistoryTotal] = useState(0)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyPersonFilter, setHistoryPersonFilter] = useState<string>('')
+  const [hideUndoneHistory, setHideUndoneHistory] = useState(false)
+
   const [runMode, setRunMode] = useState<'both' | 'face' | 'scene'>('both')
   const [scopeStorageId, setScopeStorageId] = useState<string>('')
   const [scopeYear, setScopeYear] = useState<string>('')
@@ -250,6 +277,42 @@ export function PeopleAIView({
     } finally {
       if (version === loadVersion.current) setLoading(false)
     }
+  }
+
+  async function loadHistory() {
+    setHistoryLoading(true)
+    try {
+      const res = await api.getFaceHistory({
+        limit: 200,
+        person_id: historyPersonFilter ? Number(historyPersonFilter) : null,
+        include_undone: !hideUndoneHistory,
+      })
+      setHistoryItems(res.items)
+      setHistoryTotal(res.total)
+    } catch {
+      onNotify('작업 내역을 불러오지 못했습니다.')
+    } finally {
+      setHistoryLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (subTab === 'history') {
+      void loadHistory()
+    }
+  }, [subTab, historyPersonFilter, hideUndoneHistory])
+
+  function handleUndoHistory(item: FaceHistoryItem) {
+    return runOperation(`undo:${item.id}`, async () => {
+      const res = await api.undoFaceHistory(item.id)
+      onNotify(
+        res.reid_queued
+          ? `작업을 되돌렸습니다. Re-ID가 백그라운드에서 재매칭됩니다.`
+          : `작업을 되돌렸습니다.`,
+      )
+      await Promise.all([loadHistory(), loadAll()])
+      onRefreshAI()
+    })
   }
 
   useEffect(() => {
@@ -667,12 +730,13 @@ export function PeopleAIView({
       )}
 
       {/* macOS Segmented Sub-Tabs */}
-      <div className="inline-flex items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
+      <div className="inline-flex flex-wrap items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
         {(
           [
             ['people', `등록된 인물 (${people.length})`],
             ['proposals', `대표 얼굴 제안 (${total.toLocaleString()})`],
             ['review', `확인 필요 (${reviewItems.length})`],
+            ['history', '작업 내역'],
             ['engine', '분석 범위 · 제어'],
           ] as const
         ).map(([k, lbl]) => (
@@ -1101,6 +1165,146 @@ export function PeopleAIView({
                 })}
               </div>
             </>
+          )}
+        </section>
+      )}
+
+      {/* Re-ID Action History & Undo */}
+      {subTab === 'history' && (
+        <section className="space-y-3 text-xs">
+          <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <History className="w-4 h-4 text-[#64B5FF]" />
+              <span className="font-medium text-[#F5F5F7]">
+                인물 · Re-ID 작업 내역 ({historyTotal.toLocaleString()}건)
+              </span>
+              <select
+                aria-label="인물 필터"
+                value={historyPersonFilter}
+                onChange={(e) => setHistoryPersonFilter(e.target.value)}
+                className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
+              >
+                <option value="">전체 인물</option>
+                {peopleSortedByName.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <label className="inline-flex items-center gap-1.5 text-[#98989D] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hideUndoneHistory}
+                  onChange={(e) => setHideUndoneHistory(e.target.checked)}
+                  className="accent-[#0A84FF]"
+                />
+                취소된 내역 숨기기
+              </label>
+            </div>
+            <button
+              type="button"
+              disabled={historyLoading}
+              onClick={() => void loadHistory()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA] disabled:opacity-40"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${historyLoading ? 'animate-spin' : ''}`} />
+              새로고침
+            </button>
+          </div>
+
+          {historyLoading && historyItems.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-[#8E8E93]">
+              작업 내역을 불러오는 중…
+            </div>
+          ) : historyItems.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-[#636366]">
+              표시할 작업 내역이 없습니다.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {historyItems.map((it) => {
+                const badge = HISTORY_BADGE_MAP[it.action_type] ?? {
+                  label: it.action_type,
+                  cls: 'bg-white/[0.08] text-[#D1D1D6] border-white/[0.12]',
+                }
+                const isUndone = Boolean(it.undone_at)
+                return (
+                  <div
+                    key={it.id}
+                    className={`rounded-xl border bg-[#1B1B1F] px-3.5 py-2.5 flex items-center justify-between gap-3 transition ${
+                      isUndone ? 'border-white/[0.04] opacity-55' : 'border-white/[0.07]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      {it.face_crop_url ? (
+                        <button
+                          type="button"
+                          onClick={() => it.primary_media_id && onOpenPhoto(it.primary_media_id)}
+                          disabled={!it.primary_media_id}
+                          title={it.primary_media_id ? '원본 사진 열기' : undefined}
+                          className="w-11 h-11 rounded-full overflow-hidden bg-[#111113] border border-white/[0.1] shrink-0 hover:border-[#0A84FF] disabled:cursor-default"
+                        >
+                          <img
+                            loading="lazy"
+                            decoding="async"
+                            src={it.face_crop_url}
+                            alt={it.person_name || '얼굴'}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                      ) : (
+                        <div className="w-11 h-11 rounded-full bg-[#111113] border border-white/[0.08] flex items-center justify-center text-[#636366] shrink-0">
+                          <Users className="w-5 h-5" />
+                        </div>
+                      )}
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          <span className={`font-medium text-[#F5F5F7] truncate ${isUndone ? 'line-through' : ''}`}>
+                            {it.summary}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#8E8E93] flex flex-wrap items-center gap-2 tabular-nums">
+                          <span>{formatHistoryTime(it.created_at)}</span>
+                          {it.filename && (
+                            <span className="truncate max-w-[260px] text-[#636366]" title={it.filename}>
+                              · {it.filename}
+                            </span>
+                          )}
+                          {it.undone_at && (
+                            <span className="text-[#FF9F0A]">· 취소됨 ({formatHistoryTime(it.undone_at)})</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0">
+                      {isUndone ? (
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-white/[0.04] text-[#636366] text-[11px]">
+                          취소 완료
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={labeling}
+                          onClick={() => handleUndoHistory(it)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#FF9F0A]/15 hover:bg-[#FF9F0A]/25 border border-[#FF9F0A]/30 text-[#FFD60A] font-medium transition disabled:opacity-45"
+                        >
+                          {operation === `undo:${it.id}` ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          )}
+                          되돌리기
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
           )}
         </section>
       )}

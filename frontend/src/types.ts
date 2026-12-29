@@ -226,6 +226,30 @@ export interface FaceReviewItem {
   duplicate_count?: number
 }
 
+export interface FaceHistoryItem {
+  id: number
+  action_type:
+    | 'label'
+    | 'review_confirm'
+    | 'review_prototype'
+    | 'review_reject'
+    | 'review_ignore'
+    | 'proposal_ignore'
+    | 'rename'
+    | 'group_toggle'
+    | string
+  person_id: number | null
+  person_name: string
+  summary: string
+  primary_face_id: number | null
+  primary_media_id: number | null
+  face_crop_url: string | null
+  filename: string | null
+  face_count: number
+  undone_at: string | null
+  created_at: string
+}
+
 export interface AIWorkerStatus {
   reid?: import('../../packages/shared/faceQueue').ReIDStatus
   state: 'idle' | 'loading_models' | 'running' | 'pausing' | 'paused' | 'completed' | 'error'

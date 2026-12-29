@@ -7,6 +7,7 @@ import type {
   AuditReport,
   DashboardPayload,
   DirectoryEntry,
+  FaceHistoryItem,
   FaceProposal,
   FaceReviewItem,
   IndexerStatus,
@@ -567,6 +568,29 @@ export const api = {
       `/api/ai/faces/proposals?cached=true&sim_threshold=${sim_threshold}&max_proposals=${maxProposals}&offset=${offset}`,
     ),
   getFaceReviewQueue: () => apiFetch<{ items: FaceReviewItem[] }>('/api/ai/faces/review-queue'),
+  getFaceHistory: (opts?: {
+    limit?: number
+    offset?: number
+    person_id?: number | null
+    include_undone?: boolean
+  }) => {
+    const params = new URLSearchParams()
+    params.set('limit', String(opts?.limit ?? 150))
+    if (opts?.offset) params.set('offset', String(opts.offset))
+    if (opts?.person_id != null) params.set('person_id', String(opts.person_id))
+    if (opts?.include_undone !== undefined) params.set('include_undone', String(opts.include_undone))
+    return apiFetch<{ items: FaceHistoryItem[]; total: number }>(
+      `/api/ai/faces/history?${params.toString()}`,
+    )
+  },
+  undoFaceHistory: (historyId: number) =>
+    apiFetch<{
+      ok: boolean
+      history_id: number
+      action_type: string
+      restored_faces: number
+      reid_queued: boolean
+    }>(`/api/ai/faces/history/${historyId}/undo`, { method: 'POST' }),
   labelFace: (payload: {
     face_id: number
     name?: string

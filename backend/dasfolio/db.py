@@ -12,6 +12,7 @@ from typing import Any, Iterator
 
 from .album_rules import AlbumSync, SCHEMA as ALBUM_SCHEMA
 from .face_directory import CANDIDATE_LIMIT, FaceDirectory, SCHEMA as DIRECTORY_SCHEMA
+from .face_history import FACE_HISTORY_SCHEMA, backfill_existing_prototypes
 from .similar import PhotoStacks, SCHEMA as STACK_SCHEMA
 from .config import RuntimeSettings, merge_settings_dict
 from .search_expand import dasfolio_contains_any
@@ -421,7 +422,7 @@ class Database:
         with self._write_lock:
             conn = self._connect(readonly=False)
             try:
-                conn.executescript(SCHEMA_SQL + STACK_SCHEMA + DIRECTORY_SCHEMA + ALBUM_SCHEMA)
+                conn.executescript(SCHEMA_SQL + STACK_SCHEMA + DIRECTORY_SCHEMA + ALBUM_SCHEMA + FACE_HISTORY_SCHEMA)
                 # A larger candidate pool needs a new snapshot, not a library rescan.
                 conn.execute("BEGIN IMMEDIATE")
                 columns = {r["name"] for r in conn.execute("PRAGMA table_info(face_directory_state)")}
@@ -480,6 +481,8 @@ class Database:
                     for row in rows:
                         if self.correct_folder_date(conn, row, now):
                             self.refresh_fts_for_media(conn, row["id"])
+                if conn.execute("INSERT OR IGNORE INTO catalog_migrations VALUES ('face_action_history_backfill_v1')").rowcount:
+                    backfill_existing_prototypes(conn)
                 conn.commit()
             finally:
                 conn.close()

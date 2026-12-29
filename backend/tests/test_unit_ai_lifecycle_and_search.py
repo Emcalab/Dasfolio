@@ -287,3 +287,96 @@ def test_face_reid_group_mode_prevents_centroid_dilution_and_allows_same_photo_m
         }
     assert rows_grp[f_colleague_a] == (pid, "auto_confirmed", pytest.approx(1.0, abs=1e-3))
     assert rows_grp[f_colleague_b] == (pid, "auto_confirmed", pytest.approx(1.0, abs=1e-3))
+
+
+def test_face_action_history_record_and_undo_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from dasfolio.app import AppState, create_app
+
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(tmp_path / "cfg"))
+    state = AppState()
+    app = create_app(enable_mount_watcher=False, shared_state=state)
+
+    with state.db.write() as conn:
+        sid = int(
+            conn.execute(
+                "INSERT INTO storages (name, root_abs_path, last_mount_path, status, created_at, updated_at) "
+                "VALUES ('S', '/tmp', '/', 'online', '2026-01-01', '2026-01-01')"
+            ).lastrowid
+        )
+        mid = int(
+            conn.execute(
+                "INSERT INTO media_items ("
+                "storage_id, rel_path, dir_path, filename, stem, ext, media_type, "
+                "file_size, mtime_ns, created_at, updated_at"
+                ") VALUES (?, 'a.jpg', '', 'a.jpg', 'a', '.jpg', 'photo', 100, 1, '2026-01-01', '2026-01-01')",
+                (sid,),
+            ).lastrowid
+        )
+        vec = np.eye(512, dtype=np.float32)[0]
+        fid1 = int(
+            conn.execute(
+                "INSERT INTO face_detections ("
+                "media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass, "
+                "person_id, match_state, embedding_blob, created_at"
+                ") VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, NULL, 'unassigned', ?, '2026-01-01')",
+                (mid, embedding_to_blob(vec)),
+            ).lastrowid
+        )
+        fid2 = int(
+            conn.execute(
+                "INSERT INTO face_detections ("
+                "media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass, "
+                "person_id, match_state, embedding_blob, created_at"
+                ") VALUES (?, 0.5, 0.1, 0.2, 0.2, 0.98, 1, NULL, 'unassigned', ?, '2026-01-01')",
+                (mid, embedding_to_blob(vec)),
+            ).lastrowid
+        )
+
+    with TestClient(app) as client:
+        # 1. Label fid1 as a new person
+        r_lbl = client.post(
+            "/api/ai/faces/label",
+            json={"face_id": fid1, "name": "잘못지정", "add_as_prototype": True, "run_reid_now": False},
+        )
+        assert r_lbl.status_code == 200
+        pid = r_lbl.json()["person_id"]
+
+        # 2. Ignore proposal fid2
+        r_ign = client.post("/api/ai/faces/proposals/ignore", json={"face_ids": [fid2]})
+        assert r_ign.status_code == 200
+
+        # 3. History lists both actions newest-first
+        r_hist = client.get("/api/ai/faces/history")
+        assert r_hist.status_code == 200
+        items = r_hist.json()["items"]
+        assert len(items) == 2
+        assert items[0]["action_type"] == "proposal_ignore"
+        assert items[1]["action_type"] == "label"
+        assert items[1]["person_name"] == "잘못지정"
+
+        # 4. Undo label -> fid1 back to unassigned, prototype deleted, empty newly-created person deleted
+        label_hist_id = items[1]["id"]
+        r_undo1 = client.post(f"/api/ai/faces/history/{label_hist_id}/undo")
+        assert r_undo1.status_code == 200
+        assert r_undo1.json()["restored_faces"] == 1
+        assert r_undo1.json()["reid_queued"] is True
+
+        # Double undo returns 409 Conflict
+        assert client.post(f"/api/ai/faces/history/{label_hist_id}/undo").status_code == 409
+
+        with state.db.read() as conn:
+            f1 = conn.execute("SELECT person_id, match_state FROM face_detections WHERE id=?", (fid1,)).fetchone()
+            assert (f1["person_id"], f1["match_state"]) == (None, "unassigned")
+            assert conn.execute("SELECT COUNT(*) FROM face_prototypes WHERE face_id=?", (fid1,)).fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM people WHERE id=?", (pid,)).fetchone()[0] == 0
+
+        # 5. Undo proposal ignore -> fid2 returns to unassigned
+        ign_hist_id = items[0]["id"]
+        r_undo2 = client.post(f"/api/ai/faces/history/{ign_hist_id}/undo")
+        assert r_undo2.status_code == 200
+        with state.db.read() as conn:
+            f2 = conn.execute("SELECT match_state FROM face_detections WHERE id=?", (fid2,)).fetchone()
+            assert f2["match_state"] == "unassigned"
