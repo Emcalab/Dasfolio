@@ -388,10 +388,42 @@ export const api = {
 
   getDashboard: () => apiFetch<DashboardPayload>('/api/dashboard'),
 
-  getTimelineBuckets: () =>
-    apiFetch<{
+  getTimelineBuckets: (filter?: MediaFilter) => {
+    const p = new URLSearchParams()
+    if (filter) {
+      if (filter.q) p.set('q', filter.q)
+      if (filter.storage_id != null) p.set('storage_id', String(filter.storage_id))
+      if (filter.dir_path != null) p.set('dir_path', filter.dir_path)
+      if (filter.media_type) p.set('media_type', filter.media_type)
+      if (filter.raw_ext) p.set('raw_ext', filter.raw_ext)
+      if (filter.raw_pair_filter) p.set('raw_pair_filter', filter.raw_pair_filter)
+      if (filter.stack_pairs !== undefined) p.set('stack_pairs', String(filter.stack_pairs))
+      if (filter.tag_ids?.length) {
+        p.set('tag_ids', filter.tag_ids.join(','))
+        if (filter.tag_match === 'or') p.set('tag_match', 'or')
+      }
+      if (filter.album_id != null) p.set('album_id', String(filter.album_id))
+      if (filter.person_id != null) p.set('person_id', String(filter.person_id))
+      if (filter.place_country) p.set('place_country', filter.place_country)
+      if (filter.place_admin1) p.set('place_admin1', filter.place_admin1)
+      if (filter.place_admin2) p.set('place_admin2', filter.place_admin2)
+      if (filter.gps_source) p.set('gps_source', filter.gps_source)
+      if (filter.min_lat != null) p.set('min_lat', String(filter.min_lat))
+      if (filter.max_lat != null) p.set('max_lat', String(filter.max_lat))
+      if (filter.min_lon != null) p.set('min_lon', String(filter.min_lon))
+      if (filter.max_lon != null) p.set('max_lon', String(filter.max_lon))
+      if (filter.camera_model) p.set('camera_model', filter.camera_model)
+      if (filter.lens_model) p.set('lens_model', filter.lens_model)
+      if (filter.favorite) p.set('favorite', 'true')
+      if (filter.min_rating) p.set('min_rating', String(filter.min_rating))
+      if (filter.pick_flag) p.set('pick_flag', filter.pick_flag)
+      if (filter.sort) p.set('sort', filter.sort)
+    }
+    const qs = p.toString()
+    return apiFetch<{
       buckets: Array<{ year: number; month: number | null; count: number }>
-    }>('/api/timeline/buckets'),
+    }>(`/api/timeline/buckets${qs ? `?${qs}` : ''}`)
+  },
 
   getRawSummary: () =>
     apiFetch<{

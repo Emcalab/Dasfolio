@@ -222,7 +222,40 @@ export const mobileApi = {
 
   // Library & Browse
   getDashboard: () => request<MobileDashboardPayload>('/dashboard'),
-  getTimelineBuckets: () => request<{ buckets: MobileTimelineBucket[] }>('/timeline/buckets'),
+  getTimelineBuckets: (filter?: MobileFilter) => {
+    const qs = new URLSearchParams()
+    if (filter) {
+      if (filter.q) qs.set('q', filter.q)
+      if (filter.media_type) qs.set('media_type', filter.media_type)
+      if (filter.raw_ext) qs.set('raw_ext', filter.raw_ext)
+      if (filter.raw_pair_filter) qs.set('raw_pair_filter', filter.raw_pair_filter)
+      if (filter.stack_pairs !== undefined) qs.set('stack_pairs', String(filter.stack_pairs))
+      if (filter.storage_id != null) qs.set('storage_id', String(filter.storage_id))
+      if (filter.favorite != null) qs.set('favorite', String(filter.favorite))
+      if (filter.rating != null) qs.set('rating', String(filter.rating))
+      if (filter.min_rating != null) qs.set('min_rating', String(filter.min_rating))
+      if (filter.pick_flag) qs.set('pick_flag', filter.pick_flag)
+      if (filter.place_country) qs.set('place_country', filter.place_country)
+      if (filter.gps_source) qs.set('gps_source', filter.gps_source)
+      if (filter.camera_model) qs.set('camera_model', filter.camera_model)
+      if (filter.lens_model) qs.set('lens_model', filter.lens_model)
+      if (filter.dir_path != null) qs.set('dir_path', filter.dir_path)
+      if (filter.album_id != null) qs.set('album_id', String(filter.album_id))
+      if (filter.tag_id != null) qs.set('tag_id', String(filter.tag_id))
+      if (filter.tag_ids?.length) {
+        for (const id of filter.tag_ids) qs.append('tag_ids', String(id))
+        if (filter.tag_match === 'or') qs.set('tag_match', 'or')
+      }
+      if (filter.person_id != null) qs.set('person_id', String(filter.person_id))
+      if (filter.min_lat != null) qs.set('min_lat', String(filter.min_lat))
+      if (filter.max_lat != null) qs.set('max_lat', String(filter.max_lat))
+      if (filter.min_lon != null) qs.set('min_lon', String(filter.min_lon))
+      if (filter.max_lon != null) qs.set('max_lon', String(filter.max_lon))
+      if (filter.sort) qs.set('sort', filter.sort)
+    }
+    const suffix = qs.toString()
+    return request<{ buckets: MobileTimelineBucket[] }>(`/timeline/buckets${suffix ? `?${suffix}` : ''}`)
+  },
   getStatus: () => request<MobileStatusPayload>('/status'),
   getFacets: () => request<MobileFacetsPayload>('/facets'),
   listTags: (params: { category?: string; q?: string; limit?: number } = {}) => {

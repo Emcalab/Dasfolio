@@ -231,6 +231,8 @@ class Filters(BaseModel):
     pick_flag: str | None = None
     year: int | None = None
     month: int | None = None
+    start_year: int | None = Field(default=None, ge=1900, le=2100)
+    start_month: int | None = Field(default=None, ge=1, le=12)
     place_country: str | None = None
     gps_source: str | None = None
     camera_model: str | None = None
@@ -285,6 +287,21 @@ def conditions(filters, device):
     clauses, args = [VISIBLE], []
     if filters.year is not None or filters.month is not None:
         clauses.append("m.date_source IS NOT 'mtime'")
+    if filters.start_year is not None:
+        order_dir = "ASC" if getattr(filters, "sort", "newest") == "oldest" else "DESC"
+        key = timeline_key(order_dir)
+        if order_dir == "DESC":
+            if filters.start_month is not None and filters.start_month < 12:
+                bound = f"{filters.start_year:04d}-{filters.start_month + 1:02d}-01"
+            else:
+                bound = f"{filters.start_year + 1:04d}-01-01"
+            clauses.append(f"({key}, m.id) < (?, 0)")
+            args.append(bound)
+        else:
+            month_val = filters.start_month if filters.start_month is not None else 1
+            bound = f"{filters.start_year:04d}-{month_val:02d}-01"
+            clauses.append(f"({key}, m.id) > (?, 0)")
+            args.append(bound)
     if filters.dir_path is not None:
         require(device, "search:folders")
     if filters.person_id is not None:
@@ -1203,10 +1220,20 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             return summary
 
     @app.get(BASE + "/timeline/buckets")
-    def timeline(device=library):
-        return {"buckets": rows(f"""SELECT capture_year year,capture_month month,count(*) count
-            FROM media_items m WHERE {VISIBLE} AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
-            GROUP BY year,month ORDER BY year DESC,month DESC""")}
+    def timeline(req: Filters = Query(), device=library):
+        base_filters = req.model_copy(
+            update={"year": None, "month": None, "start_year": None, "start_month": None}
+        )
+        where, args = conditions(base_filters, device)
+        order_dir = "ASC" if req.sort == "oldest" else "DESC"
+        return {
+            "buckets": rows(
+                f"""SELECT m.capture_year year, m.capture_month month, count(*) count
+            FROM media_items m WHERE {where} AND m.capture_year IS NOT NULL AND m.date_source IS NOT 'mtime'
+            GROUP BY year, month ORDER BY year {order_dir}, month {order_dir}""",
+                args,
+            )
+        }
 
     @app.get(BASE + "/facets")
     def facets(device=library):

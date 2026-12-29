@@ -11,11 +11,15 @@ import {
   toggleMediaType,
   type MobileDirectoryItem,
   type MobileFilter,
+  type MobileMediaItem,
   type MobileMediaPage,
+  type MobileTimelineBucket,
 } from '@contracts/types'
 import { buildMediaImageSource, mobileApi } from '@/api/client'
 import { MediaTile } from '@/components/MediaTile'
 import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
+import { TimelineDateScrubber } from '@/components/TimelineDateScrubber'
+import type { ScrubberStop } from '@/utils/timelineScrubber'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
@@ -54,9 +58,52 @@ export const MediaGrid = React.memo(function MediaGrid({
   const [page, setPage] = useState<MobileMediaPage>({ items: [], total: 0 })
   const [busy, setBusy] = useState<'refresh' | 'more' | null>('refresh')
   const [failed, setFailed] = useState(false)
+  const [buckets, setBuckets] = useState<MobileTimelineBucket[]>([])
+  const [jumpTarget, setJumpTarget] = useState<{ year: number; month: number; label: string } | null>(null)
+  const [visibleDate, setVisibleDate] = useState<string | null>(null)
+  const listRef = useRef<any>(null)
+  const viewabilityConfigRef = useRef({ itemVisiblePercentThreshold: 20 })
+  const onViewableItemsChangedRef = useRef(
+    ({ viewableItems }: { viewableItems: Array<{ item?: MobileMediaItem }> }) => {
+      const first = viewableItems.find((v) => v.item?.captured_at)?.item?.captured_at
+      if (first) setVisibleDate(first)
+    },
+  )
   const generation = useRef(0)
   const loading = useRef(false)
   const abortRef = useRef<AbortController | null>(null)
+
+  React.useEffect(() => {
+    setJumpTarget(null)
+    setVisibleDate(null)
+    if (semantic && filter.q) {
+      setBuckets([])
+      return
+    }
+    let active = true
+    mobileApi
+      .getTimelineBuckets(filter)
+      .then((res) => {
+        if (active) setBuckets(res.buckets)
+      })
+      .catch(() => {
+        if (active) setBuckets([])
+      })
+    return () => {
+      active = false
+    }
+  }, [filter, semantic])
+
+  const effectiveQueryFilter = React.useMemo<MobileFilter>(() => {
+    if (!jumpTarget) return filter
+    return {
+      ...filter,
+      year: undefined,
+      month: undefined,
+      start_year: jumpTarget.year,
+      start_month: jumpTarget.month,
+    }
+  }, [filter, jumpTarget])
 
   const fetchPage = useCallback(async (offset = 0) => {
     if (offset && loading.current) return
@@ -70,7 +117,7 @@ export const MediaGrid = React.memo(function MediaGrid({
     setBusy(offset ? 'more' : 'refresh')
     setFailed(false)
     try {
-      const next = await loadPage(filter, semantic, offset, controller.signal)
+      const next = await loadPage(effectiveQueryFilter, semantic, offset, controller.signal)
       if (generation.current !== id || controller.signal.aborted) return
       setPage(prev => offset ? {
         items: prev.items.concat(next.items),
@@ -85,7 +132,18 @@ export const MediaGrid = React.memo(function MediaGrid({
         setBusy(null)
       }
     }
-  }, [filter, semantic])
+  }, [effectiveQueryFilter, semantic])
+
+  const handleScrubberJump = useCallback((stop: ScrubberStop, isFirstStop: boolean) => {
+    if (isFirstStop) {
+      setJumpTarget(null)
+      setVisibleDate(null)
+    } else {
+      setJumpTarget({ year: stop.year, month: stop.month, label: stop.label })
+      setVisibleDate(`${stop.year}-${String(stop.month).padStart(2, '0')}-01`)
+    }
+    listRef.current?.scrollToOffset?.({ offset: 0, animated: false })
+  }, [])
 
   React.useEffect(() => {
     onLoadingChange?.(busy === 'refresh')
@@ -124,27 +182,57 @@ export const MediaGrid = React.memo(function MediaGrid({
     [page.items, setIds, tileSize],
   )
 
-  return <FlashList
-    data={page.items}
-    numColumns={3}
-    keyboardShouldPersistTaps="handled"
-    keyExtractor={item => String(item.id)}
-    refreshing={busy === 'refresh'}
-    onRefresh={() => fetchPage()}
-    onEndReached={() => {
-      if (!failed && page.items.length < page.total) void fetchPage(page.items.length)
-    }}
-    ListHeaderComponent={page.items.length ? (
-      <Text style={[TABULAR_NUMS, { color: colors.textSecondary, margin: 12 }]}>
-        {page.total.toLocaleString()}개{semantic && filter.q ? ' · AI 상위 200개 내 검색' : ''}
-      </Text>
-    ) : null}
-    ListEmptyComponent={!busy && !failed ? <EmptyState title="미디어가 없습니다" /> : null}
-    ListFooterComponent={failed ? (
-      <EmptyState title="미디어를 불러오지 못했습니다" actionLabel="다시 시도" onAction={() => fetchPage()} />
-    ) : busy === 'more' ? <ActivityIndicator color={colors.text} style={{ margin: 16 }} /> : null}
-    renderItem={renderItem}
-  />
+  return (
+    <View style={{ flex: 1, position: 'relative' }}>
+      <FlashList
+        ref={listRef}
+        data={page.items}
+        numColumns={3}
+        keyboardShouldPersistTaps="handled"
+        keyExtractor={item => String(item.id)}
+        viewabilityConfig={viewabilityConfigRef.current}
+        onViewableItemsChanged={onViewableItemsChangedRef.current}
+        refreshing={busy === 'refresh'}
+        onRefresh={() => fetchPage()}
+        onEndReached={() => {
+          if (!failed && page.items.length < page.total) void fetchPage(page.items.length)
+        }}
+        ListHeaderComponent={page.items.length ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', margin: 12 }}>
+            <Text style={[TABULAR_NUMS, { color: colors.textSecondary }]}>
+              {page.total.toLocaleString()}개{semantic && filter.q ? ' · AI 상위 200개 내 검색' : ''}
+            </Text>
+            {jumpTarget ? (
+              <Pressable
+                onPress={() => {
+                  setJumpTarget(null)
+                  setVisibleDate(null)
+                  listRef.current?.scrollToOffset?.({ offset: 0, animated: false })
+                }}
+                hitSlop={8}
+              >
+                <Text style={[TABULAR_NUMS, { color: colors.accent, fontSize: 12, fontWeight: '600' }]}>
+                  {jumpTarget.label}부터 · 맨 위로
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+        ListEmptyComponent={!busy && !failed ? <EmptyState title="미디어가 없습니다" /> : null}
+        ListFooterComponent={failed ? (
+          <EmptyState title="미디어를 불러오지 못했습니다" actionLabel="다시 시도" onAction={() => fetchPage()} />
+        ) : busy === 'more' ? <ActivityIndicator color={colors.text} style={{ margin: 16 }} /> : null}
+        renderItem={renderItem}
+      />
+      {!(semantic && filter.q) && buckets.length >= 2 ? (
+        <TimelineDateScrubber
+          buckets={buckets}
+          activeDate={visibleDate ?? page.items[0]?.captured_at ?? null}
+          onJump={handleScrubberJump}
+        />
+      ) : null}
+    </View>
+  )
 })
 
 const COLLECTION_MEDIA_TYPES = [

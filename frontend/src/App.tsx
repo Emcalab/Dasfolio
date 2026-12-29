@@ -41,6 +41,8 @@ import { AIInstallProgressModal } from './components/AIInstallProgressModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
 import { FolderTreeView, type PickedFolderMap } from './components/FolderTreeView'
 import { PublicShareModal } from './components/PublicShareModal'
+import { TimelineDateScrubber } from './components/TimelineDateScrubber'
+import { buildJumpCursor, type ScrubberStop, type TimelineBucket } from './utils/timelineScrubber'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
@@ -575,6 +577,9 @@ export default function App() {
   const mediaReqSeqRef = useRef(0)
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
   const loadingMediaRef = useRef(false)
+  const [scrubberBuckets, setScrubberBuckets] = useState<TimelineBucket[]>([])
+  const [jumpTarget, setJumpTarget] = useState<{ year: number; month: number; label: string } | null>(null)
+  const [visibleDateKey, setVisibleDateKey] = useState<string | null>(null)
 
   const loadMedia = useCallback(
     async (reset: boolean, cursorArg?: { captured_at: string; id: number } | null) => {
@@ -592,7 +597,7 @@ export default function App() {
           setStackState('idle')
           setNextCursor(null)
         } else {
-          const res = await api.queryMedia(effectiveFilter, reset ? null : cursorArg, 120, stackSimilar)
+          const res = await api.queryMedia(effectiveFilter, reset ? (cursorArg ?? null) : cursorArg, 120, stackSimilar)
           if (seq !== mediaReqSeqRef.current) return
           setItems((prev) => {
             if (reset) return res.items
@@ -645,7 +650,25 @@ export default function App() {
   useEffect(() => {
     if (tab === 'timeline' || tab === 'raw') {
       setSelectedIds(new Set())
+      setJumpTarget(null)
+      setVisibleDateKey(null)
       loadMedia(true)
+      if (!(semanticMode && effectiveFilter.q)) {
+        let cancelled = false
+        api
+          .getTimelineBuckets(effectiveFilter)
+          .then((r) => {
+            if (!cancelled) setScrubberBuckets(r.buckets)
+          })
+          .catch(() => {
+            if (!cancelled) setScrubberBuckets([])
+          })
+        return () => {
+          cancelled = true
+        }
+      } else {
+        setScrubberBuckets([])
+      }
     }
     if (tab === 'raw') api.getRawSummary().then(setRawSummary).catch(() => {})
     if (tab === 'directories') api.getDirectories().then((r) => setDirectories(r.directories)).catch(() => {})
@@ -654,7 +677,55 @@ export default function App() {
       api.listAlbums().then((r) => setAlbums(r.albums)).catch(() => {})
       api.listSmartCategories().then((r) => setSmartCategories(r.smart_categories)).catch(() => {})
     }
-  }, [tab, effectiveFilter, loadMedia])
+  }, [tab, effectiveFilter, semanticMode, loadMedia])
+
+  useEffect(() => {
+    if ((tab !== 'timeline' && tab !== 'raw') || scrubberBuckets.length < 2) return
+    let rafId = 0
+    const onScroll = () => {
+      if (rafId) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0
+        const sections = document.querySelectorAll<HTMLElement>('[data-scrubber-date]')
+        let best: string | null = null
+        for (const el of sections) {
+          const top = el.getBoundingClientRect().top
+          if (top <= 160) {
+            best = el.dataset.scrubberDate || null
+          } else {
+            if (!best) best = el.dataset.scrubberDate || null
+            break
+          }
+        }
+        if (best) setVisibleDateKey(best)
+      })
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', onScroll)
+      if (rafId) window.cancelAnimationFrame(rafId)
+    }
+  }, [tab, scrubberBuckets.length])
+
+  const handleScrubberJump = useCallback(
+    (stop: ScrubberStop, isFirstStop: boolean) => {
+      setSelectedIds(new Set())
+      if (isFirstStop) {
+        setJumpTarget(null)
+        setVisibleDateKey(null)
+        void loadMedia(true, null)
+      } else {
+        const sort = effectiveFilter.sort === 'oldest' ? 'oldest' : 'newest'
+        setJumpTarget({ year: stop.year, month: stop.month, label: stop.label })
+        setVisibleDateKey(`${stop.year}-${String(stop.month).padStart(2, '0')}`)
+        void loadMedia(true, buildJumpCursor(stop.year, stop.month, sort))
+      }
+      if (typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: 0 })
+      }
+    },
+    [effectiveFilter.sort, loadMedia],
+  )
 
   useEffect(() => {
     if (filter.album_id == null) {
@@ -2831,15 +2902,34 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-between text-[11px] text-[#636366] tabular-nums">
-                    <span>
-                      {total.toLocaleString()}항목 중 {items.length.toLocaleString()}개 표시
+                  <div className="flex items-center justify-between text-[11px] text-[#636366] tabular-nums flex-wrap gap-2">
+                    <span className="flex items-center flex-wrap gap-2">
+                      <span>
+                        {total.toLocaleString()}항목 중 {items.length.toLocaleString()}개 표시
+                      </span>
+                      {jumpTarget && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#0A84FF]/15 border border-[#0A84FF]/35 text-[#60A5FA] text-[11px] font-medium">
+                          <Calendar className="w-3 h-3" />
+                          {jumpTarget.label}부터 보는 중
+                          <button
+                            onClick={() => {
+                              setJumpTarget(null)
+                              setVisibleDateKey(null)
+                              void loadMedia(true, null)
+                              if (typeof window.scrollTo === 'function') window.scrollTo({ top: 0 })
+                            }}
+                            className="ml-1 text-white/90 hover:text-white underline"
+                          >
+                            맨 위로
+                          </button>
+                        </span>
+                      )}
                       {stackSimilar && stackState === 'pending' && (
-                        <span role="status" className="ml-3 text-[#98989D]">비슷한 사진 정리 중…</span>
+                        <span role="status" className="ml-1 text-[#98989D]">비슷한 사진 정리 중…</span>
                       )}
                       {stackSimilar && stackState === 'ready' && (
                         <button disabled={selectedIds.size > 0 || loadingMedia}
-                          className="ml-3 text-[#0A84FF] disabled:text-[#98989D]"
+                          className="ml-1 text-[#0A84FF] disabled:text-[#98989D]"
                           onClick={() => void loadMedia(true)}>사진 묶음 반영하기</button>
                       )}
                     </span>
@@ -2853,9 +2943,22 @@ export default function App() {
                     )}
                   </div>
 
+                  {!(semanticMode && effectiveFilter.q) && effectiveFilter.month == null && scrubberBuckets.length >= 2 && (
+                    <TimelineDateScrubber
+                      buckets={
+                        effectiveFilter.year != null
+                          ? scrubberBuckets.filter((b) => b.year === effectiveFilter.year)
+                          : scrubberBuckets
+                      }
+                      activeDateKey={visibleDateKey ?? items[0]?.captured_at ?? null}
+                      onJump={handleScrubberJump}
+                    />
+                  )}
+
                   {groupedItems.map((grp) => (
                     <section
                       key={grp.dateKey}
+                      data-scrubber-date={grp.dateKey}
                       className="space-y-2 p-1 -m-1"
                       style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 280px' }}
                     >
