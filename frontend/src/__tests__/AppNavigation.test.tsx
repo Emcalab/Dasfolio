@@ -590,4 +590,93 @@ describe('App Sidebar Actions', () => {
       }),
     )
   })
+
+  it('preserves folder selections across folder preview -> back button and allows resetting via 선택 초기화', async () => {
+    vi.spyOn(api, 'getDirectories').mockResolvedValue({
+      directories: [
+        {
+          storage_id: 1,
+          storage_name: 'MainDAS',
+          storage_status: 'online',
+          dir_path: '2025/Tokyo',
+          item_count: 10,
+          raw_count: 0,
+          video_count: 0,
+          total_bytes: 1000,
+          cover_media_id: 1,
+        },
+        {
+          storage_id: 1,
+          storage_name: 'MainDAS',
+          storage_status: 'online',
+          dir_path: '2025/Seoul',
+          item_count: 8,
+          raw_count: 0,
+          video_count: 0,
+          total_bytes: 800,
+          cover_media_id: 2,
+        },
+      ],
+    })
+
+    render(<App />)
+
+    // Navigate to 폴더 tab and check parent '2025' (selects 2025 + Tokyo + Seoul)
+    fireEvent.click(screen.getAllByText('폴더')[0])
+    const parentBox = (await screen.findByLabelText('2025 연동 선택')) as HTMLInputElement
+    fireEvent.click(parentBox)
+    expect(parentBox.checked).toBe(true)
+
+    // Click 'Tokyo' folder name to preview photos in Timeline
+    fireEvent.click(screen.getByText('Tokyo'))
+
+    // Back button appears with preserved selection count
+    const backBtn = await screen.findByRole('button', { name: /← 폴더 목록으로 돌아가기/ })
+    expect(backBtn).toBeInTheDocument()
+    fireEvent.click(backBtn)
+
+    // Selections are preserved upon returning to 폴더 tab
+    const restoredParent = (await screen.findByLabelText('2025 연동 선택')) as HTMLInputElement
+    expect(restoredParent.checked).toBe(true)
+
+    // User can clear preserved selections in 1 click via '선택 초기화'
+    fireEvent.click(screen.getByRole('button', { name: '선택 초기화' }))
+    expect((screen.getByLabelText('2025 연동 선택') as HTMLInputElement).checked).toBe(false)
+
+    // Regression: after an append increments clearSelectionKey (> 0), remounting via preview -> back must still preserve new selections
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        {
+          id: 9,
+          name: '여행 모음',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 5,
+          rules: [],
+        },
+      ],
+    })
+    vi.spyOn(api, 'saveToAlbumFromFilter').mockResolvedValue({
+      ok: true,
+      album_id: 9,
+      album_name: '여행 모음',
+      added_count: 8,
+      total_in_album: 13,
+      total_rules: 1,
+    })
+
+    fireEvent.click(screen.getByLabelText('Seoul 연동 선택'))
+    fireEvent.click(screen.getByRole('button', { name: /앨범에 추가 · 연동/ }))
+    fireEvent.click(await screen.findByText('새 앨범으로 저장'))
+    await waitFor(() =>
+      expect((screen.getByLabelText('Seoul 연동 선택') as HTMLInputElement).checked).toBe(false),
+    )
+
+    // Now select Tokyo AFTER clearSelectionKey incremented, preview Tokyo, and return via back button
+    fireEvent.click(screen.getByLabelText('Tokyo 연동 선택'))
+    fireEvent.click(screen.getByText('Tokyo'))
+    fireEvent.click(await screen.findByRole('button', { name: /← 폴더 목록으로 돌아가기/ }))
+    expect((await screen.findByLabelText('Tokyo 연동 선택') as HTMLInputElement).checked).toBe(true)
+  })
 })

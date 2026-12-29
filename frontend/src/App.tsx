@@ -38,7 +38,7 @@ import { api, formatBytes, formatDuration } from './api'
 import { AddStorageModal } from './components/AddStorageModal'
 import { AIInstallProgressModal } from './components/AIInstallProgressModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
-import { FolderTreeView } from './components/FolderTreeView'
+import { FolderTreeView, type PickedFolderMap } from './components/FolderTreeView'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
@@ -284,6 +284,12 @@ export default function App() {
   const [savingToAlbum, setSavingToAlbum] = useState(false)
   const [saveAlbumError, setSaveAlbumError] = useState<string | null>(null)
   const [folderSelectionClearKey, setFolderSelectionClearKey] = useState(0)
+  const [folderPicked, setFolderPicked] = useState<PickedFolderMap>({})
+  const [folderCollapsedKeys, setFolderCollapsedKeys] = useState<Set<string>>(new Set())
+  const [quickTargetAlbumId, setQuickTargetAlbumId] = useState<string>('')
+  const [quickAppendingFolders, setQuickAppendingFolders] = useState(false)
+  const folderScrollTopRef = useRef<number>(0)
+  const restoreFolderScrollRef = useRef<boolean>(false)
   const [lastAppendAlbumId, setLastAppendAlbumId] = useState<string>('')
   const [showAlbumRulesPanel, setShowAlbumRulesPanel] = useState(false)
   const [editingAlbumRule, setEditingAlbumRule] = useState<{
@@ -948,8 +954,10 @@ export default function App() {
       setSaveAlbumDesc('')
       if (saveAlbumMode === 'append' || linkedFolders.length > 0) {
         setLastAppendAlbumId(String(res.album_id))
+        setQuickTargetAlbumId(String(res.album_id))
       }
       if (linkedFolders.length > 0) {
+        setFolderPicked({})
         setFolderSelectionClearKey((k) => k + 1)
       }
       if (saveAlbumSource === 'selection') setSelectedIds(new Set())
@@ -969,6 +977,41 @@ export default function App() {
       notify(msg)
     } finally {
       setSavingToAlbum(false)
+    }
+  }
+
+  async function handleQuickAppendFolders(
+    albumId: number,
+    folders: { storage_id: number; dir_path: string }[],
+    clearSelection = false,
+  ) {
+    if (!folders.length) return
+    setQuickAppendingFolders(true)
+    try {
+      const res = await api.saveToAlbumFromFilter({
+        mode: 'append',
+        album_id: albumId,
+        auto_add: true,
+        recursive: true,
+        folders,
+        filter: { stack_pairs: false },
+      })
+      setLastAppendAlbumId(String(res.album_id))
+      setQuickTargetAlbumId(String(res.album_id))
+      if (clearSelection) {
+        setFolderPicked({})
+        setFolderSelectionClearKey((k) => k + 1)
+      }
+      notify(
+        `'${res.album_name}'에 누적 추가 완료 (+${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장 · 누적 조건 ${res.total_rules ?? 1}개)`,
+      )
+      const alb = await api.listAlbums()
+      setAlbums(alb.albums)
+      loadMetaState()
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '앨범 누적 추가 실패')
+    } finally {
+      setQuickAppendingFolders(false)
     }
   }
 
@@ -1011,9 +1054,13 @@ export default function App() {
     setCreatingAlbum(true)
     setAlbumFormError(null)
     try {
-      await api.createAlbum(clean, description.trim())
+      const created = await api.createAlbum(clean, description.trim())
       const res = await api.listAlbums()
       setAlbums(res.albums)
+      if (tab === 'directories' && created?.id != null) {
+        setQuickTargetAlbumId(String(created.id))
+        setLastAppendAlbumId(String(created.id))
+      }
       setNewAlbumName('')
       setModalAlbumName('')
       setModalAlbumDesc('')
@@ -1029,6 +1076,18 @@ export default function App() {
       setCreatingAlbum(false)
     }
   }
+
+  useEffect(() => {
+    if (tab === 'directories' && restoreFolderScrollRef.current) {
+      restoreFolderScrollRef.current = false
+      const targetTop = folderScrollTopRef.current
+      window.requestAnimationFrame(() => {
+        if (typeof window.scrollTo === 'function') {
+          window.scrollTo({ top: targetTop })
+        }
+      })
+    }
+  }, [tab])
 
   async function openCurrentFolderInFinder(storageId: number, dirPath: string) {
     try {
@@ -2379,6 +2438,7 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setLastAppendAlbumId(String(activeAlbum.id))
+                            setQuickTargetAlbumId(String(activeAlbum.id))
                             setTab('directories')
                           }}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-white text-[11px] font-medium transition"
@@ -2543,11 +2603,11 @@ export default function App() {
                 </div>
               )}
 
-              {/* Active Directory Bar with Open in Finder */}
+              {/* Active Directory Bar with Back to Folders & Open in Finder */}
               {filter.dir_path != null && filter.storage_id != null && (
-                <div className="flex items-center justify-between rounded-lg bg-white/[0.05] px-3 py-1.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/[0.05] px-3 py-1.5 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
-                    {filter.album_id != null && albumInnerView === 'folders' && (
+                    {filter.album_id != null && albumInnerView === 'folders' ? (
                       <button
                         type="button"
                         onClick={() =>
@@ -2557,13 +2617,50 @@ export default function App() {
                       >
                         ← 폴더 목록
                       </button>
-                    )}
+                    ) : filter.album_id == null ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          restoreFolderScrollRef.current = true
+                          setTab('directories')
+                        }}
+                        className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.09] hover:bg-white/[0.16] text-[#F5F5F7] text-[11px] font-medium transition"
+                      >
+                        ← 폴더 목록으로 돌아가기
+                        {Object.keys(folderPicked).length > 0 && (
+                          <span className="px-1.5 py-0.2 rounded-full bg-[#0A84FF]/25 text-[#64B5FF] text-[10px] tabular-nums">
+                            선택 {Object.keys(folderPicked).length}
+                          </span>
+                        )}
+                      </button>
+                    ) : null}
                     <span className="font-mono text-[#E5E5EA] truncate">
                       /{filter.dir_path || '루트'}{' '}
                       <span className="text-[#636366]">({total.toLocaleString()})</span>
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    {filter.album_id == null && quickTargetAlbumId && (() => {
+                      const qAlb = albums.find((a) => String(a.id) === quickTargetAlbumId)
+                      if (!qAlb) return null
+                      return (
+                        <button
+                          type="button"
+                          disabled={quickAppendingFolders}
+                          onClick={() =>
+                            handleQuickAppendFolders(
+                              qAlb.id,
+                              [{ storage_id: filter.storage_id!, dir_path: filter.dir_path! }],
+                              false,
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#30D158]/18 hover:bg-[#30D158]/28 border border-[#30D158]/35 text-[#30D158] text-[11px] font-medium disabled:opacity-45 transition"
+                        >
+                          <Plus className="w-3 h-3" />
+                          ‘{qAlb.name}’에 누적 추가
+                        </button>
+                      )
+                    })()}
                     {isLocalClient && (
                       <button
                         onClick={() =>
@@ -2988,13 +3085,33 @@ export default function App() {
             ) : (
               <FolderTreeView
                 directories={visibleDirs}
+                allDirectories={directories}
                 isLocalClient={isLocalClient}
+                albums={albums}
                 clearSelectionKey={folderSelectionClearKey}
+                picked={folderPicked}
+                onPickedChange={setFolderPicked}
+                collapsedKeys={folderCollapsedKeys}
+                onCollapsedKeysChange={setFolderCollapsedKeys}
+                quickTargetAlbumId={quickTargetAlbumId}
+                onQuickTargetAlbumChange={(id) => {
+                  setQuickTargetAlbumId(id)
+                  if (id) setLastAppendAlbumId(id)
+                }}
+                quickAppending={quickAppendingFolders}
+                onQuickAppendFolders={handleQuickAppendFolders}
+                onOpenCreateAlbum={() => {
+                  setModalAlbumName('')
+                  setModalAlbumDesc('')
+                  setAlbumFormError(null)
+                  setShowCreateAlbumModal(true)
+                }}
                 onLink={folders => openSaveToAlbumModal('filter', {
                   folders, filter: { stack_pairs: false },
                   name: folders[0].dir_path.split('/').pop() || storages.find(s => s.id === folders[0].storage_id)?.name || '',
                 })}
                 onSelectFolder={(storageId, dirPath) => {
+                  folderScrollTopRef.current = window.scrollY || 0
                   setSearchInput('')
                   setSemanticMode(false)
                   setFilter({
