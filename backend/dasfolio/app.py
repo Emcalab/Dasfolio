@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from . import __version__
 from .ai_face import (
     build_representative_face_proposals,
     deduplicate_same_name_people,
@@ -471,7 +472,7 @@ def create_app(
                 except Exception:
                     pass
 
-    app = FastAPI(title="Dasfolio API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Dasfolio API", version=__version__, lifespan=lifespan)
     app.state.dasfolio = state
 
     app.add_middleware(
@@ -583,7 +584,7 @@ def create_app(
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "0.1.0",
+            "version": __version__,
             "auth_mode": state.bootstrap.auth_mode,
             "indexer_state": state.indexer.get_status()["state"],
         }
