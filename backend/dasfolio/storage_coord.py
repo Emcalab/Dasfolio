@@ -84,7 +84,9 @@ class StorageOperationCoordinator:
     """Coordinates active DAS operations (reads, uploads, SHA, publish) with safe-eject and device revocation."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # Use RLock so a Python cyclic GC finalizing an abandoned StreamingResponse generator
+        # on the same thread inside `with self._lock:` can never self-deadlock on `__exit__`.
+        self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._next_id = 1
         self._active: dict[int, _ActiveOp] = {}
@@ -119,6 +121,17 @@ class StorageOperationCoordinator:
     ) -> Iterator[threading.Event]:
         """Register an in-flight storage operation; yields cancel_event set on quiesce or device revoke."""
         norm_vol = (volume_uuid or "").strip() or None
+        # Allocate Event and _ActiveOp BEFORE acquiring self._lock so allocation-triggered GC
+        # cannot run generator finalizers while holding the coordinator lock.
+        cancel_ev = threading.Event()
+        op = _ActiveOp(
+            op_id=0,
+            storage_id=storage_id,
+            kind=kind,
+            device_id=device_id,
+            volume_uuid=norm_vol,
+            cancel_event=cancel_ev,
+        )
         with self._lock:
             if (
                 self._quiesce_all
@@ -128,13 +141,7 @@ class StorageOperationCoordinator:
                 raise StorageQuiescingError("DAS 안전 분리 또는 종료 중이라 저장소 작업이 일시 중단되었습니다.")
             op_id = self._next_id
             self._next_id += 1
-            op = _ActiveOp(
-                op_id=op_id,
-                storage_id=storage_id,
-                kind=kind,
-                device_id=device_id,
-                volume_uuid=norm_vol,
-            )
+            op.op_id = op_id
             self._active[op_id] = op
         try:
             yield op.cancel_event

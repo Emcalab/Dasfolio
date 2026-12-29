@@ -75,6 +75,22 @@ export function DetailModal({
   const [isDragging, setIsDragging] = useState(false)
   const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const detailReqSeqRef = useRef(0)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+
+  useEffect(() => {
+    const vid = videoRef.current
+    return () => {
+      if (vid) {
+        try {
+          vid.pause()
+          vid.removeAttribute('src')
+          vid.load()
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  }, [mediaId, item?.id, item?.media_type])
 
   function applyZoom(next: number) {
     const clamped = Math.max(1, Math.min(5, Math.round(next * 100) / 100))
@@ -375,11 +391,14 @@ export function DetailModal({
           item.media_type === 'video' ? (
             item.is_online ? (
               <video
+                ref={videoRef}
                 key={item.id}
                 src={item.original_url}
                 poster={item.thumb_url}
                 controls
                 autoPlay
+                playsInline
+                preload="metadata"
                 className="max-h-full max-w-full rounded-md bg-black"
               />
             ) : (
