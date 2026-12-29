@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any
 
-from .utils import utcnow_iso
+
+def utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 FACE_HISTORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS face_action_history (
