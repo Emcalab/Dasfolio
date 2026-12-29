@@ -149,7 +149,30 @@ export function PeopleAIView({
   const [editingPersonName, setEditingPersonName] = useState('')
   const [mergeSource, setMergeSource] = useState('')
   const [mergeTarget, setMergeTarget] = useState('')
+  const [peopleSort, setPeopleSort] = useState<'count' | 'name'>(() => {
+    try {
+      return window.localStorage.getItem('dasfolio_people_sort') === 'name' ? 'name' : 'count'
+    } catch {
+      return 'count'
+    }
+  })
   const peopleSortedByName = useMemo(() => [...people].sort(comparePersonNames), [people])
+  const displayedPeople = useMemo(() => {
+    if (peopleSort === 'name') return peopleSortedByName
+    return [...people].sort((a, b) => {
+      if (b.photo_count !== a.photo_count) return b.photo_count - a.photo_count
+      return comparePersonNames(a, b)
+    })
+  }, [people, peopleSort, peopleSortedByName])
+
+  const changePeopleSort = (mode: 'count' | 'name') => {
+    setPeopleSort(mode)
+    try {
+      window.localStorage.setItem('dasfolio_people_sort', mode)
+    } catch {
+      // ignore storage errors
+    }
+  }
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
   const batchReviewing = operation?.startsWith('batch:') ?? false
 
@@ -691,44 +714,77 @@ export function PeopleAIView({
       {/* People Grid (Apple Photos People Circles) */}
       {subTab === 'people' && (
         <section className="space-y-5">
-          {people.length >= 2 && (
-            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-4 py-3 flex flex-wrap items-center gap-2 text-xs">
-              <GitMerge className="w-3.5 h-3.5 text-[#98989D]" />
-              <span className="text-[#98989D]">인물 병합</span>
-              <select
-                aria-label="합칠 인물"
-                value={mergeSource}
-                onChange={(e) => setMergeSource(e.target.value)}
-                className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
-              >
-                <option value="">합칠 인물...</option>
-                {peopleSortedByName.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.photo_count})
-                  </option>
-                ))}
-              </select>
-              <span className="text-[#636366]">→</span>
-              <select
-                aria-label="대상 인물"
-                value={mergeTarget}
-                onChange={(e) => setMergeTarget(e.target.value)}
-                className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
-              >
-                <option value="">대상 인물...</option>
-                {peopleSortedByName.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.photo_count})
-                  </option>
-                ))}
-              </select>
-              <button
-                disabled={labeling}
-                onClick={() => runOperation('merge', handleMerge)}
-                className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium"
-              >
-                {operation === 'merge' ? '병합 중…' : '병합'}
-              </button>
+          {people.length > 0 && (
+            <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              {people.length >= 2 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <GitMerge className="w-3.5 h-3.5 text-[#98989D]" />
+                  <span className="text-[#98989D]">인물 병합</span>
+                  <select
+                    aria-label="합칠 인물"
+                    value={mergeSource}
+                    onChange={(e) => setMergeSource(e.target.value)}
+                    className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
+                  >
+                    <option value="">합칠 인물...</option>
+                    {peopleSortedByName.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.photo_count})
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-[#636366]">→</span>
+                  <select
+                    aria-label="대상 인물"
+                    value={mergeTarget}
+                    onChange={(e) => setMergeTarget(e.target.value)}
+                    className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
+                  >
+                    <option value="">대상 인물...</option>
+                    {peopleSortedByName.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.photo_count})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    disabled={labeling}
+                    onClick={() => runOperation('merge', handleMerge)}
+                    className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium"
+                  >
+                    {operation === 'merge' ? '병합 중…' : '병합'}
+                  </button>
+                </div>
+              ) : (
+                <div />
+              )}
+
+              <div className="inline-flex items-center gap-1 rounded-lg bg-[#111113] border border-white/[0.08] p-0.5">
+                <button
+                  type="button"
+                  aria-pressed={peopleSort === 'count'}
+                  onClick={() => changePeopleSort('count')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                    peopleSort === 'count'
+                      ? 'bg-[#0A84FF] text-white'
+                      : 'text-[#98989D] hover:text-white'
+                  }`}
+                >
+                  사진 많은 순
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={peopleSort === 'name'}
+                  onClick={() => changePeopleSort('name')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                    peopleSort === 'name'
+                      ? 'bg-[#0A84FF] text-white'
+                      : 'text-[#98989D] hover:text-white'
+                  }`}
+                >
+                  이름순 (ㄱㄴㄷ)
+                </button>
+              </div>
             </div>
           )}
 
@@ -738,7 +794,7 @@ export function PeopleAIView({
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-6 pt-2">
-              {people.map((p) => (
+              {displayedPeople.map((p) => (
                 <div key={p.id} className="group flex flex-col items-center text-center gap-2">
                   <div
                     onClick={() => onJumpToPerson({ person_id: p.id, stack_pairs: true }, p.name)}

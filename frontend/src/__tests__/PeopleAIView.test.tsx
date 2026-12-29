@@ -162,5 +162,16 @@ it('sorts person merge dropdown options in Korean ㄱㄴㄷ then ABC order', asy
     .slice(1)
     .map((o) => o.textContent)
   expect(optionLabels).toEqual(['가람 (20)', '나영 (10)', '하늘 (40)', 'Alice (30)', 'Charlie (50)'])
+
+  // Grid defaults to photo_count descending, then switches to Korean ㄱㄴㄷ -> ABC on toggle
+  const getGridNames = () =>
+    Array.from(document.querySelectorAll('.grid .font-medium')).map((el) => el.textContent)
+  expect(getGridNames()).toEqual(['Charlie', '하늘', 'Alice', '가람', '나영'])
+
+  fireEvent.click(screen.getByRole('button', { name: '이름순 (ㄱㄴㄷ)' }))
+  expect(getGridNames()).toEqual(['가람', '나영', '하늘', 'Alice', 'Charlie'])
+
+  fireEvent.click(screen.getByRole('button', { name: '사진 많은 순' }))
+  expect(getGridNames()).toEqual(['Charlie', '하늘', 'Alice', '가람', '나영'])
   vi.restoreAllMocks()
 })
