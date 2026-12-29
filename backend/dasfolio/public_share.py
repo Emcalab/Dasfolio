@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 
 # Decoder safety ceiling against decompression bombs
 MAX_DECODER_PIXELS = 150_000_000
+MAX_MEDIA_BYTES_V1 = 24 * 1024 * 1024  # Safely below Worker's 25 MiB per-media ceiling
 DFTP_MAGIC = b"DFTP01"
 THUMBS_PER_PACK = 48
 PIN_RE = re.compile(r"^[A-Za-z0-9]{6,16}$")
@@ -686,6 +687,112 @@ def verify_clean_jpeg(jpeg_path: Path) -> None:
         pos += seg_len
 
 
+def _is_valid_jpeg_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(3) == b"\xff\xd8\xff"
+    except OSError:
+        return False
+
+
+def _extract_normalized_exif_bytes(im: Image.Image) -> bytes | None:
+    """Extract EXIF bytes with Orientation reset to 1 (pixels already transposed)."""
+    try:
+        exif = im.getexif()
+        if exif:
+            exif[0x0112] = 1
+            raw = exif.tobytes()
+            if raw:
+                return raw
+    except Exception:
+        pass
+    raw_info = im.info.get("exif")
+    return raw_info if isinstance(raw_info, (bytes, bytearray)) and raw_info else None
+
+
+def _copy_raw_exif_with_exiftool(src_path: Path, dest_jpeg: Path) -> None:
+    """Best-effort copy of camera/GPS/EXIF metadata from RAW source into converted JPEG."""
+    exiftool = shutil.which("exiftool")
+    if not exiftool:
+        return
+    try:
+        subprocess.run(
+            [
+                exiftool,
+                "-q",
+                "-q",
+                "-TagsFromFile",
+                str(src_path),
+                "-all:all",
+                "-Orientation=1",
+                "-n",
+                "-overwrite_original",
+                str(dest_jpeg),
+            ],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _save_jpeg_under_limit(
+    img: Image.Image,
+    tmp_jpeg: Path,
+    *,
+    max_bytes: int,
+    exif_bytes: bytes | None,
+    icc_bytes: bytes | None,
+) -> tuple[int, int]:
+    """Save full-res JPEG preserving EXIF/ICC; step down quality/edge only if > max_bytes."""
+    attempts: list[tuple[int | None, int]] = [
+        (None, 94),
+        (None, 88),
+        (None, 82),
+        (4096, 86),
+        (2560, 85),
+    ]
+    for edge, quality in attempts:
+        candidate = img
+        if edge is not None and max(img.size) > edge:
+            candidate = img.copy()
+            candidate.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+        save_kwargs: dict[str, Any] = {
+            "format": "JPEG",
+            "quality": quality,
+            "optimize": True,
+            "progressive": True,
+        }
+        if exif_bytes:
+            save_kwargs["exif"] = exif_bytes
+        if icc_bytes:
+            save_kwargs["icc_profile"] = icc_bytes
+        try:
+            candidate.save(tmp_jpeg, **save_kwargs)
+        except Exception:
+            # Retry without exif only if malformed exif crashes encoder
+            save_kwargs.pop("exif", None)
+            candidate.save(tmp_jpeg, **save_kwargs)
+        if tmp_jpeg.stat().st_size <= max_bytes:
+            return candidate.size
+    return candidate.size
+
+
+def _build_thumb_webp(im_srgb: Image.Image, thumb_edge: int, thumb_quality: int) -> bytes:
+    thumb_img = im_srgb.copy()
+    thumb_img.thumbnail((thumb_edge, thumb_edge), Image.Resampling.LANCZOS)
+    thumb_buf = io.BytesIO()
+    thumb_img.save(
+        thumb_buf,
+        format="WEBP",
+        quality=thumb_quality,
+        method=4,
+        icc_profile=_get_srgb_profile_bytes(),
+    )
+    return thumb_buf.getvalue()
+
+
 def sanitize_photo_for_share(
     src_path: Path,
     media_type: str,
@@ -695,19 +802,95 @@ def sanitize_photo_for_share(
     thumb_edge: int = 480,
     jpeg_quality: int = 85,
     thumb_quality: int = 78,
+    preserve_original: bool = True,
 ) -> tuple[int, int, int, bytes]:
-    """Convert photo/RAW to verified zero-EXIF sRGB JPEG + 480px WebP thumbnail bytes.
+    """Prepare photo/RAW for sharing + 480px WebP thumbnail bytes.
+
+    By default (`preserve_original=True`):
+    - Original JPEGs (<= 24 MiB) are copied byte-for-byte untouched (original resolution,
+      quality, EXIF/GPS, XMP/IPTC, and ICC profile 100% preserved).
+    - Non-JPEG photos (HEIC/PNG/WebP/TIFF) and oversized JPEGs are encoded at full resolution
+      as high-quality JPEGs with EXIF (Orientation normalized to 1) and ICC preserved.
+    - RAW files are converted at full resolution and receive original EXIF via exiftool when available.
 
     Returns (width, height, jpeg_bytes_size, thumb_webp_bytes).
     """
     prev_max_pixels = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = MAX_DECODER_PIXELS
     try:
+        dest_jpeg.parent.mkdir(parents=True, exist_ok=True)
+        tmp_jpeg = dest_jpeg.with_suffix(".tmp.jpg")
+
+        if preserve_original:
+            is_jpeg_ext = src_path.suffix.lower() in (".jpg", ".jpeg")
+            if (
+                media_type != "raw"
+                and is_jpeg_ext
+                and _is_valid_jpeg_file(src_path)
+                and src_path.stat().st_size <= MAX_MEDIA_BYTES_V1
+            ):
+                # Byte-for-byte original JPEG passthrough (zero re-encoding, full EXIF preserved)
+                with Image.open(src_path) as raw_im:
+                    raw_im.load()
+                    icc_orig = raw_im.info.get("icc_profile")
+                    transposed = ImageOps.exif_transpose(raw_im)
+                    if icc_orig and "icc_profile" not in transposed.info:
+                        transposed.info["icc_profile"] = icc_orig
+                    w, h = transposed.size
+                    thumb_srgb = _convert_image_to_clean_srgb(transposed)
+                shutil.copyfile(src_path, tmp_jpeg)
+                os.replace(tmp_jpeg, dest_jpeg)
+                jpeg_size = dest_jpeg.stat().st_size
+                return w, h, jpeg_size, _build_thumb_webp(thumb_srgb, thumb_edge, thumb_quality)
+
+            if media_type == "raw":
+                opened = _open_raw_as_pil(src_path, prefer_embedded=True)
+                icc_orig = opened.info.get("icc_profile")
+                rgb_img = opened if opened.mode == "RGB" else _convert_image_to_clean_srgb(opened)
+                w, h = _save_jpeg_under_limit(
+                    rgb_img,
+                    tmp_jpeg,
+                    max_bytes=MAX_MEDIA_BYTES_V1,
+                    exif_bytes=None,
+                    icc_bytes=icc_orig or _get_srgb_profile_bytes(),
+                )
+                _copy_raw_exif_with_exiftool(src_path, tmp_jpeg)
+                os.replace(tmp_jpeg, dest_jpeg)
+                jpeg_size = dest_jpeg.stat().st_size
+                thumb_srgb = _convert_image_to_clean_srgb(opened)
+                return w, h, jpeg_size, _build_thumb_webp(thumb_srgb, thumb_edge, thumb_quality)
+
+            # Non-JPEG photo (HEIC/PNG/WebP/TIFF) or oversized (>24 MiB) JPEG
+            with Image.open(src_path) as raw_im:
+                raw_im.load()
+                icc_orig = raw_im.info.get("icc_profile")
+                # Transpose FIRST using original EXIF Orientation, THEN normalize EXIF Orientation=1
+                transposed = ImageOps.exif_transpose(raw_im)
+                exif_bytes = _extract_normalized_exif_bytes(raw_im)
+                if icc_orig and "icc_profile" not in transposed.info:
+                    transposed.info["icc_profile"] = icc_orig
+                if transposed.mode == "RGB":
+                    save_img = transposed
+                    save_icc = icc_orig or _get_srgb_profile_bytes()
+                else:
+                    save_img = _convert_image_to_clean_srgb(transposed)
+                    save_icc = _get_srgb_profile_bytes()
+                w, h = _save_jpeg_under_limit(
+                    save_img,
+                    tmp_jpeg,
+                    max_bytes=MAX_MEDIA_BYTES_V1,
+                    exif_bytes=exif_bytes,
+                    icc_bytes=save_icc,
+                )
+                os.replace(tmp_jpeg, dest_jpeg)
+                jpeg_size = dest_jpeg.stat().st_size
+                thumb_srgb = _convert_image_to_clean_srgb(transposed)
+                return w, h, jpeg_size, _build_thumb_webp(thumb_srgb, thumb_edge, thumb_quality)
+
+        # Legacy explicit strip mode (preserve_original=False)
         if media_type == "raw":
             opened = _open_raw_as_pil(src_path, prefer_embedded=True)
-            icc_orig = opened.info.get("icc_profile")
             clean_rgb = _convert_image_to_clean_srgb(opened)
-            del icc_orig
         else:
             with Image.open(src_path) as raw_im:
                 raw_im.load()
@@ -722,8 +905,6 @@ def sanitize_photo_for_share(
         full_img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
         w, h = full_img.size
 
-        dest_jpeg.parent.mkdir(parents=True, exist_ok=True)
-        tmp_jpeg = dest_jpeg.with_suffix(".tmp.jpg")
         full_img.save(
             tmp_jpeg,
             format="JPEG",
@@ -735,19 +916,7 @@ def sanitize_photo_for_share(
         verify_clean_jpeg(tmp_jpeg)
         os.replace(tmp_jpeg, dest_jpeg)
         jpeg_size = dest_jpeg.stat().st_size
-
-        # Build 480px WebP thumbnail from the already ICC-converted sRGB image
-        thumb_img = full_img.copy()
-        thumb_img.thumbnail((thumb_edge, thumb_edge), Image.Resampling.LANCZOS)
-        thumb_buf = io.BytesIO()
-        thumb_img.save(
-            thumb_buf,
-            format="WEBP",
-            quality=thumb_quality,
-            method=4,
-            icc_profile=_get_srgb_profile_bytes(),
-        )
-        return w, h, jpeg_size, thumb_buf.getvalue()
+        return w, h, jpeg_size, _build_thumb_webp(full_img, thumb_edge, thumb_quality)
     finally:
         Image.MAX_IMAGE_PIXELS = prev_max_pixels
 
@@ -1199,12 +1368,19 @@ class PublicShareManager:
                 )
             )
 
+        estimated_bytes = 0
+        for p in online_photos:
+            if p.media_type != "raw" and p.abs_path.suffix.lower() in (".jpg", ".jpeg"):
+                estimated_bytes += min(p.file_size, MAX_MEDIA_BYTES_V1) + 60_000
+            else:
+                estimated_bytes += min(max(p.file_size, 1_500_000), 6_000_000) + 60_000
+
         return {
             "online_photos": online_photos,
             "skipped_videos": skipped_videos,
             "offline_by_storage": offline_by_storage,
             "offline_count": sum(offline_by_storage.values()),
-            "estimated_bytes": len(online_photos) * 1_600_000,  # ~1.6 MB avg web JPEG + thumb
+            "estimated_bytes": estimated_bytes,
         }
 
     def preflight(

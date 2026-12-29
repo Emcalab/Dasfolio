@@ -142,21 +142,49 @@ def test_validate_worker_url_blocks_ssrf_and_invalid_urls():
             validate_worker_url(bad, resolve_dns=False)
 
 
-def test_sanitize_photo_strips_all_exif_and_builds_valid_dftp_pack(tmp_path: Path):
+def test_sanitize_photo_preserves_original_jpeg_and_exif_by_default(tmp_path: Path):
     src = _make_jpeg_with_gps_exif(tmp_path / "with_gps.jpg")
     # Confirm input truly has EXIF (so verify_clean_jpeg fails on raw input)
     with pytest.raises(MetadataSanitizationError):
         verify_clean_jpeg(src)
 
-    out_jpg = tmp_path / "clean.jpg"
-    w, h, size, thumb_webp = sanitize_photo_for_share(src, "photo", out_jpg)
+    # Default mode: original JPEG is passed through byte-for-byte with EXIF/GPS preserved
+    out_orig = tmp_path / "orig.jpg"
+    w, h, size, thumb_webp = sanitize_photo_for_share(src, "photo", out_orig)
     assert (w, h) == (600, 400)
-    assert size > 0
+    assert size == src.stat().st_size
+    assert out_orig.read_bytes() == src.read_bytes()
     assert thumb_webp[:4] == b"RIFF" and thumb_webp[8:12] == b"WEBP"
+    with Image.open(out_orig) as preserved:
+        ex = preserved.getexif()
+        assert ex.get(271) == "Apple"
+        assert ex.get(272) == "iPhone 16 Pro"
+        assert ex.get_ifd(34853).get(1) == "N"
 
-    # Output JPEG MUST have zero EXIF/XMP/IPTC/COM markers and valid sRGB ICC
-    verify_clean_jpeg(out_jpg)
-    with Image.open(out_jpg) as cleaned:
+    # Non-JPEG (PNG with EXIF + Orientation=6): converted at full res with EXIF preserved & Orientation=1
+    png_src = tmp_path / "with_exif.png"
+    im = Image.new("RGB", (320, 200), color=(40, 120, 200))
+    ex_png = im.getexif()
+    ex_png[271] = "Canon"
+    ex_png[272] = "EOS R8"
+    ex_png[274] = 6
+    ex_png[34853] = {1: "N", 2: (37.0, 33.0, 59.0)}
+    im.save(png_src, format="PNG", exif=ex_png.tobytes())
+    out_from_png = tmp_path / "from_png.jpg"
+    pw, ph, psize, _ = sanitize_photo_for_share(png_src, "photo", out_from_png)
+    assert (pw, ph) == (200, 320)  # exif_transpose rotated 320x200 -> 200x320
+    assert psize > 0
+    with Image.open(out_from_png) as conv:
+        ex_out = conv.getexif()
+        assert ex_out.get(271) == "Canon"
+        assert ex_out.get(274) == 1
+        assert ex_out.get_ifd(34853).get(1) == "N"
+
+    # Explicit strip mode (preserve_original=False) still strips all EXIF/XMP/IPTC/COM
+    out_clean = tmp_path / "clean.jpg"
+    sanitize_photo_for_share(src, "photo", out_clean, preserve_original=False)
+    verify_clean_jpeg(out_clean)
+    with Image.open(out_clean) as cleaned:
         assert len(cleaned.getexif()) == 0
         assert cleaned.info.get("icc_profile") is not None
 

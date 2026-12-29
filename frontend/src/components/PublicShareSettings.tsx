@@ -105,7 +105,7 @@ export function PublicShareSettings({ isLocalClient, onNotify }: Props) {
             외부 링크 공유 (Cloudflare R2 + Worker · BYOC)
           </h3>
           <p className="text-xs text-[#98989D] mt-1 leading-relaxed">
-            내 Mac 포트를 단 1개도 열지 않고, 선택한 사진의 EXIF·GPS를 제거한 사본만 본인 Cloudflare R2에 임시 업로드해 만료 링크로 공유합니다.
+            내 Mac 포트를 단 1개도 열지 않고, 선택한 사진 원본(EXIF 보존)을 본인 Cloudflare R2에 임시 업로드해 만료 링크로 공유합니다.
           </p>
         </div>
         <span

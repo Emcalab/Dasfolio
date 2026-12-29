@@ -317,7 +317,7 @@ export function PublicShareModal({
                     : job.status === 'cancelled'
                       ? '공유 취소됨'
                       : job.phase === 'converting'
-                        ? `EXIF 제거 · 웹 변환 중 (${job.converted_items}/${job.total_items})`
+                        ? `원본 사진 · 썸네일 준비 중 (${job.converted_items}/${job.total_items})`
                         : job.phase === 'uploading'
                           ? `Cloudflare R2 업로드 중 (${job.uploaded_items}/${job.total_items} · ${formatBytes(job.uploaded_bytes)})`
                           : '공유 링크 게시 확정 중...'}
@@ -378,7 +378,7 @@ export function PublicShareModal({
                 </div>
                 <div className="text-[11px] text-[#30D158] flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Display P3 → sRGB 색감 보존 · GPS/EXIF/폴더명 100% 제거 후 비공개 R2 업로드</span>
+                  <span>원본 화질 · EXIF 보존 (폴더명·로컬 경로 미포함) · 비공개 R2 업로드</span>
                 </div>
                 {preflight.skipped_videos > 0 && (
                   <div className="text-[11px] text-[#FF9F0A]">

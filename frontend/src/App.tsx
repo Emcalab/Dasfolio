@@ -2323,7 +2323,7 @@ export default function App() {
                                   })
                                 }
                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#64D2FF]/15 hover:bg-[#64D2FF]/25 border border-[#64D2FF]/35 text-[#64D2FF] transition"
-                                title="이 앨범의 사진을 EXIF 제거 후 만료 링크로 외부 공유합니다"
+                                title="이 앨범의 사진을 만료 링크로 외부 공유합니다"
                               >
                                 <Link2 className="w-3 h-3" />
                                 링크 공유
@@ -3879,7 +3879,7 @@ export default function App() {
                 })
               }
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#64D2FF]/15 hover:bg-[#64D2FF]/25 border border-[#64D2FF]/35 text-[#64D2FF] font-medium transition"
-              title="선택한 사진을 EXIF 제거 후 만료 웹 링크로 외부 공유합니다"
+              title="선택한 사진을 만료 웹 링크로 외부 공유합니다"
             >
               <Link2 className="w-3 h-3" />
               링크 공유
