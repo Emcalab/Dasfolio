@@ -180,3 +180,110 @@ def test_chunked_semantic_search_db_top_k_accuracy(
     filtered = semantic_search_db(db, "sunset", top_k=2, min_score=0.01, chunk_size=2,
                                   groups=groups, allowed_ids={mid for mid, _ in hits[1:]})
     assert filtered == [hits[1], hits[3]]
+
+
+def test_face_reid_group_mode_prevents_centroid_dilution_and_allows_same_photo_multi_match(
+    tmp_path: Path,
+) -> None:
+    from dasfolio.ai_face import run_high_precision_reid
+
+    db = Database(tmp_path / "group_reid.db")
+
+    # Four mutually orthogonal unit embeddings (simulating 4 distinct colleagues)
+    e = np.eye(512, dtype=np.float32)
+    v0, v1, v2, v3 = e[0], e[1], e[2], e[3]
+
+    with db.write() as conn:
+        sid = int(
+            conn.execute(
+                "INSERT INTO storages (name, root_abs_path, last_mount_path, status, created_at, updated_at) "
+                "VALUES ('S', '/tmp', '/', 'online', '2026-01-01', '2026-01-01')"
+            ).lastrowid
+        )
+        mids = []
+        for i in range(5):
+            mid = int(
+                conn.execute(
+                    "INSERT INTO media_items ("
+                    "storage_id, rel_path, dir_path, filename, stem, ext, media_type, "
+                    "file_size, mtime_ns, created_at, updated_at"
+                    ") VALUES (?, ?, '', ?, ?, '.jpg', 'photo', 100, ?, '2026-01-01', '2026-01-01')",
+                    (sid, f"g_{i}.jpg", f"g_{i}.jpg", f"g_{i}", i),
+                ).lastrowid
+            )
+            mids.append(mid)
+
+        pid = int(
+            conn.execute(
+                "INSERT INTO people (name, cover_face_id, hidden, is_group, created_at, updated_at) "
+                "VALUES ('시큐아이', NULL, 0, 0, '2026-01-01', '2026-01-01')"
+            ).lastrowid
+        )
+        # 4 completely distinct people registered as prototypes on one person_id
+        for idx, vec in enumerate((v0, v1, v2, v3)):
+            fid = int(
+                conn.execute(
+                    "INSERT INTO face_detections ("
+                    "media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass, "
+                    "person_id, match_state, embedding_blob, created_at"
+                    ") VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', ?, '2026-01-01')",
+                    (mids[idx], pid, embedding_to_blob(vec)),
+                ).lastrowid
+            )
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) "
+                "VALUES (?, ?, 1, 'user', '2026-01-01')",
+                (pid, fid),
+            )
+
+        # Group photo (mids[4]) containing TWO colleagues (v0 and v1) in the same image
+        f_colleague_a = int(
+            conn.execute(
+                "INSERT INTO face_detections ("
+                "media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass, "
+                "person_id, match_state, embedding_blob, created_at"
+                ") VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.98, 1, NULL, 'unassigned', ?, '2026-01-01')",
+                (mids[4], embedding_to_blob(v0)),
+            ).lastrowid
+        )
+        f_colleague_b = int(
+            conn.execute(
+                "INSERT INTO face_detections ("
+                "media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass, "
+                "person_id, match_state, embedding_blob, created_at"
+                ") VALUES (?, 0.5, 0.1, 0.2, 0.2, 0.98, 1, NULL, 'unassigned', ?, '2026-01-01')",
+                (mids[4], embedding_to_blob(v1)),
+            ).lastrowid
+        )
+
+    # 1) With is_group=0 (default individual mode):
+    #    Centroid is diluted (dot=0.5 => score = 0.72*1.0 + 0.28*0.5 = 0.86) and same-photo exclusion
+    #    allows at most 1 auto_confirmed face in mids[4].
+    run_high_precision_reid(db, auto_threshold=0.90, review_threshold=0.70, margin_threshold=0.05)
+    with db.read() as conn:
+        rows_ind = {
+            int(r["id"]): (r["match_state"], float(r["match_score"] or 0.0))
+            for r in conn.execute(
+                "SELECT id, match_state, match_score FROM face_detections WHERE id IN (?, ?)",
+                (f_colleague_a, f_colleague_b),
+            ).fetchall()
+        }
+    assert rows_ind[f_colleague_a][0] != "auto_confirmed"
+    assert rows_ind[f_colleague_b][0] != "auto_confirmed"
+    assert rows_ind[f_colleague_a][1] == pytest.approx(0.86, abs=1e-3)
+
+    # 2) Enable is_group=1:
+    #    Pure max-prototype matching (score=1.0) + same-photo multi-match => BOTH colleagues auto_confirmed!
+    with db.write() as conn:
+        conn.execute("UPDATE people SET is_group = 1 WHERE id = ?", (pid,))
+    run_high_precision_reid(db, auto_threshold=0.90, review_threshold=0.70, margin_threshold=0.05)
+    with db.read() as conn:
+        rows_grp = {
+            int(r["id"]): (r["person_id"], r["match_state"], float(r["match_score"] or 0.0))
+            for r in conn.execute(
+                "SELECT id, person_id, match_state, match_score FROM face_detections WHERE id IN (?, ?)",
+                (f_colleague_a, f_colleague_b),
+            ).fetchall()
+        }
+    assert rows_grp[f_colleague_a] == (pid, "auto_confirmed", pytest.approx(1.0, abs=1e-3))
+    assert rows_grp[f_colleague_b] == (pid, "auto_confirmed", pytest.approx(1.0, abs=1e-3))

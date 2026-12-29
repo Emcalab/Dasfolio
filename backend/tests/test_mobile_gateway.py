@@ -1150,3 +1150,83 @@ def test_multi_select_media_type_and_directory_cover(env):
     assert desk_feat[0]["id"] == best_id
     mob_feat = env.client.get(API + "/dashboard").json()["featured"]
     assert mob_feat[0]["id"] == best_id
+
+
+def test_filtered_timeline_buckets_and_date_jump(env):
+    """Filtered /timeline/buckets (desktop & mobile) and mobile start_year/start_month jump."""
+    login(env)
+    with env.state.db.write() as conn:
+        aid = conn.execute(
+            "INSERT INTO albums(name, created_at, updated_at) VALUES ('ScrubTrip', 'now', 'now')"
+        ).lastrowid
+        rows_to_add = [
+            ("2025/a.jpg", "2025", "a.jpg", "photo", "2025-03-10T10:00:00", 2025, 3, 1),
+            ("2024/b.jpg", "2024", "b.jpg", "photo", "2024-12-31T23:59:59", 2024, 12, 0),
+            ("2024/c.jpg", "2024", "c.jpg", "video", "2024-12-01T00:00:00", 2024, 12, 1),
+            ("2023/d.jpg", "2023", "d.jpg", "photo", "2023-08-15T12:00:00", 2023, 8, 0),
+            ("undated/u.jpg", "undated", "u.jpg", "photo", None, None, None, 0),
+        ]
+        inserted_ids = {}
+        for rel, dpath, fname, mtype, cap, yr, mo, fav in rows_to_add:
+            mid = conn.execute(
+                """INSERT INTO media_items(
+                    storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                    file_size, mtime_ns, captured_at, capture_year, capture_month,
+                    date_source, favorite, index_stage, created_at, updated_at
+                ) VALUES (
+                    1, ?, ?, ?, ?, '.jpg', ?, 1000, 1, ?, ?, ?,
+                    ?, ?, 'geocoded', 'now', 'now'
+                )""",
+                (rel, dpath, fname, fname[:-4], mtype, cap, yr, mo, "exif" if cap else None, fav),
+            ).lastrowid
+            inserted_ids[fname] = mid
+        # Put only 2024-12 (b.jpg) and 2023-08 (d.jpg) into ScrubTrip album
+        for fname in ("b.jpg", "d.jpg"):
+            conn.execute(
+                "INSERT INTO album_items(album_id, media_id, added_at) VALUES (?, ?, 'now')",
+                (aid, inserted_ids[fname]),
+            )
+
+    # 1. Filtered buckets by album_id (desktop + mobile)
+    expected_desc = [{"year": 2024, "month": 12, "count": 1}, {"year": 2023, "month": 8, "count": 1}]
+    expected_asc = list(reversed(expected_desc))
+    assert env.desktop.get("/api/timeline/buckets", params={"album_id": aid}).json()["buckets"] == expected_desc
+    assert env.desktop.get("/api/timeline/buckets", params={"album_id": aid, "sort": "oldest"}).json()["buckets"] == expected_asc
+    assert env.client.get(API + "/timeline/buckets", params={"album_id": aid}).json()["buckets"] == expected_desc
+    assert env.client.get(API + "/timeline/buckets", params={"album_id": aid, "sort": "oldest"}).json()["buckets"] == expected_asc
+
+    # 2. Filtered buckets by media_type / favorite ignore year/month so scrubber keeps full range
+    assert env.client.get(
+        API + "/timeline/buckets", params={"favorite": "true", "year": 2025}
+    ).json()["buckets"] == [
+        {"year": 2025, "month": 3, "count": 1},
+        {"year": 2024, "month": 12, "count": 1},
+    ]
+
+    # 3. Mobile start_year / start_month continuous jump (DESC includes Dec rollover + undated last)
+    desc_jump = env.client.post(
+        API + "/search",
+        json={"start_year": 2024, "start_month": 12, "sort": "newest", "limit": 50},
+    ).json()
+    desc_names = [item["filename"] for item in desc_jump["items"]]
+    assert "a.jpg" not in desc_names
+    assert desc_names[:3] == ["b.jpg", "c.jpg", "d.jpg"]
+    assert "u.jpg" in desc_names and desc_names.index("u.jpg") > desc_names.index("d.jpg")
+
+    # 4. Mobile start_year / start_month continuous jump (ASC starts at exact 2024-12-01 boundary)
+    asc_jump = env.client.post(
+        API + "/search",
+        json={"start_year": 2024, "start_month": 12, "sort": "oldest", "limit": 50},
+    ).json()
+    asc_names = [item["filename"] for item in asc_jump["items"]]
+    assert "d.jpg" not in asc_names
+    assert asc_names[:3] == ["c.jpg", "b.jpg", "a.jpg"]
+
+    # 5. Desktop cursor jump to 2024-12 (DESC) uses < ("2025-01-01", 0)
+    desk_jump = env.desktop.get(
+        "/api/media",
+        params={"cursor_captured_at": "2025-01-01", "cursor_id": 0, "sort": "newest", "limit": 50},
+    ).json()
+    desk_names = [item["filename"] for item in desk_jump["items"]]
+    assert "a.jpg" not in desk_names
+    assert desk_names[:3] == ["b.jpg", "c.jpg", "d.jpg"]

@@ -19,6 +19,7 @@ import {
   Image as ImageIcon,
   Layers,
   LayoutDashboard,
+  Link2,
   Loader2,
   MapPin,
   Maximize2,
@@ -39,6 +40,9 @@ import { AddStorageModal } from './components/AddStorageModal'
 import { AIInstallProgressModal } from './components/AIInstallProgressModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
 import { FolderTreeView, type PickedFolderMap } from './components/FolderTreeView'
+import { PublicShareModal } from './components/PublicShareModal'
+import { TimelineDateScrubber } from './components/TimelineDateScrubber'
+import { buildJumpCursor, type ScrubberStop, type TimelineBucket } from './utils/timelineScrubber'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
@@ -47,6 +51,7 @@ const DashboardView = lazy(() => import('./components/DashboardView').then((m) =
 const DetailModal = lazy(() => import('./components/DetailModal').then((m) => ({ default: m.DetailModal })))
 const MapPlacesView = lazy(() => import('./components/MapPlacesView').then((m) => ({ default: m.MapPlacesView })))
 const PeopleAIView = lazy(() => import('./components/PeopleAIView').then((m) => ({ default: m.PeopleAIView })))
+const PublicSharesView = lazy(() => import('./components/PublicSharesView').then((m) => ({ default: m.PublicSharesView })))
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
 
 function LazyViewFallback() {
@@ -59,7 +64,7 @@ function LazyViewFallback() {
 }
 
 export class LazyErrorBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; overlay?: boolean; onDismiss?: () => void },
   { hasError: boolean }
 > {
   state = { hasError: false }
@@ -71,18 +76,40 @@ export class LazyErrorBoundary extends Component<
   }
   render() {
     if (this.state.hasError) {
-      return (
-        <div className="flex-1 flex flex-col items-center justify-center gap-3 py-24 text-xs text-[#8E8E93]">
+      const content = (
+        <div className="flex flex-col items-center justify-center gap-3 py-24 text-xs text-[#8E8E93]">
           <p>화면을 불러오는 중 오류가 발생했습니다.</p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="px-3 py-1.5 rounded-lg bg-[#0A84FF] text-white font-medium"
-          >
-            새로고침
-          </button>
+          <div className="flex items-center gap-2">
+            {this.props.onDismiss && (
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ hasError: false })
+                  this.props.onDismiss?.()
+                }}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium"
+              >
+                닫기
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3 py-1.5 rounded-lg bg-[#0A84FF] text-white font-medium"
+            >
+              새로고침
+            </button>
+          </div>
         </div>
       )
+      if (this.props.overlay) {
+        return (
+          <div className="fixed inset-0 z-50 bg-[#0A0A0C]/90 backdrop-blur-xl flex items-center justify-center">
+            {content}
+          </div>
+        )
+      }
+      return <div className="flex-1 flex items-center justify-center">{content}</div>
     }
     return this.props.children
   }
@@ -292,6 +319,11 @@ export default function App() {
   const restoreFolderScrollRef = useRef<boolean>(false)
   const [lastAppendAlbumId, setLastAppendAlbumId] = useState<string>('')
   const [showAlbumRulesPanel, setShowAlbumRulesPanel] = useState(false)
+  const [publicShareTarget, setPublicShareTarget] = useState<{
+    albumId?: number
+    mediaIds?: number[]
+    sourceLabel: string
+  } | null>(null)
   const [editingAlbumRule, setEditingAlbumRule] = useState<{
     albumId: number
     albumName: string
@@ -545,6 +577,9 @@ export default function App() {
   const mediaReqSeqRef = useRef(0)
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
   const loadingMediaRef = useRef(false)
+  const [scrubberBuckets, setScrubberBuckets] = useState<TimelineBucket[]>([])
+  const [jumpTarget, setJumpTarget] = useState<{ year: number; month: number; label: string } | null>(null)
+  const [visibleDateKey, setVisibleDateKey] = useState<string | null>(null)
 
   const loadMedia = useCallback(
     async (reset: boolean, cursorArg?: { captured_at: string; id: number } | null) => {
@@ -562,7 +597,7 @@ export default function App() {
           setStackState('idle')
           setNextCursor(null)
         } else {
-          const res = await api.queryMedia(effectiveFilter, reset ? null : cursorArg, 120, stackSimilar)
+          const res = await api.queryMedia(effectiveFilter, reset ? (cursorArg ?? null) : cursorArg, 120, stackSimilar)
           if (seq !== mediaReqSeqRef.current) return
           setItems((prev) => {
             if (reset) return res.items
@@ -615,7 +650,25 @@ export default function App() {
   useEffect(() => {
     if (tab === 'timeline' || tab === 'raw') {
       setSelectedIds(new Set())
+      setJumpTarget(null)
+      setVisibleDateKey(null)
       loadMedia(true)
+      if (!(semanticMode && effectiveFilter.q)) {
+        let cancelled = false
+        api
+          .getTimelineBuckets(effectiveFilter)
+          .then((r) => {
+            if (!cancelled) setScrubberBuckets(r.buckets)
+          })
+          .catch(() => {
+            if (!cancelled) setScrubberBuckets([])
+          })
+        return () => {
+          cancelled = true
+        }
+      } else {
+        setScrubberBuckets([])
+      }
     }
     if (tab === 'raw') api.getRawSummary().then(setRawSummary).catch(() => {})
     if (tab === 'directories') api.getDirectories().then((r) => setDirectories(r.directories)).catch(() => {})
@@ -624,7 +677,55 @@ export default function App() {
       api.listAlbums().then((r) => setAlbums(r.albums)).catch(() => {})
       api.listSmartCategories().then((r) => setSmartCategories(r.smart_categories)).catch(() => {})
     }
-  }, [tab, effectiveFilter, loadMedia])
+  }, [tab, effectiveFilter, semanticMode, loadMedia])
+
+  useEffect(() => {
+    if ((tab !== 'timeline' && tab !== 'raw') || scrubberBuckets.length < 2) return
+    let rafId = 0
+    const onScroll = () => {
+      if (rafId) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0
+        const sections = document.querySelectorAll<HTMLElement>('[data-scrubber-date]')
+        let best: string | null = null
+        for (const el of sections) {
+          const top = el.getBoundingClientRect().top
+          if (top <= 160) {
+            best = el.dataset.scrubberDate || null
+          } else {
+            if (!best) best = el.dataset.scrubberDate || null
+            break
+          }
+        }
+        if (best) setVisibleDateKey(best)
+      })
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', onScroll)
+      if (rafId) window.cancelAnimationFrame(rafId)
+    }
+  }, [tab, scrubberBuckets.length])
+
+  const handleScrubberJump = useCallback(
+    (stop: ScrubberStop, isFirstStop: boolean) => {
+      setSelectedIds(new Set())
+      if (isFirstStop) {
+        setJumpTarget(null)
+        setVisibleDateKey(null)
+        void loadMedia(true, null)
+      } else {
+        const sort = effectiveFilter.sort === 'oldest' ? 'oldest' : 'newest'
+        setJumpTarget({ year: stop.year, month: stop.month, label: stop.label })
+        setVisibleDateKey(`${stop.year}-${String(stop.month).padStart(2, '0')}`)
+        void loadMedia(true, buildJumpCursor(stop.year, stop.month, sort))
+      }
+      if (typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: 0 })
+      }
+    },
+    [effectiveFilter.sort, loadMedia],
+  )
 
   useEffect(() => {
     if (filter.album_id == null) {
@@ -1203,6 +1304,12 @@ export default function App() {
       key: 'system',
       title: '관리 · 시스템',
       items: [
+        {
+          key: 'shares',
+          label: '외부 공유',
+          icon: Link2,
+          iconColor: 'text-[#64D2FF]',
+        },
         {
           key: 'audit',
           label: '인덱싱 검사',
@@ -2264,18 +2371,36 @@ export default function App() {
                         const activeAlbum = albums.find((a) => a.id === filter.album_id)
                         const ruleCount = activeAlbum?.rules?.length ?? 0
                         return (
-                          <button
-                            type="button"
-                            onClick={() => setShowAlbumRulesPanel((v) => !v)}
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition ${
-                              showAlbumRulesPanel || ruleCount > 0
-                                ? 'bg-[#0A84FF]/15 border-[#0A84FF]/35 text-[#64B5FF] hover:bg-[#0A84FF]/25'
-                                : 'bg-white/[0.06] border-white/[0.08] text-[#AEAEB2] hover:text-white'
-                            }`}
-                          >
-                            <Layers className="w-3 h-3" />
-                            연동 조건{ruleCount > 0 ? ` (${ruleCount})` : ''}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setShowAlbumRulesPanel((v) => !v)}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition ${
+                                showAlbumRulesPanel || ruleCount > 0
+                                  ? 'bg-[#0A84FF]/15 border-[#0A84FF]/35 text-[#64B5FF] hover:bg-[#0A84FF]/25'
+                                  : 'bg-white/[0.06] border-white/[0.08] text-[#AEAEB2] hover:text-white'
+                              }`}
+                            >
+                              <Layers className="w-3 h-3" />
+                              연동 조건{ruleCount > 0 ? ` (${ruleCount})` : ''}
+                            </button>
+                            {isLocalClient && activeAlbum && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPublicShareTarget({
+                                    albumId: activeAlbum.id,
+                                    sourceLabel: `앨범 ‘${activeAlbum.name}’`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#64D2FF]/15 hover:bg-[#64D2FF]/25 border border-[#64D2FF]/35 text-[#64D2FF] transition"
+                                title="이 앨범의 사진을 만료 링크로 외부 공유합니다"
+                              >
+                                <Link2 className="w-3 h-3" />
+                                링크 공유
+                              </button>
+                            )}
+                          </>
                         )
                       })()}
                     </>
@@ -2777,15 +2902,34 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-between text-[11px] text-[#636366] tabular-nums">
-                    <span>
-                      {total.toLocaleString()}항목 중 {items.length.toLocaleString()}개 표시
+                  <div className="flex items-center justify-between text-[11px] text-[#636366] tabular-nums flex-wrap gap-2">
+                    <span className="flex items-center flex-wrap gap-2">
+                      <span>
+                        {total.toLocaleString()}항목 중 {items.length.toLocaleString()}개 표시
+                      </span>
+                      {jumpTarget && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#0A84FF]/15 border border-[#0A84FF]/35 text-[#60A5FA] text-[11px] font-medium">
+                          <Calendar className="w-3 h-3" />
+                          {jumpTarget.label}부터 보는 중
+                          <button
+                            onClick={() => {
+                              setJumpTarget(null)
+                              setVisibleDateKey(null)
+                              void loadMedia(true, null)
+                              if (typeof window.scrollTo === 'function') window.scrollTo({ top: 0 })
+                            }}
+                            className="ml-1 text-white/90 hover:text-white underline"
+                          >
+                            맨 위로
+                          </button>
+                        </span>
+                      )}
                       {stackSimilar && stackState === 'pending' && (
-                        <span role="status" className="ml-3 text-[#98989D]">비슷한 사진 정리 중…</span>
+                        <span role="status" className="ml-1 text-[#98989D]">비슷한 사진 정리 중…</span>
                       )}
                       {stackSimilar && stackState === 'ready' && (
                         <button disabled={selectedIds.size > 0 || loadingMedia}
-                          className="ml-3 text-[#0A84FF] disabled:text-[#98989D]"
+                          className="ml-1 text-[#0A84FF] disabled:text-[#98989D]"
                           onClick={() => void loadMedia(true)}>사진 묶음 반영하기</button>
                       )}
                     </span>
@@ -2799,9 +2943,22 @@ export default function App() {
                     )}
                   </div>
 
+                  {!(semanticMode && effectiveFilter.q) && effectiveFilter.month == null && scrubberBuckets.length >= 2 && (
+                    <TimelineDateScrubber
+                      buckets={
+                        effectiveFilter.year != null
+                          ? scrubberBuckets.filter((b) => b.year === effectiveFilter.year)
+                          : scrubberBuckets
+                      }
+                      activeDateKey={visibleDateKey ?? items[0]?.captured_at ?? null}
+                      onJump={handleScrubberJump}
+                    />
+                  )}
+
                   {groupedItems.map((grp) => (
                     <section
                       key={grp.dateKey}
+                      data-scrubber-date={grp.dateKey}
                       className="space-y-2 p-1 -m-1"
                       style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 280px' }}
                     >
@@ -3694,6 +3851,14 @@ export default function App() {
           />
         )}
 
+        {tab === 'shares' && (
+          <PublicSharesView
+            isLocalClient={isLocalClient}
+            onOpenSettings={() => setTab('settings')}
+            onNotify={notify}
+          />
+        )}
+
         {tab === 'settings' && (
           <SettingsView
             settings={settings}
@@ -3806,6 +3971,23 @@ export default function App() {
             <Layers className="w-3 h-3" />
             앨범에 저장
           </button>
+
+          {isLocalClient && (
+            <button
+              type="button"
+              onClick={() =>
+                setPublicShareTarget({
+                  mediaIds: Array.from(selectedIds),
+                  sourceLabel: `선택한 ${selectedIds.size}장`,
+                })
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#64D2FF]/15 hover:bg-[#64D2FF]/25 border border-[#64D2FF]/35 text-[#64D2FF] font-medium transition"
+              title="선택한 사진을 만료 웹 링크로 외부 공유합니다"
+            >
+              <Link2 className="w-3 h-3" />
+              링크 공유
+            </button>
+          )}
 
           {albums.length > 0 && (
             <div className="flex items-center gap-1">
@@ -4453,7 +4635,13 @@ export default function App() {
       />
 
       {detailId != null && (
-        <LazyErrorBoundary>
+        <LazyErrorBoundary
+          overlay
+          onDismiss={() => {
+            setDetailId(null)
+            setDetailNavIds(null)
+          }}
+        >
           <Suspense fallback={null}>
             <DetailModal
               reid={aiStatus.reid}
@@ -4545,6 +4733,23 @@ export default function App() {
             </button>
           </form>
         </div>
+      )}
+
+      {publicShareTarget && (
+        <PublicShareModal
+          albumId={publicShareTarget.albumId}
+          mediaIds={publicShareTarget.mediaIds}
+          sourceLabel={publicShareTarget.sourceLabel}
+          onClose={() => setPublicShareTarget(null)}
+          onOpenSettings={() => {
+            setPublicShareTarget(null)
+            setTab('settings')
+          }}
+          onShareCreated={() => {
+            notify('외부 공유 링크를 생성했습니다.')
+          }}
+          onNotify={notify}
+        />
       )}
     </div>
   )

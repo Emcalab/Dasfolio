@@ -26,7 +26,7 @@ CREATE INDEX IF NOT EXISTS idx_face_proposal_rank ON face_detections(quality_pas
 for table, columns in (
     ("face_detections", "media_id,match_state,person_id,embedding_blob,quality_pass,det_score,"
                         "blur_score,pose_yaw,bbox_x,bbox_y,bbox_w,bbox_h"),
-    ("people", "name,cover_face_id,hidden,updated_at"),
+    ("people", "name,cover_face_id,hidden,is_group,updated_at"),
     ("face_prototypes", "person_id,face_id"),
     ("media_items", "is_missing,hidden,index_stage,index_error,filename,file_size"),
 ):

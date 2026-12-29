@@ -32,6 +32,8 @@ import { mobileApi } from '@/api/client'
 import { MetadataEditor } from '@/components/MetadataEditor'
 import { MediaTile } from '@/components/MediaTile'
 import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
+import { TimelineDateScrubber } from '@/components/TimelineDateScrubber'
+import type { ScrubberStop } from '@/utils/timelineScrubber'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
@@ -106,6 +108,16 @@ export default function TimelineScreen() {
   const [onlyFavorite, setOnlyFavorite] = useState(false)
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest')
   const [yearModalOpen, setYearModalOpen] = useState(false)
+  const [jumpTarget, setJumpTarget] = useState<{ year: number; month: number; label: string } | null>(null)
+  const [visibleDate, setVisibleDate] = useState<string | null>(null)
+  const listRef = React.useRef<any>(null)
+  const viewabilityConfigRef = React.useRef({ itemVisiblePercentThreshold: 20 })
+  const onViewableItemsChangedRef = React.useRef(
+    ({ viewableItems }: { viewableItems: Array<{ item?: MobileMediaItem }> }) => {
+      const first = viewableItems.find((v) => v.item?.captured_at)?.item?.captured_at
+      if (first) setVisibleDate(first)
+    },
+  )
 
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
@@ -119,19 +131,46 @@ export default function TimelineScreen() {
   const columns = prefs.gridColumns
   const tileSize = Math.floor((width - SPACING.gridGap * (columns - 1)) / columns)
 
-  const activeFilter = useMemo<MobileFilter>(() => {
+  const scrubberFilter = useMemo<MobileFilter>(() => {
     const f: MobileFilter = { stack_pairs: prefs.stackRawJpg, sort: sortOrder }
-    if (selectedYear) f.year = selectedYear
-    if (selectedMonth) f.month = selectedMonth
     if (mediaType) f.media_type = mediaType
     if (onlyFavorite) f.favorite = true
     return f
-  }, [prefs.stackRawJpg, sortOrder, selectedYear, selectedMonth, mediaType, onlyFavorite])
+  }, [prefs.stackRawJpg, sortOrder, mediaType, onlyFavorite])
+
+  const activeFilter = useMemo<MobileFilter>(() => {
+    const f: MobileFilter = { ...scrubberFilter }
+    if (selectedYear) f.year = selectedYear
+    if (selectedMonth) f.month = selectedMonth
+    if (!selectedYear && jumpTarget) {
+      f.start_year = jumpTarget.year
+      f.start_month = jumpTarget.month
+    }
+    return f
+  }, [scrubberFilter, selectedYear, selectedMonth, jumpTarget])
+
+  useEffect(() => {
+    setJumpTarget(null)
+    setVisibleDate(null)
+  }, [scrubberFilter])
 
   const bucketsQuery = useQuery({
-    queryKey: ['mobile-buckets'],
-    queryFn: () => mobileApi.getTimelineBuckets(),
+    queryKey: ['mobile-buckets', scrubberFilter],
+    queryFn: () => mobileApi.getTimelineBuckets(scrubberFilter),
   })
+
+  const handleScrubberJump = useCallback((stop: ScrubberStop, isFirstStop: boolean) => {
+    setSelectedYear(undefined)
+    setSelectedMonth(undefined)
+    if (isFirstStop) {
+      setJumpTarget(null)
+      setVisibleDate(null)
+    } else {
+      setJumpTarget({ year: stop.year, month: stop.month, label: stop.label })
+      setVisibleDate(`${stop.year}-${String(stop.month).padStart(2, '0')}-01`)
+    }
+    listRef.current?.scrollToOffset?.({ offset: 0, animated: false })
+  }, [])
 
   const albumsQuery = useQuery({
     queryKey: ['mobile-albums'],
@@ -377,6 +416,30 @@ export default function TimelineScreen() {
 
       <BackupStatusBanner isOwner={isOwner} />
 
+      {jumpTarget ? (
+        <View
+          style={[
+            styles.jumpBanner,
+            { backgroundColor: colors.surfaceElevated, borderColor: colors.borderStrong },
+          ]}
+        >
+          <Calendar size={14} color={colors.accent} />
+          <Text style={[styles.jumpBannerText, TABULAR_NUMS, { color: colors.text }]}>
+            {jumpTarget.label}부터 보는 중
+          </Text>
+          <Pressable
+            onPress={() => {
+              setJumpTarget(null)
+              setVisibleDate(null)
+              listRef.current?.scrollToOffset?.({ offset: 0, animated: false })
+            }}
+            hitSlop={8}
+          >
+            <Text style={[styles.jumpBannerReset, { color: colors.accent }]}>맨 위로</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       {mediaQuery.isLoading ? (
         <View style={styles.center}>
           <ActivityIndicator color={colors.textMuted} />
@@ -385,60 +448,73 @@ export default function TimelineScreen() {
         <EmptyState
           title="표시할 사진이 없습니다"
           subtitle="필터를 초기화하거나 Mac에서 DAS 연결 상태를 확인해 주세요."
-          actionLabel={selectedYear || mediaType || onlyFavorite ? '필터 초기화' : '새로고침'}
+          actionLabel={selectedYear || mediaType || onlyFavorite || jumpTarget ? '필터 초기화' : '새로고침'}
           onAction={() => {
             setSelectedYear(undefined)
             setSelectedMonth(undefined)
             setMediaType(undefined)
             setOnlyFavorite(false)
+            setJumpTarget(null)
             void mediaQuery.refetch()
           }}
         />
       ) : (
-        <FlashList
-          data={items}
-          numColumns={columns}
-          key={columns}
-          keyExtractor={(item) => String(item.id)}
-          refreshing={mediaQuery.isRefetching && !mediaQuery.isFetchingNextPage}
-          onRefresh={() => {
-            void mediaQuery.refetch()
-            if (isOwner && showBackupBadge) {
-              void syncPresenceOnly()
-              if (!backupEnabled) {
-                void triggerBadgeScan()
+        <View style={{ flex: 1, position: 'relative' }}>
+          <FlashList
+            ref={listRef}
+            data={items}
+            numColumns={columns}
+            key={columns}
+            keyExtractor={(item) => String(item.id)}
+            viewabilityConfig={viewabilityConfigRef.current}
+            onViewableItemsChanged={onViewableItemsChangedRef.current}
+            refreshing={mediaQuery.isRefetching && !mediaQuery.isFetchingNextPage}
+            onRefresh={() => {
+              void mediaQuery.refetch()
+              if (isOwner && showBackupBadge) {
+                void syncPresenceOnly()
+                if (!backupEnabled) {
+                  void triggerBadgeScan()
+                }
               }
-            }
-          }}
-          onEndReached={() => {
-            if (mediaQuery.hasNextPage && !mediaQuery.isFetchingNextPage) {
-              void mediaQuery.fetchNextPage()
-            }
-          }}
-          onEndReachedThreshold={0.5}
-          ItemSeparatorComponent={GridRowSeparator}
-          renderItem={({ item, index }) => (
-            <View style={{ marginRight: (index + 1) % columns === 0 ? 0 : SPACING.gridGap }}>
-              <MediaTile
-                item={item}
-                size={tileSize}
-                selectionMode={selectionMode}
-                selected={selectedIds.has(item.id)}
-                onPress={() => handleTilePress(item)}
-                onLongPress={() => handleTileLongPress(item)}
-              />
-            </View>
-          )}
-          ListFooterComponent={
-            mediaQuery.isFetchingNextPage ? (
-              <View style={styles.footerLoader}>
-                <ActivityIndicator size="small" color={colors.textMuted} />
+            }}
+            onEndReached={() => {
+              if (mediaQuery.hasNextPage && !mediaQuery.isFetchingNextPage) {
+                void mediaQuery.fetchNextPage()
+              }
+            }}
+            onEndReachedThreshold={0.5}
+            ItemSeparatorComponent={GridRowSeparator}
+            renderItem={({ item, index }) => (
+              <View style={{ marginRight: (index + 1) % columns === 0 ? 0 : SPACING.gridGap }}>
+                <MediaTile
+                  item={item}
+                  size={tileSize}
+                  selectionMode={selectionMode}
+                  selected={selectedIds.has(item.id)}
+                  onPress={() => handleTilePress(item)}
+                  onLongPress={() => handleTileLongPress(item)}
+                />
               </View>
-            ) : (
-              <View style={{ height: selectionMode ? 100 : 24 }} />
-            )
-          }
-        />
+            )}
+            ListFooterComponent={
+              mediaQuery.isFetchingNextPage ? (
+                <View style={styles.footerLoader}>
+                  <ActivityIndicator size="small" color={colors.textMuted} />
+                </View>
+              ) : (
+                <View style={{ height: selectionMode ? 100 : 24 }} />
+              )
+            }
+          />
+          {!selectionMode && (bucketsQuery.data?.buckets.length ?? 0) >= 2 ? (
+            <TimelineDateScrubber
+              buckets={bucketsQuery.data?.buckets ?? []}
+              activeDate={visibleDate ?? items[0]?.captured_at ?? null}
+              onJump={handleScrubberJump}
+            />
+          ) : null}
+        </View>
       )}
 
       {selectionMode && selectedIds.size > 0 && canCurate ? (
@@ -718,4 +794,24 @@ const styles = StyleSheet.create({
   },
   backupStatusText: { fontSize: 12, fontWeight: '600' },
   backupStatusSub: { fontSize: 11, marginTop: 1 },
+  jumpBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 14,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+  },
+  jumpBannerText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  jumpBannerReset: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
 })

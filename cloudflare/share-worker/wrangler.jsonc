@@ -1,0 +1,53 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dasfolio-share",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    }
+  },
+  "r2_buckets": [
+    {
+      "binding": "SHARES_BUCKET",
+      "bucket_name": "dasfolio-shares"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SHARE_COORDINATOR",
+        "class_name": "ShareCoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ShareCoordinatorDO"]
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "PIN_RATE_LIMITER",
+      "namespace_id": "20261",
+      "simple": {
+        "limit": 5,
+        "period": 60
+      }
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "MAX_TOTAL_BYTES": "3000000000",
+    "MAX_ACTIVE_SHARES": "15",
+    "MAX_SHARE_BYTES": "500000000",
+    "MAX_ITEMS_PER_SHARE": "150",
+    "MAX_TTL_DAYS": "30"
+  }
+}

@@ -18,6 +18,10 @@ import type {
   MobilePairingCreated,
   MobilePreset,
   PersonItem,
+  PublicShareConfigStatus,
+  PublicShareJob,
+  PublicSharePreflight,
+  PublicSharesPayload,
   SettingsPayload,
   SmartCategory,
   StorageItem,
@@ -35,13 +39,50 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `요청 실패 (${res.status})`
     try {
       const data = await res.json()
-      if (data?.detail) msg = String(data.detail)
+      if (data?.detail) {
+        if (typeof data.detail === 'string') msg = data.detail
+        else if (typeof data.detail?.message === 'string') msg = data.detail.message
+        else msg = JSON.stringify(data.detail)
+      }
     } catch {
       // ignore
     }
     throw new Error(msg)
   }
   return res.json() as Promise<T>
+}
+
+let _cachedPublicShareCsrf: string | null = null
+
+async function getPublicShareCsrf(forceRefresh = false): Promise<string> {
+  if (_cachedPublicShareCsrf && !forceRefresh) return _cachedPublicShareCsrf
+  const res = await apiFetch<{ csrf_token: string }>('/api/public-share/csrf')
+  _cachedPublicShareCsrf = res.csrf_token
+  return _cachedPublicShareCsrf
+}
+
+async function publicShareMutate<T>(url: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown): Promise<T> {
+  const send = async (csrf: string) =>
+    apiFetch<T>(url, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Dasfolio-CSRF': csrf,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+
+  const csrf = await getPublicShareCsrf(false)
+  try {
+    return await send(csrf)
+  } catch (err) {
+    // Retry once if server restarted and rotated per-boot CSRF token
+    if (err instanceof Error && err.message.includes('CSRF')) {
+      const fresh = await getPublicShareCsrf(true)
+      return send(fresh)
+    }
+    throw err
+  }
 }
 
 export function formatBytes(bytes: number): string {
@@ -347,10 +388,42 @@ export const api = {
 
   getDashboard: () => apiFetch<DashboardPayload>('/api/dashboard'),
 
-  getTimelineBuckets: () =>
-    apiFetch<{
+  getTimelineBuckets: (filter?: MediaFilter) => {
+    const p = new URLSearchParams()
+    if (filter) {
+      if (filter.q) p.set('q', filter.q)
+      if (filter.storage_id != null) p.set('storage_id', String(filter.storage_id))
+      if (filter.dir_path != null) p.set('dir_path', filter.dir_path)
+      if (filter.media_type) p.set('media_type', filter.media_type)
+      if (filter.raw_ext) p.set('raw_ext', filter.raw_ext)
+      if (filter.raw_pair_filter) p.set('raw_pair_filter', filter.raw_pair_filter)
+      if (filter.stack_pairs !== undefined) p.set('stack_pairs', String(filter.stack_pairs))
+      if (filter.tag_ids?.length) {
+        p.set('tag_ids', filter.tag_ids.join(','))
+        if (filter.tag_match === 'or') p.set('tag_match', 'or')
+      }
+      if (filter.album_id != null) p.set('album_id', String(filter.album_id))
+      if (filter.person_id != null) p.set('person_id', String(filter.person_id))
+      if (filter.place_country) p.set('place_country', filter.place_country)
+      if (filter.place_admin1) p.set('place_admin1', filter.place_admin1)
+      if (filter.place_admin2) p.set('place_admin2', filter.place_admin2)
+      if (filter.gps_source) p.set('gps_source', filter.gps_source)
+      if (filter.min_lat != null) p.set('min_lat', String(filter.min_lat))
+      if (filter.max_lat != null) p.set('max_lat', String(filter.max_lat))
+      if (filter.min_lon != null) p.set('min_lon', String(filter.min_lon))
+      if (filter.max_lon != null) p.set('max_lon', String(filter.max_lon))
+      if (filter.camera_model) p.set('camera_model', filter.camera_model)
+      if (filter.lens_model) p.set('lens_model', filter.lens_model)
+      if (filter.favorite) p.set('favorite', 'true')
+      if (filter.min_rating) p.set('min_rating', String(filter.min_rating))
+      if (filter.pick_flag) p.set('pick_flag', filter.pick_flag)
+      if (filter.sort) p.set('sort', filter.sort)
+    }
+    const qs = p.toString()
+    return apiFetch<{
       buckets: Array<{ year: number; month: number | null; count: number }>
-    }>('/api/timeline/buckets'),
+    }>(`/api/timeline/buckets${qs ? `?${qs}` : ''}`)
+  },
 
   getRawSummary: () =>
     apiFetch<{
@@ -473,7 +546,10 @@ export const api = {
   resumeAI: () => apiFetch<AIWorkerStatus>('/api/ai/resume', { method: 'POST' }),
 
   listPeople: () => apiFetch<{ people: PersonItem[] }>('/api/ai/people'),
-  updatePerson: (id: number, payload: { name?: string; expected_name?: string; cover_face_id?: number }) =>
+  updatePerson: (
+    id: number,
+    payload: { name?: string; expected_name?: string; cover_face_id?: number; is_group?: boolean },
+  ) =>
     apiFetch<{ ok: boolean }>(`/api/ai/people/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
@@ -611,5 +687,51 @@ export const api = {
     apiFetch<{ ok: boolean; terminated_streams: number }>(
       `/api/mobile-admin/devices/${device_id}`,
       { method: 'DELETE' },
+    ),
+
+  // Public Link Share (Mac Local Owner Only, CSRF + Keychain protected)
+  getPublicShareConfig: () => apiFetch<PublicShareConfigStatus>('/api/public-share/config'),
+  savePublicShareConfig: (payload: {
+    worker_url: string
+    admin_token?: string
+    provider?: 'cloudflare_r2'
+  }) => publicShareMutate<PublicShareConfigStatus>('/api/public-share/config', 'PUT', payload),
+  clearPublicShareConfig: () =>
+    publicShareMutate<PublicShareConfigStatus>('/api/public-share/config', 'DELETE'),
+  testPublicShareConnection: () =>
+    publicShareMutate<{ ok: boolean; provider: string; health: Record<string, unknown> }>(
+      '/api/public-share/test',
+      'POST',
+    ),
+  preflightPublicShare: (payload: { album_id?: number; media_ids?: number[] }) =>
+    publicShareMutate<PublicSharePreflight>('/api/public-share/preflight', 'POST', payload),
+  createPublicShare: (payload: {
+    album_id?: number
+    media_ids?: number[]
+    title: string
+    ttl_hours: number
+    allow_download: boolean
+    show_captured_date: boolean
+    pin?: string | null
+    skip_offline?: boolean
+  }) => publicShareMutate<PublicShareJob>('/api/public-share/shares', 'POST', payload),
+  getPublicShareJob: (jobId: string) =>
+    apiFetch<PublicShareJob>(`/api/public-share/jobs/${encodeURIComponent(jobId)}`),
+  cancelPublicShareJob: (jobId: string) =>
+    publicShareMutate<PublicShareJob>(`/api/public-share/jobs/${encodeURIComponent(jobId)}/cancel`, 'POST'),
+  ackPublicShareJobPin: (jobId: string) =>
+    publicShareMutate<{ ok: boolean }>(`/api/public-share/jobs/${encodeURIComponent(jobId)}/ack-pin`, 'POST'),
+  listPublicShares: (sync = true) =>
+    apiFetch<PublicSharesPayload>(`/api/public-share/shares?sync=${sync ? 'true' : 'false'}`),
+  resetPublicSharePin: (shareId: string, pin: string | null) =>
+    publicShareMutate<{ ok: boolean; pin_required: boolean; pin_version: number }>(
+      `/api/public-share/shares/${encodeURIComponent(shareId)}/pin`,
+      'POST',
+      { pin },
+    ),
+  revokePublicShare: (shareId: string) =>
+    publicShareMutate<{ ok: boolean; share_id: string; status: string }>(
+      `/api/public-share/shares/${encodeURIComponent(shareId)}`,
+      'DELETE',
     ),
 }

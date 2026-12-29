@@ -91,6 +91,8 @@ export interface MobileFilter {
   pick_flag?: 'none' | 'pick' | 'reject'
   year?: number
   month?: number
+  start_year?: number
+  start_month?: number
   place_country?: string
   gps_source?: 'exif' | 'inferred_time' | 'inferred_folder' | 'ai_estimated' | 'none'
   camera_model?: string
