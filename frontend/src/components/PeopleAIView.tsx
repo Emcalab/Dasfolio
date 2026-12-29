@@ -374,6 +374,20 @@ export function PeopleAIView({
     })
   }
 
+  function togglePersonGroup(person: PersonItem) {
+    const nextGroup = !person.is_group
+    return runOperation(`group:${person.id}`, async () => {
+      await api.updatePerson(person.id, { is_group: nextGroup })
+      onNotify(
+        nextGroup
+          ? `'${person.name}'을(를) 그룹(여러 명) 모드로 전환했습니다. Re-ID가 백그라운드에서 재매칭됩니다.`
+          : `'${person.name}'을(를) 일반(1인) 모드로 전환했습니다. Re-ID가 백그라운드에서 재매칭됩니다.`,
+      )
+      await loadAll()
+      onRefreshAI()
+    })
+  }
+
   async function handleMerge() {
     if (!mergeSource || !mergeTarget || mergeSource === mergeTarget) {
       onNotify('서로 다른 두 인물을 선택해 주세요.')
@@ -844,9 +858,37 @@ export function PeopleAIView({
                     )}
                     <div className="text-[11px] text-[#636366] tabular-nums">
                       {p.photo_count.toLocaleString()}장 · 대표 {p.prototype_count}
+                      {p.is_group && (
+                        <span className="ml-1.5 inline-flex items-center rounded bg-[#0A84FF]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#64B5FF]">
+                          그룹
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-pressed={Boolean(p.is_group)}
+                      disabled={labeling || editingPersonId === p.id}
+                      onClick={() => togglePersonGroup(p)}
+                      title={
+                        p.is_group
+                          ? '그룹(여러 명) 모드 켜짐 — 클릭하면 일반 1인 모드로 전환합니다.'
+                          : '그룹(여러 명) 모드로 전환 — 여러 사람을 한 이름에 묶어도 평균 희석 없이 단체사진까지 매칭합니다.'
+                      }
+                      className={`flex items-center gap-1 px-2 py-1 rounded text-xs transition disabled:opacity-50 ${
+                        p.is_group
+                          ? 'bg-[#0A84FF]/20 border border-[#0A84FF]/45 text-[#64B5FF] hover:bg-[#0A84FF]/30'
+                          : 'bg-white/[0.06] text-[#98989D] hover:text-white hover:bg-white/[0.12]'
+                      }`}
+                    >
+                      {operation === `group:${p.id}` ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Users className="w-3.5 h-3.5" />
+                      )}
+                      그룹
+                    </button>
                     <button
                       disabled={labeling}
                       onClick={() => {

@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS people (
     name TEXT NOT NULL,
     cover_face_id INTEGER,
     hidden INTEGER NOT NULL DEFAULT 0,
+    is_group INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -432,6 +433,10 @@ class Database:
                 media_cols = {r["name"] for r in conn.execute("PRAGMA table_info(media_items)")}
                 if "aesthetic_score" not in media_cols:
                     conn.execute("ALTER TABLE media_items ADD COLUMN aesthetic_score REAL")
+                people_cols = {r["name"] for r in conn.execute("PRAGMA table_info(people)")}
+                if "is_group" not in people_cols:
+                    conn.execute("ALTER TABLE people ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0")
+                    conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
                 # Seed storage_inventory_state once for pre-existing storages that already completed indexing
                 now_seed = utcnow_iso()
                 conn.execute(

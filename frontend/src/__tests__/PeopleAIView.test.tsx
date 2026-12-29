@@ -175,3 +175,31 @@ it('sorts person merge dropdown options in Korean ㄱㄴㄷ then ABC order', asy
   expect(getGridNames()).toEqual(['Charlie', '하늘', 'Alice', '가람', '나영'])
   vi.restoreAllMocks()
 })
+
+it('toggles group (multi-person) mode on a registered person card', async () => {
+  vi.spyOn(api, 'listPeople').mockResolvedValue({
+    people: [
+      { id: 32, name: '시큐아이', is_group: false, cover_face_id: null, crop_url: null, photo_count: 15, review_count: 0, prototype_count: 4 },
+    ],
+  })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({ proposals: [] })
+  const update = vi.spyOn(api, 'updatePerson').mockResolvedValue({ ok: true })
+  render(
+    <PeopleAIView
+      aiStatus={{ state: 'idle' } as AIWorkerStatus}
+      aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+      storages={[]}
+      onRefreshAI={vi.fn()}
+      onOpenInstallProgress={vi.fn()}
+      onJumpToPerson={vi.fn()}
+      onOpenPhoto={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  )
+  const groupBtn = await screen.findByRole('button', { name: '그룹' })
+  expect(groupBtn).toHaveAttribute('aria-pressed', 'false')
+  fireEvent.click(groupBtn)
+  await waitFor(() => expect(update).toHaveBeenCalledWith(32, { is_group: true }))
+  vi.restoreAllMocks()
+})

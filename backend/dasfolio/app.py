@@ -399,6 +399,7 @@ class PersonUpdateReq(BaseModel):
     expected_name: str | None = None
     name: str | None = None
     cover_face_id: int | None = None
+    is_group: bool | None = None
 
 
 class PersonMergeReq(BaseModel):
@@ -3903,6 +3904,7 @@ def create_app(
         people = [
             {
                 **dict(r),
+                "is_group": bool(r.get("is_group", 0)),
                 "crop_url": f"/api/ai/faces/{r['cover_face_id']}/crop" if r["cover_face_id"] else None,
             }
             for r in rows
@@ -3920,6 +3922,15 @@ def create_app(
             if req.cover_face_id is not None:
                 conn.execute("UPDATE people SET cover_face_id=?, updated_at=? WHERE id=?",
                              (req.cover_face_id, utcnow_iso(), person_id))
+            if req.is_group is not None:
+                cur = conn.execute(
+                    "UPDATE people SET is_group=?, updated_at=? WHERE id=? AND hidden=0",
+                    (1 if req.is_group else 0, utcnow_iso(), person_id),
+                )
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="인물을 찾을 수 없습니다.")
+        if req.is_group is not None:
+            state.ai_worker.queue_reid(state.db)
         return {"ok": True}
 
     @app.post("/api/ai/people/merge", dependencies=[Depends(require_access), Depends(state.face_admission.register)])

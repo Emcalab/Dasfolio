@@ -514,7 +514,10 @@ export const api = {
   resumeAI: () => apiFetch<AIWorkerStatus>('/api/ai/resume', { method: 'POST' }),
 
   listPeople: () => apiFetch<{ people: PersonItem[] }>('/api/ai/people'),
-  updatePerson: (id: number, payload: { name?: string; expected_name?: string; cover_face_id?: number }) =>
+  updatePerson: (
+    id: number,
+    payload: { name?: string; expected_name?: string; cover_face_id?: number; is_group?: boolean },
+  ) =>
     apiFetch<{ ok: boolean }>(`/api/ai/people/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),

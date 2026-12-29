@@ -516,7 +516,12 @@ def _match_faces(
     effective_review_threshold = min(review_threshold, max(0.35, auto_threshold - 0.08))
 
     with db.read() as conn:
-        people_rows = [dict(r) for r in conn.execute("SELECT id, name FROM people WHERE hidden = 0").fetchall()]
+        people_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, name, COALESCE(is_group, 0) AS is_group FROM people WHERE hidden = 0"
+            ).fetchall()
+        ]
         if not people_rows:
             return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
 
@@ -564,6 +569,7 @@ def _match_faces(
         return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
 
     person_names = {int(p["id"]): str(p["name"]) for p in people_rows}
+    group_pids = {int(p["id"]) for p in people_rows if int(p.get("is_group") or 0) == 1}
     person_vecs: dict[int, list[np.ndarray]] = {}
     for r in proto_rows:
         pid = int(r["person_id"])
@@ -599,14 +605,18 @@ def _match_faces(
     # Group prototype columns by person, then reduce each group in one pass.
     prototypes = np.concatenate([proto_mats[pid] for pid in active_pids])
     centers = np.stack([centroids[pid] for pid in active_pids])
+    is_group_mask = np.array([pid in group_pids for pid in active_pids], dtype=bool)
     starts = np.cumsum([0] + [len(proto_mats[pid]) for pid in active_pids[:-1]])
     batch_size = max(1, min(2048, 2_000_000 // len(prototypes)))
     for start in range(0, total_faces, batch_size):
         chunk = target_faces[start:start + batch_size]
         vectors = np.stack([np.frombuffer(f["embedding_blob"], dtype=np.float32) for f in chunk])
         vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-8)
-        best = np.maximum.reduceat(vectors @ prototypes.T, starts, axis=1)
-        scores = 0.72 * best.astype(np.float64) + 0.28 * (vectors @ centers.T).astype(np.float64)
+        best = np.maximum.reduceat(vectors @ prototypes.T, starts, axis=1).astype(np.float64)
+        centroid_scores = (vectors @ centers.T).astype(np.float64)
+        # Group labels (e.g. company/school cohorts) match purely on closest prototype
+        # so adding many distinct people never dilutes the centroid score.
+        scores = np.where(is_group_mask[None, :], best, 0.72 * best + 0.28 * centroid_scores)
         winners = np.argmax(scores, axis=1)
         indices = np.arange(len(chunk))
         first = scores[indices, winners]
@@ -649,7 +659,8 @@ def _match_faces(
         pid = item["top1_pid"]
         sc = item["top1_score"]
         mg = item["margin"]
-        already_in_photo = pid in claimed_in_media.get(mid, set())
+        is_group = pid in group_pids
+        already_in_photo = (not is_group) and (pid in claimed_in_media.get(mid, set()))
         # Low-quality faces (blur/angle/small) require a modest +0.07 buffer instead of
         # being permanently trapped in needs_review even at 80-98% similarity.
         required_auto = auto_threshold if item["quality_pass"] else min(0.95, auto_threshold + 0.07)
@@ -661,7 +672,8 @@ def _match_faces(
         ):
             item["final_state"] = "auto_confirmed"
             item["final_pid"] = pid
-            claimed_in_media.setdefault(mid, set()).add(pid)
+            if not is_group:
+                claimed_in_media.setdefault(mid, set()).add(pid)
             auto_cnt += 1
         elif not already_in_photo and sc >= effective_review_threshold:
             item["final_state"] = "needs_review"

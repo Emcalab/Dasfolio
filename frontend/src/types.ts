@@ -189,6 +189,7 @@ export interface FaceDetection {
 export interface PersonItem {
   id: number
   name: string
+  is_group?: boolean
   cover_face_id: number | null
   crop_url: string | null
   photo_count: number
