@@ -117,4 +117,41 @@ describe('PublicShareModal', () => {
     expect(mockAckPin).toHaveBeenCalledWith('job-1')
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it('does not close modal when dragging text from input out onto the backdrop', async () => {
+    mockPreflight.mockResolvedValue({
+      shareable_photos: 5,
+      skipped_videos: 0,
+      offline_count: 0,
+      offline_storages: [],
+      estimated_bytes: 5_000_000,
+      max_items: 150,
+      max_share_bytes: 500_000_000,
+      configured: true,
+    })
+    const onClose = vi.fn()
+    const { container } = render(
+      <PublicShareModal
+        mediaIds={[1]}
+        sourceLabel="선택한 1장"
+        onClose={onClose}
+        onOpenSettings={vi.fn()}
+        onShareCreated={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    )
+
+    const titleInput = await screen.findByPlaceholderText('공유 사진첩')
+    const backdrop = container.firstElementChild as HTMLElement
+
+    // Simulate mousedown inside input -> mouseup/click on backdrop
+    fireEvent.mouseDown(titleInput)
+    fireEvent.click(backdrop)
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Genuine click starting and ending on backdrop still closes
+    fireEvent.mouseDown(backdrop)
+    fireEvent.click(backdrop)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
 })

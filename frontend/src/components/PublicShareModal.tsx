@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import {
   AlertTriangle,
@@ -58,6 +58,7 @@ export function PublicShareModal({
   const [submitting, setSubmitting] = useState(false)
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const backdropMouseDownRef = useRef(false)
 
   useEffect(() => {
     let cancelled = false
@@ -192,8 +193,13 @@ export function PublicShareModal({
   return (
     <div
       className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !isRunning) handleClose()
+        const startedOnBackdrop = backdropMouseDownRef.current
+        backdropMouseDownRef.current = false
+        if (startedOnBackdrop && e.target === e.currentTarget && !isRunning) handleClose()
       }}
     >
       <div className="w-full max-w-lg rounded-2xl border border-white/[0.12] bg-[#16161A] shadow-2xl overflow-hidden text-xs">
