@@ -1,0 +1,90 @@
+appId: com.emcalab.dasfolio
+name: "Dasfolio E2E: Demo Mode Viewer Download, Video, and All Tabs"
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible: "서버 없이 데모 모드로 체험하기"
+    timeout: 15000
+- tapOn: "서버 없이 데모 모드로 체험하기"
+- extendedWaitUntil:
+    visible: "사진"
+    timeout: 10000
+- extendedWaitUntil:
+    visible: "DNG"
+    timeout: 10000
+- takeScreenshot: "e2e_01_demo_photos_grid"
+# Open first photo (IMG_1001.DNG)
+- tapOn: "DNG"
+- extendedWaitUntil:
+    visible: "IMG_1001.DNG"
+    timeout: 10000
+- takeScreenshot: "e2e_02_viewer_photo"
+# Tap Info button (rightmost bottom bar button) and close sheet
+- tapOn:
+    point: "86%,94%"
+- extendedWaitUntil:
+    visible: "iPhone 16 Pro"
+    timeout: 5000
+- back
+# Tap Download button (4th bottom bar button) and grant permission if prompted
+- tapOn:
+    point: "68%,94%"
+- tapOn:
+    text: "허용|Allow|모두 허용|Allow all"
+    optional: true
+- extendedWaitUntil:
+    visible: "저장 완료"
+    timeout: 10000
+- assertNotVisible: "저장 실패"
+- takeScreenshot: "e2e_03_download_success"
+- tapOn:
+    text: "확인|OK"
+    optional: true
+# Close viewer and test Video item
+- back
+- extendedWaitUntil:
+    visible: "동영상"
+    timeout: 10000
+- tapOn: "동영상"
+- extendedWaitUntil:
+    visible: "0:14"
+    timeout: 10000
+- tapOn: "0:14"
+- extendedWaitUntil:
+    visible: "IMG_1005.MOV"
+    timeout: 10000
+- extendedWaitUntil:
+    visible: "데모 모드 샘플 동영상 · Mac 서버 연결 시 재생"
+    timeout: 8000
+- takeScreenshot: "e2e_04_viewer_video"
+- back
+# Test all remaining tabs (보관함 -> 앨범, 검색, 인물, 지도, 개요)
+- tapOn: "보관함"
+- extendedWaitUntil:
+    visible: "2026 여행 하이라이트"
+    timeout: 10000
+- tapOn: "2026 여행 하이라이트"
+- extendedWaitUntil:
+    visible: "4개"
+    timeout: 10000
+- takeScreenshot: "e2e_05_album_detail"
+- back
+- tapOn: "검색"
+- extendedWaitUntil:
+    visible: "검색"
+    timeout: 10000
+- tapOn: "인물"
+- extendedWaitUntil:
+    visible: "샘플 인물 A"
+    timeout: 10000
+- tapOn: "지도"
+- extendedWaitUntil:
+    visible: "지도"
+    timeout: 10000
+- tapOn: "개요"
+- scrollUntilVisible:
+    element: "자동 백업"
+    direction: DOWN
+    timeout: 10000
+- takeScreenshot: "e2e_06_overview"
