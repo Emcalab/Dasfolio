@@ -9,7 +9,7 @@ echo "==> 1. Installing dependencies..."
 npm ci
 
 echo "==> 2. Creating private R2 bucket ($BUCKET_NAME) if needed..."
-npx wrangler r2 bucket create "$BUCKET_NAME" 2>/dev/null || echo "Bucket $BUCKET_NAME already exists."
+npx wrangler r2 bucket create "$BUCKET_NAME" --update-config=false 2>/dev/null || echo "Bucket $BUCKET_NAME already exists."
 
 echo "==> 3. Setting R2 failsafe lifecycle rules (35d expire on shares/ + 1d abort incomplete multipart)..."
 npx wrangler r2 bucket lifecycle add "$BUCKET_NAME" \
