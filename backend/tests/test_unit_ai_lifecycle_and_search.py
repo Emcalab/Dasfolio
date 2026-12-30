@@ -216,7 +216,7 @@ def test_face_reid_group_mode_prevents_centroid_dilution_and_allows_same_photo_m
         pid = int(
             conn.execute(
                 "INSERT INTO people (name, cover_face_id, hidden, is_group, created_at, updated_at) "
-                "VALUES ('시큐아이', NULL, 0, 0, '2026-01-01', '2026-01-01')"
+                "VALUES ('출사 동호회', NULL, 0, 0, '2026-01-01', '2026-01-01')"
             ).lastrowid
         )
         # 4 completely distinct people registered as prototypes on one person_id

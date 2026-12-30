@@ -12,7 +12,7 @@ const sampleReport: SystemDiagnosticsReport = {
       code: 'preview_quiesce_fallback',
       severity: 'critical',
       feature: '사진 프리뷰',
-      target: 'photo_2015-05-02_19-46-23.jpg',
+      target: 'sample_photo.jpg',
       detail: '저장소 읽기 잠김으로 인해 고해상도 프리뷰 대신 400px 썸네일이 반환되었습니다.',
       heal_action: 'resume_storage',
       requires_restart: false,
@@ -53,7 +53,7 @@ describe('SelfDiagnosticModal', () => {
 
     expect(screen.getByText('멈춤 · 저하 현상이 확인되었습니다')).toBeInTheDocument()
     expect(screen.getByText('사진 프리뷰')).toBeInTheDocument()
-    expect(screen.getByText('photo_2015-05-02_19-46-23.jpg')).toBeInTheDocument()
+    expect(screen.getByText('sample_photo.jpg')).toBeInTheDocument()
 
     // Opt in to automatic future healing before confirming
     const checkbox = screen.getByRole('checkbox')

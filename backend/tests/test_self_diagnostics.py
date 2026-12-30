@@ -46,7 +46,7 @@ def test_prepare_shutdown_instance_guard_watchdog_and_self_heal(
         state.diagnostics.record_incident(
             "preview_quiesce_fallback",
             feature="사진 프리뷰",
-            target="photo_2015-05-02_19-46-23.jpg",
+            target="sample_photo.jpg",
             detail="저장소 잠김으로 썸네일 폴백 발생",
             severity="critical",
             heal_action="resume_storage",
@@ -60,7 +60,7 @@ def test_prepare_shutdown_instance_guard_watchdog_and_self_heal(
         assert diag["status"] == "critical"
         assert diag["auto_self_heal"] is False
         assert any(
-            i["feature"] == "사진 프리뷰" and i["target"] == "photo_2015-05-02_19-46-23.jpg"
+            i["feature"] == "사진 프리뷰" and i["target"] == "sample_photo.jpg"
             for i in diag["issues"]
         )
 
