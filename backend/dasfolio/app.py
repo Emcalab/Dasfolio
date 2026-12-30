@@ -2942,6 +2942,16 @@ def create_app(
                 f"""
                 SELECT a.*,
                        COUNT(ai.media_id) AS item_count,
+                       (
+                           SELECT MAX(m3.captured_at)
+                           FROM album_items ai3
+                           JOIN media_items m3 ON m3.id = ai3.media_id
+                           WHERE ai3.album_id = a.id
+                             AND m3.is_missing = 0
+                             AND m3.hidden = 0
+                             AND m3.captured_at IS NOT NULL
+                             AND m3.date_source IS NOT 'mtime'
+                       ) AS latest_captured_at,
                        COALESCE(
                            a.cover_media_id,
                            (

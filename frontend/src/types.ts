@@ -412,6 +412,9 @@ export interface Album {
   cover_media_id: number | null
   effective_cover_id: number | null
   item_count: number
+  created_at?: string
+  updated_at?: string
+  latest_captured_at?: string | null
 }
 
 export interface SmartCategory {

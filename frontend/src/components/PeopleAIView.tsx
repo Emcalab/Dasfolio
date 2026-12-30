@@ -20,6 +20,7 @@ import { faceQueue, proposalPages, proposalSizes } from '../../../packages/share
 import { ReIDProgress } from './ReIDProgress'
 import { useConfirmDialog } from './ConfirmDialog'
 import { api, formatEta } from '../api'
+import { compareKoreanNames } from '../utils/koSort'
 import type {
   AIReadiness,
   AIWorkerStatus,
@@ -96,22 +97,8 @@ function ProposalBlock({ groups, renderCard }: {
   )
 }
 
-const koNameCollator = new Intl.Collator('ko-KR', { sensitivity: 'base', numeric: true })
-
-function getNameSortGroup(name: string): number {
-  const ch = name.trim().charAt(0)
-  if (!ch) return 3
-  if (/[\uAC00-\uD7A3\u3131-\u318E]/.test(ch)) return 0 // 한글 (ㄱㄴㄷ)
-  if (/[A-Za-z]/.test(ch)) return 1 // 영문 (ABC)
-  if (/[0-9]/.test(ch)) return 2 // 숫자
-  return 3
-}
-
 function comparePersonNames(a: PersonItem, b: PersonItem): number {
-  const ga = getNameSortGroup(a.name)
-  const gb = getNameSortGroup(b.name)
-  if (ga !== gb) return ga - gb
-  return koNameCollator.compare(a.name, b.name)
+  return compareKoreanNames(a.name, b.name)
 }
 
 export function PeopleAIView({

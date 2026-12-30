@@ -12,6 +12,7 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import { formatBytes } from '../api'
+import { compareKoreanNames } from '../utils/koSort'
 import type { Album, DirectoryEntry } from '../types'
 
 export type PickedFolderMap = Record<string, { storage_id: number; dir_path: string }>
@@ -105,7 +106,7 @@ function buildStorageFolderTrees(directories: DirectoryEntry[]): FolderNode[] {
   }
 
   const sortTree = (nodes: FolderNode[]) => {
-    nodes.sort((a, b) => a.name.localeCompare(b.name, 'ko'))
+    nodes.sort((a, b) => compareKoreanNames(a.name, b.name))
     for (const n of nodes) sortTree(n.children)
   }
   const roots = Array.from(storageRoots.values())
@@ -522,7 +523,7 @@ export function FolderTreeView({
                 className="rounded-lg bg-[#111113] border border-white/[0.1] px-2.5 py-1.5 text-xs text-[#F5F5F7] max-w-[200px]"
               >
                 <option value="">대상 앨범 선택 (빠른 누적)...</option>
-                {albums.map((a) => (
+                {[...albums].sort((a, b) => compareKoreanNames(a.name, b.name)).map((a) => (
                   <option key={a.id} value={String(a.id)}>
                     {a.name} ({a.item_count.toLocaleString()}장)
                   </option>

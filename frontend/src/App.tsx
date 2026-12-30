@@ -44,6 +44,7 @@ import { PublicShareModal } from './components/PublicShareModal'
 import { SelfDiagnosticModal } from './components/SelfDiagnosticModal'
 import { TimelineDateScrubber } from './components/TimelineDateScrubber'
 import { buildJumpCursor, type ScrubberStop, type TimelineBucket } from './utils/timelineScrubber'
+import { compareKoreanNames } from './utils/koSort'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
@@ -299,6 +300,23 @@ export default function App() {
   const [tagPickerQuery, setTagPickerQuery] = useState('')
   const [tagPickerCat, setTagPickerCat] = useState<'all' | 'person' | 'scene' | 'place' | 'user' | 'folder'>('all')
   const [newAlbumName, setNewAlbumName] = useState('')
+  const [albumSort, setAlbumSort] = useState<'updated' | 'captured' | 'name' | 'count'>(() => {
+    try {
+      const saved = window.localStorage.getItem('dasfolio_album_sort')
+      if (saved === 'captured' || saved === 'name' || saved === 'count') return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 'updated'
+  })
+  const changeAlbumSort = (mode: 'updated' | 'captured' | 'name' | 'count') => {
+    setAlbumSort(mode)
+    try {
+      window.localStorage.setItem('dasfolio_album_sort', mode)
+    } catch {
+      // ignore storage errors
+    }
+  }
   const [showCreateAlbumModal, setShowCreateAlbumModal] = useState(false)
   const [modalAlbumName, setModalAlbumName] = useState('')
   const [modalAlbumDesc, setModalAlbumDesc] = useState('')
@@ -313,6 +331,45 @@ export default function App() {
   const [albumFilter, setAlbumFilter] = useState<MediaFilter>({})
   const [linkedFolders, setLinkedFolders] = useState<{ storage_id: number; dir_path: string }[]>([])
   const [saveAlbumDesc, setSaveAlbumDesc] = useState('')
+  const albumsSortedByName = useMemo(
+    () => [...albums].sort((a, b) => compareKoreanNames(a.name, b.name)),
+    [albums],
+  )
+  const displayedAlbums = useMemo(() => {
+    if (albumSort === 'name') return albumsSortedByName
+    if (albumSort === 'count') {
+      return [...albums].sort((a, b) => {
+        if (b.item_count !== a.item_count) return b.item_count - a.item_count
+        return compareKoreanNames(a.name, b.name)
+      })
+    }
+    if (albumSort === 'captured') {
+      return [...albums].sort((a, b) => {
+        const ca = a.latest_captured_at || ''
+        const cb = b.latest_captured_at || ''
+        if (ca !== cb) return cb.localeCompare(ca)
+        return compareKoreanNames(a.name, b.name)
+      })
+    }
+    return [...albums].sort((a, b) => {
+      const ua = a.updated_at || a.created_at || ''
+      const ub = b.updated_at || b.created_at || ''
+      if (ua !== ub) return ub.localeCompare(ua)
+      return compareKoreanNames(a.name, b.name)
+    })
+  }, [albums, albumSort, albumsSortedByName])
+
+  useEffect(() => {
+    if (!showCreateAlbumModal && !showSaveAlbumModal) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowCreateAlbumModal(false)
+        setShowSaveAlbumModal(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [showCreateAlbumModal, showSaveAlbumModal])
   const [saveTargetAlbumId, setSaveTargetAlbumId] = useState<string>('')
   const [savingToAlbum, setSavingToAlbum] = useState(false)
   const [saveAlbumError, setSaveAlbumError] = useState<string | null>(null)
@@ -3697,6 +3754,40 @@ export default function App() {
                 </div>
               </header>
 
+              {albums.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[#8E8E93] tabular-nums">총 {albums.length.toLocaleString()}개 앨범</span>
+                  <div
+                    role="group"
+                    aria-label="앨범 정렬"
+                    className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-[#111113] border border-white/[0.08] p-0.5"
+                  >
+                    {(
+                      [
+                        ['updated', '최근 수정순'],
+                        ['captured', '최근 촬영일순'],
+                        ['name', '이름순 (ㄱㄴㄷ)'],
+                        ['count', '사진 많은 순'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-pressed={albumSort === key}
+                        onClick={() => changeAlbumSort(key)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                          albumSort === key
+                            ? 'bg-[#0A84FF] text-white'
+                            : 'text-[#98989D] hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {albums.length === 0 ? (
                 <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-6 py-10 text-center space-y-3">
                   <Layers className="w-7 h-7 text-[#636366] mx-auto stroke-[1.5]" />
@@ -3727,7 +3818,7 @@ export default function App() {
                   gridTemplateColumns: `repeat(auto-fill, minmax(${albumTileSize}px, 1fr))`,
                 }}
               >
-                {albums.map((a) => (
+                {displayedAlbums.map((a) => (
                   <div key={a.id} className="group space-y-2 min-w-0">
                     <div
                       onClick={() => {
@@ -3760,7 +3851,10 @@ export default function App() {
                           {a.name}
                         </div>
                         <div className="text-[11px] text-[#636366] tabular-nums">
-                          {a.item_count}항목
+                          {a.item_count.toLocaleString()}항목
+                          {a.latest_captured_at && a.latest_captured_at.length >= 7
+                            ? ` · ${a.latest_captured_at.slice(0, 7)}`
+                            : ''}
                         </div>
                         {!!a.rules?.length && (
                           <details className="mt-1 text-[11px] text-[#64B5FF]">
@@ -4054,7 +4148,7 @@ export default function App() {
                 className="rounded-md bg-[#111113] border border-white/[0.1] px-2 py-1 text-xs"
               >
                 <option value="">앨범...</option>
-                {albums.map((a) => (
+                {albumsSortedByName.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.name}
                   </option>
@@ -4322,7 +4416,7 @@ export default function App() {
                 <div className="space-y-1.5">
                   <label className="text-[#98989D] font-medium block">추가할 앨범 선택</label>
                   <div className="max-h-52 overflow-y-auto rounded-lg border border-white/[0.08] bg-[#141417] divide-y divide-white/[0.06]">
-                    {albums.map((a) => {
+                    {albumsSortedByName.map((a) => {
                       const active = saveTargetAlbumId === String(a.id)
                       return (
                         <button

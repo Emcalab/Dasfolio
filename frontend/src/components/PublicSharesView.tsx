@@ -145,7 +145,7 @@ export function PublicSharesView({ isLocalClient, onOpenSettings, onNotify }: Pr
     <div className="flex-1 overflow-y-auto p-6 max-w-5xl w-full mx-auto space-y-6 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold text-[#F5F5F7] flex items-center gap-2">
+          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[#F5F5F7] flex items-center gap-2">
             <Link2 className="w-5 h-5 text-[#64D2FF]" />
             외부 공유 관리
           </h1>

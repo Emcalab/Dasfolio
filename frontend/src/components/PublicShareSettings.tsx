@@ -97,7 +97,7 @@ export function PublicShareSettings({ isLocalClient, onNotify }: Props) {
   }
 
   return (
-    <section className="rounded-2xl border border-white/[0.08] bg-[#161619] p-5 space-y-4">
+    <section className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-5 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-[#F5F5F7] flex items-center gap-2">
