@@ -196,6 +196,14 @@ export const api = {
       `/api/settings/backup${storage_id ? `?storage_id=${storage_id}` : ''}`,
       { method: 'POST' },
     ),
+  exportBackup: (dest_dir: string, filename?: string) =>
+    apiFetch<{ ok: boolean; path: string; filename: string; size_bytes: number }>(
+      '/api/settings/backup/export',
+      {
+        method: 'POST',
+        body: JSON.stringify({ dest_dir, ...(filename ? { filename } : {}) }),
+      },
+    ),
   restoreBackup: (backup_path: string) =>
     apiFetch<{ ok: boolean }>('/api/settings/restore', {
       method: 'POST',
@@ -207,14 +215,21 @@ export const api = {
       { method: 'POST' },
     ),
 
-  browseDirs: (path?: string) =>
-    apiFetch<{
+  browseDirs: (path?: string, opts?: { fileExt?: string; includeHidden?: boolean }) => {
+    const params = new URLSearchParams()
+    if (path) params.set('path', path)
+    if (opts?.fileExt) params.set('file_ext', opts.fileExt)
+    if (opts?.includeHidden) params.set('include_hidden', 'true')
+    const qs = params.toString()
+    return apiFetch<{
       current: string
       parent: string | null
       entries: Array<{ name: string; path: string }>
+      files?: Array<{ name: string; path: string; size_bytes: number; mtime: number }>
       shortcuts: Array<{ name: string; path: string }>
       mounted_volumes: Array<{ mount_point: string; volume_uuid: string | null; volume_name: string }>
-    }>(`/api/system/browse-dirs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+    }>(`/api/system/browse-dirs${qs ? `?${qs}` : ''}`)
+  },
 
   revealInFinder: (payload: {
     media_id?: number

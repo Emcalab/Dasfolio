@@ -395,6 +395,11 @@ class RestoreBackupReq(BaseModel):
     backup_path: str
 
 
+class ExportBackupReq(BaseModel):
+    dest_dir: str
+    filename: str | None = None
+
+
 class AIStartReq(BaseModel):
     mode: Literal["both", "face", "scene", "geo", "all"] = "both"
     storage_id: int | None = None
@@ -773,24 +778,56 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/system/browse-dirs", dependencies=[Depends(require_access)])
-    def browse_dirs(request: Request, path: str | None = None) -> dict[str, Any]:
+    def browse_dirs(
+        request: Request,
+        path: str | None = None,
+        file_ext: str | None = None,
+        include_hidden: bool = False,
+    ) -> dict[str, Any]:
         if not _is_local_request(request):
             raise HTTPException(status_code=403, detail="로컬 접속에서만 폴더 탐색이 가능합니다.")
         base = Path(path).expanduser() if path else Path("/Volumes")
         if not base.exists() or not base.is_dir():
             base = Path.home()
+        want_ext = (
+            ("." + file_ext.lstrip(".")).lower()
+            if file_ext and file_ext.strip()
+            else None
+        )
         entries = []
+        files = []
         try:
             for p in sorted(base.iterdir(), key=lambda x: x.name.lower()):
-                if p.name.startswith("."):
+                is_hidden = p.name.startswith(".")
+                if is_hidden and not (include_hidden and p.name == ".dasfolio_cache"):
                     continue
                 if p.is_dir():
                     entries.append({"name": p.name, "path": str(p)})
+                elif want_ext and p.is_file():
+                    lower_name = p.name.lower()
+                    if lower_name.endswith(want_ext) and not lower_name.endswith(
+                        ("-wal", "-shm", ".tmp", ".restore_tmp")
+                    ):
+                        try:
+                            st = p.stat()
+                            files.append(
+                                {
+                                    "name": p.name,
+                                    "path": str(p),
+                                    "size_bytes": st.st_size,
+                                    "mtime": st.st_mtime,
+                                }
+                            )
+                        except OSError:
+                            pass
         except PermissionError:
             pass
+        files.sort(key=lambda item: item["mtime"], reverse=True)
         shortcuts = [
             {"name": "외장 디스크 (/Volumes)", "path": "/Volumes"},
             {"name": "홈 폴더", "path": str(Path.home())},
+            {"name": "데스크톱 (Desktop)", "path": str(Path.home() / "Desktop")},
+            {"name": "다운로드 (Downloads)", "path": str(Path.home() / "Downloads")},
             {"name": "사진 (Pictures)", "path": str(Path.home() / "Pictures")},
             {
                 "name": "Dasfolio 기본 폴더",
@@ -801,6 +838,7 @@ def create_app(
             "current": str(base),
             "parent": str(base.parent) if base.parent != base else None,
             "entries": entries[:300],
+            "files": files[:300],
             "shortcuts": [s for s in shortcuts if os.path.isdir(s["path"])],
             "mounted_volumes": [v.__dict__ for v in list_mounted_volumes()],
         }
@@ -1133,6 +1171,55 @@ def create_app(
                 if path:
                     created.append(path)
         return {"ok": True, "created": created}
+
+    @app.post("/api/settings/backup/export", dependencies=[Depends(require_access)])
+    async def export_backup(req: ExportBackupReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        dest_dir = Path(req.dest_dir).expanduser().resolve()
+        if not dest_dir.exists() or not dest_dir.is_dir():
+            raise HTTPException(status_code=400, detail="내보낼 대상 폴더를 찾을 수 없습니다.")
+        if not os.access(dest_dir, os.W_OK):
+            raise HTTPException(status_code=403, detail="선택한 폴더에 쓰기 권한이 없습니다.")
+
+        if req.filename and req.filename.strip():
+            raw_name = req.filename.strip()
+            if "/" in raw_name or "\\" in raw_name or raw_name in (".", "..") or ".." in raw_name:
+                raise HTTPException(status_code=400, detail="올바른 백업 파일 이름이 아닙니다.")
+            clean_name = raw_name if raw_name.lower().endswith(".db") else f"{raw_name}.db"
+        else:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            clean_name = f"dasfolio_{stamp}.db"
+
+        target = dest_dir / clean_name
+        tmp_path = dest_dir / f".{clean_name}.export_tmp"
+
+        def _do_export() -> int:
+            try:
+                state.db.backup_to(tmp_path)
+                Database.validate_backup_file(tmp_path)
+                os.replace(tmp_path, target)
+                return target.stat().st_size
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
+
+        try:
+            size_bytes = await run_in_threadpool(_do_export)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"DB 백업 내보내기 실패: {exc}") from exc
+
+        return {
+            "ok": True,
+            "path": str(target),
+            "filename": clean_name,
+            "size_bytes": size_bytes,
+        }
 
     @app.post("/api/settings/restore", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
     def restore_backup(req: RestoreBackupReq, request: Request) -> dict[str, Any]:

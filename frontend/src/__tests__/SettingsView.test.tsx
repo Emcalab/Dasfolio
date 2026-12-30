@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { SettingsView } from '../components/SettingsView'
 import { api } from '../api'
@@ -327,6 +327,89 @@ describe('SettingsView', () => {
     expect(confirmSpy).not.toHaveBeenCalled()
     expect(onReloadAll).toHaveBeenCalledTimes(1)
     expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('50. 사진'))
+    vi.restoreAllMocks()
+  })
+
+  it('exports full DB backup to a chosen directory and restores from any .db file', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listAIModels').mockResolvedValue({
+      active: { face_model_id: 'buffalo_l', scene_model_id: 'google/siglip2-base-patch16-256' },
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        any_ready: false,
+        all_ready: false,
+        any_busy: false,
+      },
+      affected_counts: { face: 0, scene: 0 },
+      face_models: [],
+      scene_models: [],
+    })
+    const browseSpy = vi.spyOn(api, 'browseDirs').mockImplementation(async (_path, opts) => ({
+      current: '/Volumes/BackupDrive',
+      parent: '/Volumes',
+      entries: [],
+      files: opts?.fileExt
+        ? [
+            {
+              name: 'dasfolio_20261230_120000.db',
+              path: '/Volumes/BackupDrive/dasfolio_20261230_120000.db',
+              size_bytes: 4_194_304,
+              mtime: 1700000000,
+            },
+          ]
+        : [],
+      shortcuts: [],
+      mounted_volumes: [],
+    }))
+    const exportSpy = vi.spyOn(api, 'exportBackup').mockResolvedValue({
+      ok: true,
+      path: '/Volumes/BackupDrive/dasfolio_20261230_120000.db',
+      filename: 'dasfolio_20261230_120000.db',
+      size_bytes: 4_194_304,
+    })
+    const restoreSpy = vi.spyOn(api, 'restoreBackup').mockResolvedValue({ ok: true })
+    const onReloadAll = vi.fn()
+    const onNotify = vi.fn()
+
+    render(
+      <SettingsView
+        settings={MOCK_SETTINGS}
+        storages={[]}
+        onReloadAll={onReloadAll}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+
+    // 1) Export backup to chosen directory
+    fireEvent.click(screen.getByRole('button', { name: /백업 파일로 내보내기/ }))
+    const exportDialog = await screen.findByRole('dialog', {
+      name: 'DB 백업 파일(.db)을 내보낼 폴더 선택',
+    })
+    fireEvent.click(within(exportDialog).getByRole('button', { name: '선택' }))
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledWith('/Volumes/BackupDrive'))
+    expect(await screen.findByText(/저장 완료:.*dasfolio_20261230_120000\.db/)).toBeInTheDocument()
+
+    // 2) Restore from arbitrary .db file even with 0 storages registered
+    fireEvent.click(screen.getByRole('button', { name: /백업 파일에서 복원/ }))
+    expect(await screen.findByText('복원할 DB 백업 파일(.db) 선택')).toBeInTheDocument()
+    expect(browseSpy).toHaveBeenCalledWith('/Volumes', { fileExt: '.db', includeHidden: true })
+
+    const dbFileBtn = await screen.findByText('dasfolio_20261230_120000.db')
+    const confirmFileBtn = screen.getByRole('button', { name: '이 백업 파일 선택' })
+    expect(confirmFileBtn).toBeDisabled()
+    fireEvent.click(dbFileBtn)
+    expect(confirmFileBtn).not.toBeDisabled()
+    fireEvent.click(confirmFileBtn)
+
+    // Confirmation dialog before replacing DB
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '복원 시작' }))
+    await waitFor(() =>
+      expect(restoreSpy).toHaveBeenCalledWith('/Volumes/BackupDrive/dasfolio_20261230_120000.db'),
+    )
+    expect(onReloadAll).toHaveBeenCalledTimes(1)
     vi.restoreAllMocks()
   })
 })
