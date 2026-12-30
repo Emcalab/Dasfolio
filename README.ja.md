@@ -17,6 +17,18 @@
   <img src="https://img.shields.io/badge/License-MIT-636366?style=flat-square" alt="MIT License" />
 </p>
 
+<p>
+  <a href="https://apps.apple.com/app/dasfolio/id6852638968">
+    <img src="https://img.shields.io/badge/App%20Store-iOS-000000?style=for-the-badge&logo=apple&logoColor=white" alt="App Store (iOS)" />
+  </a>
+  <a href="https://m.onestore.co.kr/v2/ko-kr/app/0001016430">
+    <img src="https://img.shields.io/badge/ONE%20store-Android%20(KR)-FF2E55?style=for-the-badge&logo=android&logoColor=white" alt="ONE store (Android)" />
+  </a>
+  <a href="https://github.com/Emcalab/Dasfolio/releases/latest">
+    <img src="https://img.shields.io/badge/GitHub%20Releases-macOS%20DMG%20%2F%20APK-24292F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Releases (macOS DMG / Android APK)" />
+  </a>
+</p>
+
 </div>
 
 ---
@@ -104,7 +116,7 @@ CoreML Face Re-ID で自動確定しきい値にわずかに届かない顔だ�
 | **アルバム ＆ スマートカテゴリー** | フィルター・選択写真の一括アルバム作成／追加 · 原本安全な3経路アルバム除外 · カラー条件チップ付き動的スマートカテゴリー |
 | **フォルダ自動タグ継承** | 親フォルダキーワードのルール登録で配下写真へ自動タグ付与（macOS APFS NFD/NFC 正規化対応） |
 | **ローカル Face Re-ID（CoreML）** | 代表の顔を登録すると、バックグラウンドで同じ人物を探します。進捗を確認しながら次の人物を整理できます。 |
-| **[モバイルアプリ](docs/MOBILE_CLIENT.md)** | iOS・Android から Mac のライブラリに接続。タップで写真や動画を全画面表示し、撮影日や地名を一括編集できます。 |
+| **[モバイルアプリ](docs/MOBILE_CLIENT.md)** | iOS（[App Store](https://apps.apple.com/app/dasfolio/id6852638968)）・Android（[ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [APK](https://github.com/Emcalab/Dasfolio/releases/latest)）から Mac のライブラリに接続。タップで写真や動画を全画面表示し、撮影日や地名を一括編集できます。 |
 | **類似写真のグループ化** | 似た写真は代表の1枚と枚数で表示。ビューアでほかのカットを選んで見比べられます。 |
 | **地図・フォルダ・タイムライン** | 地図やフォルダツリーから検索。撮影日がなければファイル名や直近の親フォルダ名から推定し、日付不明の写真は最後に表示します。 |
 | **シーン検索 ＆ 自動特徴タグ（MPS）** | 多言語 SigLIP 2 自然言語シーン検索と、最小信頼度（初期値 78%）以上のみを付与する厳格な自動タグ付け |
