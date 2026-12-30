@@ -184,7 +184,7 @@ class SelfDiagnosticMonitor:
             wal_path = Path(str(state.db.db_path) + "-wal")
             if wal_path.exists():
                 wal_bytes = wal_path.stat().st_size
-            if wal_bytes > 512 * 1024 * 1024:
+            if wal_bytes > 256 * 1024 * 1024:
                 issues.append(
                     {
                         "code": "sqlite_wal_bloated",

@@ -633,7 +633,7 @@ export default function App() {
         ? window.setTimeout(() => {
             timedOut = true
             controller.abort()
-          }, 5000)
+          }, 8000)
         : null
       try {
         const health = await api.getHealth(controller?.signal)
@@ -676,8 +676,8 @@ export default function App() {
         if (timeoutId !== null) window.clearTimeout(timeoutId)
         if (cancelled) return
         clientHealthFailCountRef.current += 1
-        // Surface client-side freeze/socket-starvation immediately on 5s timeout or 2 consecutive failures
-        if (timedOut || clientHealthFailCountRef.current >= 2) {
+        // Require 2 consecutive failures/timeouts (8s each) to avoid false positives during heavy bursts
+        if (clientHealthFailCountRef.current >= 2) {
           const fp = 'client_connection_stalled:127.0.0.1:8765'
           if (dismissedDiagKeyRef.current === fp) return
           const nowIso = new Date().toISOString()
@@ -707,8 +707,8 @@ export default function App() {
                 feature: '브라우저 ↔ 로컬 서버 연결',
                 target: '127.0.0.1:8765',
                 detail: timedOut
-                  ? '로컬 서버 응답이 5초 이상 지연되고 있습니다. 여러 Dasfolio 탭이 연결을 점유했거나 서버가 멈췄을 수 있습니다.'
-                  : '로컬 서버와 통신할 수 없습니다. 연결을 초기화하거나 서버 상태를 복구할 수 있습니다.',
+                  ? '로컬 서버 응답이 2회 연속(8초 이상) 지연되고 있습니다. 여러 Dasfolio 탭이 연결을 점유했거나 서버가 멈췄을 수 있습니다.'
+                  : '로컬 서버와 2회 연속 통신할 수 없습니다. 연결을 초기화하거나 서버 상태를 복구할 수 있습니다.',
                 heal_action: 'client_reconnect',
                 requires_restart: false,
                 count: clientHealthFailCountRef.current,
