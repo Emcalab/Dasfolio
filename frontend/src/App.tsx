@@ -336,6 +336,7 @@ export default function App() {
   const [albumFilter, setAlbumFilter] = useState<MediaFilter>({})
   const [linkedFolders, setLinkedFolders] = useState<{ storage_id: number; dir_path: string }[]>([])
   const [saveAlbumDesc, setSaveAlbumDesc] = useState('')
+  const [saveAlbumSearch, setSaveAlbumSearch] = useState('')
   const albumsSortedByName = useMemo(
     () => [...albums].sort((a, b) => compareKoreanNames(a.name, b.name)),
     [albums],
@@ -1211,6 +1212,7 @@ export default function App() {
     setSaveAlbumError(null)
     setSaveAlbumName(special?.name ?? suggestAlbumNameFromFilter())
     setSaveAlbumDesc('')
+    setSaveAlbumSearch('')
     const rememberedAlbum = lastAppendAlbumId
       ? albums.find((a) => String(a.id) === lastAppendAlbumId)
       : undefined
@@ -4539,7 +4541,7 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs overflow-y-auto flex-1 min-h-0">
               <div className="space-y-1.5">
                 <label className="text-[#98989D] font-medium block">저장될 필터 조건</label>
                 <div className="flex flex-wrap gap-1.5 rounded-lg bg-[#141417] border border-white/[0.07] p-2.5">
@@ -4604,9 +4606,11 @@ export default function App() {
           <div
             role="dialog"
             aria-label="앨범에 저장"
-            className="w-full max-w-md max-h-[90vh] rounded-2xl border border-white/[0.11] bg-[#1B1B1F] shadow-2xl overflow-y-auto"
+            className={`w-full ${
+              saveAlbumMode === 'append' ? 'max-w-3xl' : 'max-w-lg'
+            } max-h-[88vh] rounded-2xl border border-white/[0.11] bg-[#1B1B1F] shadow-2xl flex flex-col overflow-hidden transition-[max-width] duration-150`}
           >
-            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between shrink-0">
               <div>
                 <h2 className="text-sm font-semibold text-[#F5F5F7]">
                   {saveAlbumSource === 'selection'
@@ -4631,7 +4635,7 @@ export default function App() {
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs overflow-y-auto flex-1 min-h-0">
               {saveAlbumSource === 'filter' && !albumFilter.album_id && (
                 <div className="rounded-xl bg-[#111113] p-3 space-y-2">
                   <label className="flex items-center gap-2 text-[#64B5FF] cursor-pointer">
@@ -4752,30 +4756,69 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                <div className="space-y-1.5">
-                  <label className="text-[#98989D] font-medium block">추가할 앨범 선택</label>
-                  <div className="max-h-52 overflow-y-auto rounded-lg border border-white/[0.08] bg-[#141417] divide-y divide-white/[0.06]">
-                    {albumsSortedByName.map((a) => {
-                      const active = saveTargetAlbumId === String(a.id)
-                      return (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-[#98989D] font-medium">
+                      추가할 앨범 선택 ({albumsSortedByName.length}개)
+                    </label>
+                    <div className="relative w-full sm:w-64">
+                      <Search className="w-3.5 h-3.5 text-[#636366] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        value={saveAlbumSearch}
+                        onChange={(e) => setSaveAlbumSearch(e.target.value)}
+                        placeholder="앨범 이름 검색..."
+                        aria-label="추가할 앨범 검색"
+                        className="w-full rounded-lg bg-[#111113] border border-white/[0.1] pl-8 pr-7 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
+                      />
+                      {saveAlbumSearch && (
                         <button
-                          key={a.id}
                           type="button"
-                          onClick={() => setSaveTargetAlbumId(String(a.id))}
-                          className={`w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left transition ${
-                            active
-                              ? 'bg-[#0A84FF]/20 text-white'
-                              : 'text-[#E5E5EA] hover:bg-white/[0.05]'
-                          }`}
+                          onClick={() => setSaveAlbumSearch('')}
+                          aria-label="앨범 검색 초기화"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#636366] hover:text-white"
                         >
-                          <span className="font-medium truncate">{a.name}</span>
-                          <span className="text-[11px] text-[#98989D] tabular-nums shrink-0">
-                            {a.item_count.toLocaleString()}장{a.rules?.length ? ` · 조건 ${a.rules.length}` : ''}
-                          </span>
+                          <X className="w-3 h-3" />
                         </button>
-                      )
-                    })}
+                      )}
+                    </div>
                   </div>
+                  {(() => {
+                    const q = saveAlbumSearch.trim().toLowerCase()
+                    const filtered = q
+                      ? albumsSortedByName.filter((a) => a.name.toLowerCase().includes(q))
+                      : albumsSortedByName
+                    if (filtered.length === 0) {
+                      return (
+                        <div className="rounded-xl border border-white/[0.08] bg-[#141417] py-10 text-center text-[#636366]">
+                          ‘{saveAlbumSearch.trim()}’와 일치하는 앨범이 없습니다.
+                        </div>
+                      )
+                    }
+                    return (
+                      <div className="max-h-[52vh] min-h-[240px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#141417] p-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5 content-start">
+                        {filtered.map((a) => {
+                          const active = saveTargetAlbumId === String(a.id)
+                          return (
+                            <button
+                              key={a.id}
+                              type="button"
+                              onClick={() => setSaveTargetAlbumId(String(a.id))}
+                              className={`w-full px-3 py-2.5 rounded-lg border flex items-center justify-between gap-2 text-left transition ${
+                                active
+                                  ? 'bg-[#0A84FF]/20 border-[#0A84FF]/60 text-white shadow-sm'
+                                  : 'bg-white/[0.02] border-white/[0.05] text-[#E5E5EA] hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              <span className="font-medium truncate">{a.name}</span>
+                              <span className="text-[11px] text-[#98989D] tabular-nums shrink-0">
+                                {a.item_count.toLocaleString()}장{a.rules?.length ? ` · 조건 ${a.rules.length}` : ''}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )
+                  })()}
                   {(() => {
                     const targetAlb = albums.find((a) => String(a.id) === saveTargetAlbumId)
                     if (!targetAlb?.rules?.length) return null
