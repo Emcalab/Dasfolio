@@ -25,12 +25,15 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react-native'
+import * as MediaLibrary from 'expo-media-library/legacy'
 import {
   formatBytes,
   type MobileBackupFolderEntry,
 } from '@contracts/types'
 import { mobileApi } from '@/api/client'
+import { buildSelectiveBackupCompletionMessage } from '@/backup/selectiveBackup'
 import { FilterPill, SectionCard } from '@/components/MinimalPrimitives'
+import { SelectiveBackupPickerModal } from '@/components/SelectiveBackupPickerModal'
 import { deriveBackupUiSummary, useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -116,9 +119,15 @@ export function AutoBackupSettingsCard() {
   const requestPhotoPermission = useBackupStore((s) => s.requestPhotoPermission)
   const refreshTargets = useBackupStore((s) => s.refreshTargets)
   const triggerSyncNow = useBackupStore((s) => s.triggerSyncNow)
+  const triggerSelectedBackup = useBackupStore((s) => s.triggerSelectedBackup)
+  const getBackedUpAssetIds = useBackupStore((s) => s.getBackedUpAssetIds)
   const abortCurrentSync = useBackupStore((s) => s.abortCurrentSync)
   const retryPendingOrFailed = useBackupStore((s) => s.retryPendingOrFailed)
   const loadAttentionItems = useBackupStore((s) => s.loadAttentionItems)
+
+  const [selectiveModalOpen, setSelectiveModalOpen] = useState(false)
+  const [preserveSelectiveSelection, setPreserveSelectiveSelection] = useState(false)
+  const returnToSelectiveAfterFolderRef = useRef(false)
 
   // Destination Modal state (no folder browser: pick DAS storage + create/select 1-level folder under its web-configured base dir)
   const [folderModalOpen, setFolderModalOpen] = useState(false)
@@ -253,7 +262,7 @@ export function AutoBackupSettingsCard() {
     }
   }
 
-  const closeFolderModal = () => {
+  const closeFolderModal = (opts?: { skipReturnToSelective?: boolean }) => {
     modalSessionRef.current += 1
     listAbortRef.current?.abort()
     listAbortRef.current = null
@@ -264,6 +273,11 @@ export function AutoBackupSettingsCard() {
     setLoadingFolders(false)
     setCreatingFolder(false)
     setNewFolderName('')
+    if (!opts?.skipReturnToSelective && returnToSelectiveAfterFolderRef.current) {
+      returnToSelectiveAfterFolderRef.current = false
+      setPreserveSelectiveSelection(true)
+      setSelectiveModalOpen(true)
+    }
   }
 
   const handleSelectStorage = (storageId: number) => {
@@ -347,7 +361,14 @@ export function AutoBackupSettingsCard() {
       storageName: chosen.name || prefs.storageName || `DAS #${draftStorageId}`,
       targetSubdir: selectedRelPath,
     })
-    closeFolderModal()
+    const wasFromSelective = returnToSelectiveAfterFolderRef.current
+    closeFolderModal({ skipReturnToSelective: true })
+    if (wasFromSelective) {
+      returnToSelectiveAfterFolderRef.current = false
+      setPreserveSelectiveSelection(true)
+      setSelectiveModalOpen(true)
+      return
+    }
     if (useBackupStore.getState().prefs.enabled) {
       void triggerSyncNow()
     }
@@ -390,6 +411,64 @@ export function AutoBackupSettingsCard() {
   const openAttentionModal = async () => {
     await loadAttentionItems()
     setAttentionModalOpen(true)
+  }
+
+  const openSelectiveModal = async () => {
+    if (progress.running) return
+    if (targets && (targets.readonly_blocked || targets.can_upload === false)) {
+      Alert.alert(
+        '업로드 불가',
+        targets.readonly_blocked
+          ? 'Mac 설정에서 DAS 읽기 전용 모드가 켜져 있습니다.'
+          : '이 기기의 백업 업로드 권한(upload:append)이 비활성화되어 있습니다.',
+      )
+      return
+    }
+    const perm =
+      permission === 'granted' || permission === 'limited'
+        ? permission
+        : await requestPhotoPermission()
+    if (perm === 'denied') {
+      Alert.alert(
+        '사진 접근 권한 필요',
+        '원하는 사진을 선택해 백업하려면 기기 설정에서 사진 접근 권한을 허용해 주세요.',
+        [
+          { text: '취소', style: 'cancel' },
+          { text: '설정 열기', onPress: () => void Linking.openSettings() },
+        ],
+      )
+      return
+    }
+    if (!prefs.storageId || !prefs.targetSubdir.trim()) {
+      Alert.alert(
+        '백업 폴더 지정 필요',
+        '선택한 사진을 저장할 DAS 백업 폴더를 먼저 지정해 주세요.',
+        [
+          { text: '취소', style: 'cancel' },
+          { text: '폴더 선택', onPress: () => void openFolderModal() },
+        ],
+      )
+      return
+    }
+    setPreserveSelectiveSelection(false)
+    setSelectiveModalOpen(true)
+  }
+
+  const handleConfirmSelectiveBackup = async (selectedAssets: MediaLibrary.Asset[]) => {
+    setSelectiveModalOpen(false)
+    setPreserveSelectiveSelection(false)
+    if (selectedAssets.length === 0) return
+    const result = await triggerSelectedBackup(selectedAssets)
+    const msg = buildSelectiveBackupCompletionMessage({
+      status: result.status,
+      total: selectedAssets.length,
+      uploaded: result.uploaded,
+      skipped: result.skipped,
+      failed: result.failed,
+      lastError: result.error,
+    })
+    const isSuccess = result.status === 'completed' && result.failed === 0
+    Alert.alert(isSuccess ? '선택 백업 완료' : '선택 백업 안내', msg)
   }
 
   const attentionCount = counts.failed + counts.verificationPending + counts.icloudOnly
@@ -580,17 +659,23 @@ export function AutoBackupSettingsCard() {
               onPress={() => void abortCurrentSync()}
             />
           ) : (
-            <FilterPill
-              label="백업 시작"
-              active
-              onPress={() => {
-                if (prefs.enabled) {
-                  void triggerSyncNow()
-                } else {
-                  void handleToggleEnabled(true)
-                }
-              }}
-            />
+            <>
+              <FilterPill
+                label="선택 사진 백업"
+                active
+                onPress={() => void openSelectiveModal()}
+              />
+              <FilterPill
+                label={prefs.enabled ? '전체 백업 시작' : '자동 백업 켜기'}
+                onPress={() => {
+                  if (prefs.enabled) {
+                    void triggerSyncNow()
+                  } else {
+                    void handleToggleEnabled(true)
+                  }
+                }}
+              />
+            </>
           )}
 
           {attentionCount > 0 ? (
@@ -619,7 +704,7 @@ export function AutoBackupSettingsCard() {
         visible={folderModalOpen}
         transparent
         animationType="slide"
-        onRequestClose={closeFolderModal}
+        onRequestClose={() => closeFolderModal()}
       >
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -628,7 +713,7 @@ export function AutoBackupSettingsCard() {
           <View style={[styles.modalSheet, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}>
             <View style={styles.row}>
               <Text style={[styles.heading, { color: colors.text }]}>백업 폴더 지정</Text>
-              <Pressable onPress={closeFolderModal} style={styles.closeBtn}>
+              <Pressable onPress={() => closeFolderModal()} style={styles.closeBtn}>
                 <X size={18} color={colors.text} />
               </Pressable>
             </View>
@@ -882,7 +967,7 @@ export function AutoBackupSettingsCard() {
 
             <View style={styles.modalActions}>
               <Pressable
-                onPress={closeFolderModal}
+                onPress={() => closeFolderModal()}
                 style={[styles.modalBtn, { backgroundColor: colors.surfaceElevated }]}
               >
                 <Text style={[styles.label, { color: colors.text }]}>취소</Text>
@@ -1000,6 +1085,27 @@ export function AutoBackupSettingsCard() {
           </View>
         </View>
       </Modal>
+
+      <SelectiveBackupPickerModal
+        visible={selectiveModalOpen}
+        preserveSelectionOnReopen={preserveSelectiveSelection}
+        destinationLabel={
+          prefs.storageId && prefs.targetSubdir
+            ? `${chosenStorage?.name || prefs.storageName || `DAS #${prefs.storageId}`} / ${prefs.targetSubdir}`
+            : null
+        }
+        onChangeDestination={() => {
+          returnToSelectiveAfterFolderRef.current = true
+          setSelectiveModalOpen(false)
+          void openFolderModal()
+        }}
+        getBackedUpAssetIds={getBackedUpAssetIds}
+        onClose={() => {
+          setPreserveSelectiveSelection(false)
+          setSelectiveModalOpen(false)
+        }}
+        onConfirm={(selected) => void handleConfirmSelectiveBackup(selected)}
+      />
     </>
   )
 }
