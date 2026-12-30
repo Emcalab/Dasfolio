@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { FolderOpen, MapPin, Plus, RefreshCw, RotateCcw, Save, Sparkles, Tag, Trash2, X } from 'lucide-react'
+import { Download, FolderOpen, MapPin, Plus, RefreshCw, RotateCcw, Save, Sparkles, Tag, Trash2, Upload, X } from 'lucide-react'
 import { api, formatBytes } from '../api'
 import type { FolderTagRule, SettingsPayload, StorageItem } from '../types'
 import { AIModelManager } from './AIModelManager'
@@ -7,6 +7,7 @@ import { useConfirmDialog } from './ConfirmDialog'
 import { DirPickerModal } from './DirPickerModal'
 import { MobileConnectSettings } from './MobileConnectSettings'
 import { PublicShareSettings } from './PublicShareSettings'
+import { SelfDiagnosticSettings } from './SelfDiagnosticSettings'
 
 type RuntimeSettings = SettingsPayload['runtime']
 
@@ -67,6 +68,13 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
   const [backups, setBackups] = useState<
     Array<{ storage_name: string; path: string; filename: string; size_bytes: number; mtime: number }>
   >([])
+  const [exportingBackup, setExportingBackup] = useState(false)
+  const [restoringBackup, setRestoringBackup] = useState(false)
+  const [lastExportedBackup, setLastExportedBackup] = useState<{
+    path: string
+    filename: string
+    size_bytes: number
+  } | null>(null)
 
   const [pickerTarget, setPickerTarget] = useState<
     | null
@@ -74,6 +82,8 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
     | 'db_dir'
     | 'local_thumb'
     | 'local_preview'
+    | 'backup_export_dir'
+    | 'backup_restore_file'
     | { type: 'mobile_backup_base'; storage: StorageItem }
   >(null)
 
@@ -921,68 +931,109 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
             </div>
           </div>
 
-          <div className="p-4 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[#98989D]">DAS 스냅샷 백업</span>
-              <button
-                onClick={async () => {
-                  try {
-                    const res = await api.triggerBackup()
-                    await loadBackups()
-                    onNotify(
-                      res.created.length > 0
-                        ? `백업 ${res.created.length}건을 생성했습니다.`
-                        : '연결된 DAS가 없습니다.',
-                    )
-                  } catch (e) {
-                    onNotify(e instanceof Error ? e.message : '백업 생성 실패')
-                  }
-                }}
-                className="px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA]"
-              >
-                지금 백업
-              </button>
+          <div className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-[#E5E5EA] font-medium">전체 DB 백업 · 복원</span>
+                <p className="text-[11px] text-[#98989D] mt-0.5">
+                  앨범 · 인물 · 태그 · 설정이 담긴 단일 <span className="font-mono">.db</span> 파일을 원하는 폴더로 내보내거나, 포맷 후 새로 설치한 Mac에서도 바로 불러와 복원할 수 있습니다.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={exportingBackup || restoringBackup}
+                  onClick={() => setPickerTarget('backup_export_dir')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#0A84FF]/15 hover:bg-[#0A84FF]/25 border border-[#0A84FF]/35 text-[#64B5FF] disabled:opacity-40 font-medium transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {exportingBackup ? '내보내는 중…' : '백업 파일로 내보내기 (.db)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingBackup || restoringBackup}
+                  onClick={() => setPickerTarget('backup_restore_file')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[#F5F5F7] disabled:opacity-40 font-medium transition"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {restoringBackup ? '복원 중…' : '백업 파일에서 복원'}
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingBackup || restoringBackup}
+                  onClick={async () => {
+                    try {
+                      const res = await api.triggerBackup()
+                      await loadBackups()
+                      onNotify(
+                        res.created.length > 0
+                          ? `DAS 백업 ${res.created.length}건을 생성했습니다.`
+                          : '연결된 DAS가 없습니다.',
+                      )
+                    } catch (e) {
+                      onNotify(e instanceof Error ? e.message : '백업 생성 실패')
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-40 text-[#E5E5EA] transition"
+                >
+                  DAS 지금 백업
+                </button>
+              </div>
             </div>
-            {backups.length === 0 ? (
-              <div className="text-[#636366]">보관된 백업이 없습니다.</div>
-            ) : (
-              <div className="space-y-1">
-                {backups.slice(0, 5).map((b) => (
-                  <div
-                    key={b.path}
-                    className="flex items-center justify-between py-1.5 px-2.5 rounded-lg bg-[#141417]"
-                  >
-                    <span className="truncate text-[#E5E5EA]">
-                      {b.storage_name} · <span className="font-mono text-[#98989D]">{b.filename}</span>{' '}
-                      <span className="text-[#636366]">({formatBytes(b.size_bytes)})</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const ok = await confirmAction({
-                          title: '백업 복원',
-                          message: `이 백업(${b.filename})으로 복원할까요?`,
-                          confirmLabel: '복원',
-                          destructive: true,
-                        })
-                        if (!ok) return
-                        try {
-                          await api.restoreBackup(b.path)
-                          onReloadAll()
-                          onNotify('백업에서 복원했습니다.')
-                        } catch (e) {
-                          onNotify(e instanceof Error ? e.message : '백업 복원에 실패했습니다.')
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 text-[#0A84FF] hover:underline shrink-0"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      복원
-                    </button>
-                  </div>
-                ))}
+            {lastExportedBackup && (
+              <div className="flex items-center justify-between gap-2 py-2 px-3 rounded-lg bg-[#30D158]/10 border border-[#30D158]/25 text-[11px] text-[#30D158]">
+                <span className="truncate font-mono">
+                  저장 완료: {lastExportedBackup.path} ({formatBytes(lastExportedBackup.size_bytes)})
+                </span>
               </div>
             )}
+            <div className="pt-1 space-y-1.5">
+              <div className="text-[11px] text-[#98989D]">DAS 스냅샷 백업 목록</div>
+              {backups.length === 0 ? (
+                <div className="text-[#636366]">보관된 DAS 백업이 없습니다.</div>
+              ) : (
+                <div className="space-y-1">
+                  {backups.slice(0, 5).map((b) => (
+                    <div
+                      key={b.path}
+                      className="flex items-center justify-between py-1.5 px-2.5 rounded-lg bg-[#141417]"
+                    >
+                      <span className="truncate text-[#E5E5EA]">
+                        {b.storage_name} · <span className="font-mono text-[#98989D]">{b.filename}</span>{' '}
+                        <span className="text-[#636366]">({formatBytes(b.size_bytes)})</span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={restoringBackup}
+                        onClick={async () => {
+                          const ok = await confirmAction({
+                            title: '백업 복원',
+                            message: `이 백업(${b.filename})으로 복원할까요?`,
+                            confirmLabel: '복원',
+                            destructive: true,
+                          })
+                          if (!ok) return
+                          setRestoringBackup(true)
+                          try {
+                            await api.restoreBackup(b.path)
+                            onReloadAll()
+                            onNotify('백업에서 복원했습니다.')
+                          } catch (e) {
+                            onNotify(e instanceof Error ? e.message : '백업 복원에 실패했습니다.')
+                          } finally {
+                            setRestoringBackup(false)
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 text-[#0A84FF] hover:underline disabled:opacity-40 shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        복원
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </section>
@@ -1142,14 +1193,14 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
             <input
               value={newRuleKeyword}
               onChange={(e) => setNewRuleKeyword(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleAddFolderRule()}
+              onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === 'Enter' && handleAddFolderRule()}
               placeholder="폴더명 키워드 (예: 스냅사진)"
               className="sm:col-span-4 rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-[#F5F5F7] placeholder:text-[#636366]"
             />
             <input
               value={newRuleTagName}
               onChange={(e) => setNewRuleTagName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleAddFolderRule()}
+              onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === 'Enter' && handleAddFolderRule()}
               placeholder="부여할 태그명 (비우면 키워드와 동일)"
               className="sm:col-span-4 rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-[#F5F5F7] placeholder:text-[#636366]"
             />
@@ -1523,6 +1574,12 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
         onNotify={onNotify}
       />
 
+      <SelfDiagnosticSettings
+        isLocalClient={settings.is_local_client}
+        onNotify={onNotify}
+        onAutoHealChanged={() => onReloadAll()}
+      />
+
       {hasUnsavedRuntimeChanges && (
         <div
           role="region"
@@ -1576,7 +1633,11 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                 ? 'DAS 사진 최상단 폴더 선택 (다중 선택 가능)'
                 : pickerTarget === 'db_dir'
                   ? '코어 DB 저장 폴더 선택'
-                  : '캐시 저장 폴더 선택'
+                  : pickerTarget === 'backup_export_dir'
+                    ? 'DB 백업 파일(.db)을 내보낼 폴더 선택'
+                    : pickerTarget === 'backup_restore_file'
+                      ? '복원할 DB 백업 파일(.db) 선택'
+                      : '캐시 저장 폴더 선택'
           }
           initialPath={
             typeof pickerTarget === 'object' && pickerTarget.type === 'mobile_backup_base'
@@ -1586,6 +1647,7 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
               : undefined
           }
           multiple={pickerTarget === 'new_storage'}
+          fileExt={pickerTarget === 'backup_restore_file' ? '.db' : undefined}
           initialSelected={pickerTarget === 'new_storage' ? newStoragePaths : undefined}
           onClose={() => setPickerTarget(null)}
           onSelect={async (chosen) => {
@@ -1599,6 +1661,41 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                 onNotify(`'${targetStorage.name}' 모바일 백업 기준 폴더를 지정했습니다.`)
               } catch (e) {
                 onNotify(e instanceof Error ? e.message : '모바일 백업 기준 폴더 지정 실패')
+              }
+            } else if (pickerTarget === 'backup_export_dir') {
+              setExportingBackup(true)
+              try {
+                const res = await api.exportBackup(chosen)
+                setLastExportedBackup({
+                  path: res.path,
+                  filename: res.filename,
+                  size_bytes: res.size_bytes,
+                })
+                onNotify(`DB 백업을 내보냈습니다: ${res.filename} (${formatBytes(res.size_bytes)})`)
+              } catch (e) {
+                onNotify(e instanceof Error ? e.message : 'DB 백업 내보내기 실패')
+              } finally {
+                setExportingBackup(false)
+              }
+            } else if (pickerTarget === 'backup_restore_file') {
+              const fname = chosen.split('/').pop() || chosen
+              const ok = await confirmAction({
+                title: '백업 파일에서 복원',
+                message: `선택한 백업 파일(${fname})로 현재 DB를 교체할까요?\n\n기존 DB는 자동 롤백 백업으로 보존되며, 복원 중 진행 중인 인덱싱·AI 작업은 안전하게 일시 정지됩니다.`,
+                confirmLabel: '복원 시작',
+                destructive: true,
+              })
+              if (!ok) return
+              setRestoringBackup(true)
+              try {
+                await api.restoreBackup(chosen)
+                await loadBackups()
+                onReloadAll()
+                onNotify(`백업 파일(${fname})에서 전체 DB를 복원했습니다.`)
+              } catch (e) {
+                onNotify(e instanceof Error ? e.message : '백업 복원에 실패했습니다.')
+              } finally {
+                setRestoringBackup(false)
               }
             } else if (pickerTarget === 'new_storage') {
               setNewStoragePaths([])

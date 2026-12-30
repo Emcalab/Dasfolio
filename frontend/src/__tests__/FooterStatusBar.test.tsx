@@ -231,4 +231,36 @@ describe('FooterStatusBar Activity Monitor', () => {
     pauseShaSpy.mockRestore()
     safeEjectSpy.mockRestore()
   })
+
+  it('shows live background Re-ID pill in footer bar and Re-ID progress card in Activity Monitor', () => {
+    render(
+      <FooterStatusBar
+        status={{ ...RUNNING_INDEXER, state: 'completed' }}
+        aiStatus={{
+          ...IDLE_AI,
+          total_faces: 155025,
+          named_people_count: 73,
+          reid: { state: 'running', percent: 42, revision: 90 },
+        }}
+        aiReadiness={READY_AI}
+        storages={[]}
+        onOpenAudit={vi.fn()}
+        onOpenPeople={vi.fn()}
+        onRefresh={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    )
+
+    // Bottom quick bar shows live Re-ID pill even when face/scene worker is idle
+    const reidPill = screen.getByText('Re-ID 매칭 중 42%')
+    expect(reidPill).toBeInTheDocument()
+
+    // Opening Activity Monitor shows Step 2 Re-ID progress instead of misleading "시작 대기"
+    fireEvent.click(reidPill)
+    expect(screen.getByRole('dialog', { name: '실시간 작업 모니터' })).toBeInTheDocument()
+    expect(screen.getByText('전체 인물 Re-ID 매칭')).toBeInTheDocument()
+    expect(screen.getByText('진행 중 42%')).toBeInTheDocument()
+    expect(screen.getByText(/등록 인물 73명 기준 · 추출된 전체 얼굴 155,025개 자동 매칭/)).toBeInTheDocument()
+    expect(screen.queryByText('시작 대기 (수동 실행)')).not.toBeInTheDocument()
+  })
 })

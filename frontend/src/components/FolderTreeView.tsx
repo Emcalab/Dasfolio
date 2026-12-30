@@ -12,6 +12,7 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import { formatBytes } from '../api'
+import { compareKoreanNames } from '../utils/koSort'
 import type { Album, DirectoryEntry } from '../types'
 
 export type PickedFolderMap = Record<string, { storage_id: number; dir_path: string }>
@@ -105,7 +106,7 @@ function buildStorageFolderTrees(directories: DirectoryEntry[]): FolderNode[] {
   }
 
   const sortTree = (nodes: FolderNode[]) => {
-    nodes.sort((a, b) => a.name.localeCompare(b.name, 'ko'))
+    nodes.sort((a, b) => compareKoreanNames(a.name, b.name))
     for (const n of nodes) sortTree(n.children)
   }
   const roots = Array.from(storageRoots.values())
@@ -468,19 +469,27 @@ export function FolderTreeView({
                     false,
                   )
                 }
-                className={`px-2 py-1 rounded-lg text-[11px] inline-flex items-center gap-1 transition disabled:opacity-45 ${
+                className={`px-2 py-1 rounded-lg text-[11px] inline-flex items-center gap-1 max-w-[180px] transition disabled:opacity-45 ${
                   alreadyInTarget
                     ? 'bg-[#30D158]/12 text-[#30D158] hover:bg-[#30D158]/20'
                     : 'bg-[#0A84FF]/15 text-[#64B5FF] hover:bg-[#0A84FF]/25'
                 }`}
                 title={
                   alreadyInTarget
-                    ? `이미 '${targetAlbum.name}'에 연동됨 (클릭 시 새 사진 동기화)`
-                    : `'${targetAlbum.name}' 앨범에 이 폴더(하위 포함) 바로 누적 추가`
+                    ? `이미 '${targetAlbum.name}'에 자동 추가 연동됨 (클릭 시 새 사진 동기화)`
+                    : `'${targetAlbum.name}' 앨범에 이 폴더(하위 포함) 바로 자동 추가 연동`
                 }
               >
-                {alreadyInTarget ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
-                {alreadyInTarget ? '연동됨' : '담기'}
+                {alreadyInTarget ? (
+                  <Check className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Plus className="w-3 h-3 shrink-0" />
+                )}
+                <span className="truncate">
+                  {alreadyInTarget
+                    ? `'${targetAlbum.name}' 연동됨`
+                    : `'${targetAlbum.name}'에 담기`}
+                </span>
               </button>
             )}
 
@@ -522,7 +531,7 @@ export function FolderTreeView({
                 className="rounded-lg bg-[#111113] border border-white/[0.1] px-2.5 py-1.5 text-xs text-[#F5F5F7] max-w-[200px]"
               >
                 <option value="">대상 앨범 선택 (빠른 누적)...</option>
-                {albums.map((a) => (
+                {[...albums].sort((a, b) => compareKoreanNames(a.name, b.name)).map((a) => (
                   <option key={a.id} value={String(a.id)}>
                     {a.name} ({a.item_count.toLocaleString()}장)
                   </option>

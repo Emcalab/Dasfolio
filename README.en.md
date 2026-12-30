@@ -58,10 +58,20 @@ Purpose-built archival workflows rarely found in standard photo managers or NAS 
    - Separately save any filter combination as a **Smart Category (auto-updating filter)**. Each Smart Category displays clean, color-coded condition chips (`2025`, `Place: Japan`, `Favorites`, `AI Estimated Location`, `Canon EOS R5`, etc.) instead of cryptic JSON.
 3. **Ancestor Folder-Name Auto-Tag Inheritance**
    - Turn your existing folder organization directly into searchable tags. Define rules like `Snap → #SnapPhoto` or `Film → #FilmScan`, and every photo under matching ancestor folders automatically inherits the tag (with full macOS APFS NFD/NFC Unicode normalization).
-4. **High-Precision Local Face Re-ID & "Is This the Same Person?" Review Queue**
-   - Minimizes false positives via face quality gating, multi-prototype matching, second-best margin checks, and same-photo mutual exclusion. Borderline matches are routed to a dedicated **Needs Review** queue for one-click confirmation (`Confirm` / `Add Prototype`).
-5. **100%–500% Lightbox Zoom & Pan + Keyboard Culling**
-   - Inspect focus on high-res RAWs and photos with wheel/pinch/double-click/`Z` zoom and drag panning, paired with fast keyboard culling (`F`, `1–5`, `P`/`X`, `O` for Finder).
+4. **High-Precision Local Face Re-ID, Group (Multi-Person) Mode & Undo History**
+   - Minimizes false positives via face quality gating, multi-prototype matching, second-best margin checks, and same-photo mutual exclusion. Borderline matches are routed to a dedicated **Needs Review** queue for one-click confirmation.
+   - Toggle **Group (Multi-Person) Mode** on cohort/club labels so multiple distinct people under one label match purely against the closest prototype (zero centroid dilution) and allow multi-face matching inside the same group photo.
+   - Sort registered people by **Most Photos** or **Name (Korean ㄱㄴㄷ → ABC)**, label proposals rapidly with **live face autocomplete (`↑`/`↓`/`Enter`)** and a non-jumping stable list, monitor live background Re-ID progress right in the bottom status bar, and reverse any accidental face label, ignore, or rename in one click from the **Action History** tab.
+5. **Zero-Port Expiring Public Link Share (BYOC Cloudflare R2 + SQLite DO)**
+   - Connect your own Cloudflare private R2 bucket and Workers (free tier) to share expiring web galleries (24h–30d) and QR codes without opening a single port on your Mac.
+   - Supports **original quality & EXIF preservation** (local folder paths never exposed), 6–16 char PIN protection (rate-limited with 15-attempt permanent lockout), instant revocation, and automatic 15-minute Cron GC deletion down to `0 B`.
+6. **Real-Time Self-Diagnostic, Multi-Tab SSE Stability & One-Click Full DB Backup/Restore**
+   - Continuously monitors storage quiesce locks, online preview-to-thumb fallbacks, SQLite latency/WAL size (`256 MB` threshold), and background worker liveness, reporting **which feature and which file** were affected before running non-destructive recovery (with an opt-in automatic recovery preference).
+   - Shares a **single SSE connection across all browser tabs** via Web Locks + BroadcastChannel to prevent HTTP/1.1 6-socket exhaustion.
+   - Export a verified online `.db` snapshot to any folder and restore your entire archive (albums, tags, people, settings) directly from a `.db` file even on a fresh Mac install.
+7. **4-Way Album Sorting, Manual Best-Shot Cover, Regex Album Search & 100%–500% Lightbox**
+   - Sort albums 4 ways (Name, Most Photos, Recently Updated, Newest Photo), rename inline, **pin/clear manual album cover (Dashboard Best Shot)**, and filter large album lists in a wide 2-column picker with live **Regex (`.*`) search**.
+   - Inspect focus on high-res RAWs and photos with wheel/pinch/double-click/`Z` zoom and drag panning, jump across decades via the right-edge **Year/Month Timeline Scrubber**, and cull rapidly with keyboard shortcuts (`F`, `1–5`, `P`/`X`, `O` for Finder).
 
 ---
 
@@ -104,6 +114,21 @@ Compare accuracy, speed, disk footprint, and RAM usage across all three local AI
 
 ![Dasfolio Local AI Model Manager](docs/screenshots/settings-ai.png)
 
+### 8. Zero-Port Expiring Public Link Share (BYOC Cloudflare R2)
+Share original-quality, EXIF-preserving photo links (24h–30d expiry, PIN protection, QR code, instant revocation, and 15-minute Cron GC) through your own private Cloudflare R2 bucket without exposing your Mac.
+
+![Dasfolio Public Link Share](docs/screenshots/showcase/card_07_public_share.jpg)
+
+### 9. People Group Mode, Name/Count Sort & Re-ID Action History Undo
+Group multiple people under one cohort label with zero centroid dilution, switch between photo-count and alphabetical sorting, and undo accidental face assignments in one click.
+
+![Dasfolio People Group Mode and Undo History](docs/screenshots/showcase/card_08_people_group_history.jpg)
+
+### 10. Real-Time Self-Diagnostic & User-Confirmed Recovery
+Detect storage locks, preview fallbacks, and stalled workers with exact feature/file reporting and recover safely without restarting — with an opt-in automatic recovery toggle.
+
+![Dasfolio Self-Diagnostic and Recovery](docs/screenshots/showcase/card_09_self_diagnostic.jpg)
+
 ---
 
 ## Key Features
@@ -115,10 +140,12 @@ Compare accuracy, speed, disk footprint, and RAM usage across all three local AI
 | **4-Tier Location Pipeline** | `1. Offline EXIF Reverse Geocoding` → `2. ±2h Time Interpolation` → `3. Folder GPS Consensus & 130+ Place Dictionary` → `4. Strict Local GeoCLIP AI + Outlier Pruning` |
 | **Albums & Smart Categories** | Create/append static albums from any filter or selection · Safe 3-way removal without touching originals · Dynamic Smart Categories with readable condition chips |
 | **Folder Auto-Tag Rules** | Automatic tag inheritance from ancestor folder keywords with full macOS APFS NFD/NFC Unicode normalization |
-| **Local Face Re-ID (CoreML/ANE)** | Register a face and move straight to the next person. Dasfolio finds matches in the background and shows progress as it goes. |
+| **Local Face Re-ID (CoreML/ANE)** | Background Re-ID with progress · **Group (Multi-Person) Mode** · Photo-count / Name sort · **Action History & One-Click Undo** |
+| **Expiring Public Share (BYOC)** | Zero-port Cloudflare private R2 + SQLite DO expiring web links · Original quality & EXIF preserved · PIN protection · 15-min Cron GC & instant revoke |
+| **Self-Diagnostic & Recovery** | Real-time storage lock, preview fallback, DB & worker diagnostics · Feature/file alert with user-confirmed zero-downtime recovery & optional auto-heal |
 | **[Mobile app](docs/MOBILE_CLIENT.md)** | Browse your Mac library on iOS ([App Store](https://apps.apple.com/app/dasfolio/id6852638968)) and Android ([ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [APK](https://github.com/Emcalab/Dasfolio/releases/latest)), tap for full-screen photos and videos, and edit dates and places in batches. |
 | **Similar photo stacks** | See one cover and a count for each stack. Open the viewer to compare shots and choose a favorite. |
-| **Maps, folders & timeline** | Explore by map or folder tree. Missing dates are estimated from filenames or the immediate folder. Undated items come last. |
+| **Maps, folders & timeline** | Explore by map, Tri-state hierarchical folder tree, or **Year/Month Timeline Scrubber**. Missing dates are estimated from filenames or the immediate folder. |
 | **Scene Search & Tagging (MPS)** | Multilingual SigLIP 2 natural-language search and strict confidence-threshold auto-tagging (default ≥78%) |
 | **Resumable Sync & Safe Eject** | Checkpoint-based Pause/Resume · Live `%` status bar · One-click worker quiesce, DB backup & `diskutil eject` · Gray icon & Shutdown HUD |
 | **Library Integrity Audit** | Detects missing files, changed metadata, duplicates, and orphan caches with one-click cleanup |
@@ -263,8 +290,10 @@ To preserve **high-precision Face Re-ID boundaries** and **calibrated confidence
 
 ```text
 Dasfolio/
-├── backend/              # FastAPI, SQLite (WAL+FTS5), indexer, 4-tier geocoder, CoreML/MPS AI workers
+├── backend/              # FastAPI, SQLite (WAL+FTS5), indexer, 4-tier geocoder, CoreML/MPS AI, diagnostics & public share
 ├── frontend/             # React 19 + TypeScript + Vite + Tailwind CSS v4 (Apple Photos style)
+├── mobile/               # Expo iOS & Android companion app (Tailscale direct connect, SHA-256 auto backup)
+├── cloudflare/           # BYOC Public Link Share Worker + SQLite Durable Object + R2 Cron GC
 ├── app/                  # Native Swift macOS menu bar app source (Dasfolio.app)
 ├── scripts/              # App bundler (build_app.sh), installer (install_app.sh), DMG packager (package_dmg.sh)
 ├── docs/                 # Architecture design doc & UI screenshots
@@ -277,11 +306,14 @@ Dasfolio/
 ## Development & Testing
 
 ```bash
-# Run full backend unit & integration test suite (28 tests)
+# Run full backend unit & integration test suite
 backend/.venv/bin/pytest -v backend/tests
 
-# Run frontend Vitest unit tests (17 tests) & production build
-cd frontend && npm test && npm run build
+# Run frontend Vitest unit tests & production build
+cd frontend && npm test -- --run && npm run build
+
+# Run Cloudflare Public Share Worker tests (workerd Vitest)
+cd cloudflare/share-worker && npm run typecheck && npm test
 ```
 
 See [`docs/DESIGN_PLAN.md`](docs/DESIGN_PLAN.md) for the full architecture and design specification.

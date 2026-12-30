@@ -23,8 +23,6 @@ import { faceQueue } from '../../../packages/shared/faceQueue'
 import { api, formatBytes, formatDuration } from '../api'
 import type { FaceDetection, MediaItem } from '../types'
 
-import { ReIDProgress } from './ReIDProgress'
-
 interface Props {
   reid?: import('../../../packages/shared/faceQueue').ReIDStatus
   mediaId: number
@@ -180,6 +178,26 @@ export function DetailModal({
       onUpdated()
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '앨범에서 빼기 실패')
+    }
+  }
+
+  async function toggleAlbumCover(albumId: number, albumName: string, isCurrentlyCover: boolean) {
+    if (!item || item.id !== mediaId) return
+    const targetId = item.id
+    try {
+      await api.updateAlbum(
+        albumId,
+        isCurrentlyCover ? { clear_cover: true } : { cover_media_id: targetId },
+      )
+      onNotify(
+        isCurrentlyCover
+          ? `'${albumName}' 대표 사진 지정을 해제했습니다. (자동 베스트샷)`
+          : `'${albumName}' 대표 사진(베스트샷)으로 지정했습니다.`,
+      )
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '앨범 대표 사진 지정 실패')
     }
   }
 
@@ -761,7 +779,48 @@ export function DetailModal({
               </div>
             </div>
 
-            <ReIDProgress status={reid} />
+            {reid && (reid.state === 'queued' || reid.state === 'running' || reid.state === 'error') && (
+              <div
+                role="status"
+                className={`rounded-xl border px-3 py-2 space-y-1.5 text-[11px] ${
+                  reid.state === 'error'
+                    ? 'border-[#FF453A]/30 bg-[#FF453A]/10 text-[#FF6961]'
+                    : 'border-[#0A84FF]/25 bg-[#0A84FF]/10 text-[#D1D1D6]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium inline-flex items-center gap-1.5">
+                    {reid.state !== 'error' && (
+                      <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF] shrink-0" />
+                    )}
+                    {reid.state === 'queued'
+                      ? '전체 라이브러리 Re-ID 대기 중'
+                      : reid.state === 'running'
+                        ? reid.percent === 99
+                          ? '전체 라이브러리 Re-ID 결과 저장 중 · 99%'
+                          : `전체 라이브러리 Re-ID 진행 중 · ${reid.percent}%`
+                        : '등록은 저장됐지만 전체 Re-ID에 실패했습니다.'}
+                  </span>
+                </div>
+                {reid.state !== 'error' && (
+                  <>
+                    <div className="h-1 rounded-full bg-white/[0.1] overflow-hidden">
+                      <div
+                        className={`h-full bg-[#0A84FF] transition-all duration-300 ${
+                          reid.state === 'queued' ? 'animate-pulse' : ''
+                        }`}
+                        style={{
+                          width: reid.state === 'queued' ? '100%' : `${Math.max(4, reid.percent)}%`,
+                        }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-[#98989D]">
+                      이 사진 개별 상태가 아니라 전체 인물 자동 매칭 진행률입니다.
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
             {/* Faces Inspector */}
             {item.faces && item.faces.length > 0 && (
               <div className="space-y-2 pb-3 border-b border-white/[0.07]">
@@ -848,6 +907,28 @@ export function DetailModal({
                       <span>{alb.name}</span>
                       <button
                         type="button"
+                        onClick={() => toggleAlbumCover(alb.id, alb.name, Boolean(alb.is_cover))}
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
+                          alb.is_cover
+                            ? 'bg-[#FFD60A] text-black'
+                            : 'bg-white/[0.08] hover:bg-[#FFD60A]/25 text-[#E5E5EA] hover:text-[#FFD60A]'
+                        }`}
+                        title={
+                          alb.is_cover
+                            ? `'${alb.name}' 대표 사진 지정 해제 (자동 베스트샷으로 복원)`
+                            : `이 사진을 '${alb.name}' 대표 사진(대시보드 베스트샷)으로 지정`
+                        }
+                        aria-label={
+                          alb.is_cover
+                            ? `${alb.name} 대표 사진 해제`
+                            : `${alb.name} 대표 사진 지정`
+                        }
+                      >
+                        <Star className={`w-2.5 h-2.5 ${alb.is_cover ? 'fill-black' : ''}`} />
+                        대표
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => removeFromAlbum(alb.id, alb.name)}
                         className="hover:text-white transition"
                         title={`'${alb.name}' 앨범에서 빼기 (원본 유지)`}
@@ -907,7 +988,7 @@ export function DetailModal({
                 <input
                   value={newTag}
                   onChange={(e) => setNewTag(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && addTag()}
+                  onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === 'Enter' && addTag()}
                   placeholder="태그 추가..."
                   className="flex-1 rounded-lg bg-[#111113] border border-white/[0.1] px-2.5 py-1.5 text-xs text-white placeholder:text-[#636366]"
                 />

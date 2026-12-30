@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { api } from '../api'
@@ -11,6 +11,7 @@ class MockEventSource {
 
 describe('App Sidebar Actions', () => {
   beforeEach(() => {
+    window.sessionStorage.clear()
     vi.stubGlobal('EventSource', MockEventSource)
     vi.spyOn(api, 'getSettings').mockResolvedValue({
       bootstrap: {
@@ -451,9 +452,9 @@ describe('App Sidebar Actions', () => {
     render(<App />)
     await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
 
-    // Activate a filter (2025년) so 앨범에 저장 button appears
+    // Activate a filter (2025년) so 필터 전체 앨범에 저장 button appears
     fireEvent.click(screen.getByText('2025년'))
-    const saveBtn = await screen.findByText('앨범에 저장')
+    const saveBtn = await screen.findByText('필터 전체 앨범에 저장')
     fireEvent.click(saveBtn)
 
     // Modal opens with auto-suggested album name and both create / append modes
@@ -476,7 +477,7 @@ describe('App Sidebar Actions', () => {
     )
 
     // Also verify switching to Existing Album mode
-    fireEvent.click(await screen.findByText('앨범에 저장'))
+    fireEvent.click(await screen.findByText('필터 전체 앨범에 저장'))
     fireEvent.click(await screen.findByText('조건에 맞는 사진 자동 추가'))
     fireEvent.click(await screen.findByText(/기존 앨범에 추가/))
     fireEvent.click(await screen.findByText('가족 베스트'))
@@ -678,5 +679,418 @@ describe('App Sidebar Actions', () => {
     fireEvent.click(screen.getByText('Tokyo'))
     fireEvent.click(await screen.findByRole('button', { name: /← 폴더 목록으로 돌아가기/ }))
     expect((await screen.findByLabelText('Tokyo 연동 선택') as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('sorts albums by updated, captured, Korean name, and photo count with persistence', async () => {
+    window.localStorage.removeItem('dasfolio_album_sort')
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        {
+          id: 1,
+          name: 'Charlie',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 50,
+          updated_at: '2026-12-28T00:00:00Z',
+          latest_captured_at: '2018-05-01T00:00:00Z',
+        },
+        {
+          id: 2,
+          name: '하늘 여행',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 10,
+          updated_at: '2026-12-30T00:00:00Z',
+          latest_captured_at: '2026-09-10T00:00:00Z',
+        },
+        {
+          id: 3,
+          name: '가람 스냅',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 120,
+          updated_at: '2026-12-29T00:00:00Z',
+          latest_captured_at: '2022-03-15T00:00:00Z',
+        },
+      ],
+    })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    await screen.findByText('하늘 여행')
+
+    const readAlbumTitles = () =>
+      Array.from(document.querySelectorAll('.grid .font-medium')).map((el) => el.textContent)
+
+    // Default: updated_at descending -> 하늘 여행 (12-30), 가람 스냅 (12-29), Charlie (12-28)
+    expect(readAlbumTitles()).toEqual(['하늘 여행', '가람 스냅', 'Charlie'])
+
+    // 최근 촬영일순 -> 하늘 여행 (2026), 가람 스냅 (2022), Charlie (2018)
+    fireEvent.click(screen.getByRole('button', { name: '최근 촬영일순' }))
+    expect(readAlbumTitles()).toEqual(['하늘 여행', '가람 스냅', 'Charlie'])
+
+    // 이름순 (ㄱㄴㄷ) -> 가람 스냅, 하늘 여행, Charlie
+    fireEvent.click(screen.getByRole('button', { name: '이름순 (ㄱㄴㄷ)' }))
+    expect(readAlbumTitles()).toEqual(['가람 스냅', '하늘 여행', 'Charlie'])
+    expect(window.localStorage.getItem('dasfolio_album_sort')).toBe('name')
+
+    // 사진 많은 순 -> 가람 스냅 (120), Charlie (50), 하늘 여행 (10)
+    fireEvent.click(screen.getByRole('button', { name: '사진 많은 순' }))
+    expect(readAlbumTitles()).toEqual(['가람 스냅', 'Charlie', '하늘 여행'])
+  })
+
+  it('sends only selected media_ids when saving a single selected photo inside a folder', async () => {
+    vi.spyOn(api, 'listStorages').mockResolvedValue({
+      storages: [
+        {
+          id: 1,
+          name: 'TestDAS',
+          volume_uuid: 'VOL-1',
+          volume_name: 'TestDAS',
+          root_rel_path: '',
+          root_abs_path: '/tmp/TestDAS',
+          last_mount_path: '/tmp',
+          preview_cache_dir: null,
+          thumb_location: 'local',
+          exclude_patterns: [],
+          status: 'online',
+          auto_sync_enabled: 0,
+          last_seen_at: null,
+          last_synced_at: null,
+          last_backup_at: null,
+          item_count: 2,
+          raw_count: 0,
+          total_bytes: 2048,
+        },
+      ],
+    })
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        {
+          id: 9,
+          name: '가족 베스트',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 10,
+        },
+      ],
+    })
+    vi.spyOn(api, 'queryMedia').mockResolvedValue({
+      items: [
+        {
+          id: 501,
+          storage_id: 1,
+          storage_status: 'online',
+          rel_path: '2025/a.jpg',
+          dir_path: '2025',
+          filename: 'a.jpg',
+          stem: 'a',
+          ext: '.jpg',
+          media_type: 'photo',
+          pair_group_id: null,
+          file_size: 1024,
+          captured_at: '2025-05-01T10:00:00Z',
+          date_source: 'exif',
+          capture_year: 2025,
+          capture_month: 5,
+          capture_day: 1,
+          camera_make: null,
+          camera_model: null,
+          lens_model: null,
+          focal_length: null,
+          aperture: null,
+          shutter_speed: null,
+          iso: null,
+          width: 1200,
+          height: 800,
+          duration_sec: null,
+          video_codec: null,
+          gps_lat: null,
+          gps_lon: null,
+          gps_source: null,
+          gps_confidence: null,
+          place_country: null,
+          place_admin1: null,
+          place_admin2: null,
+          place_display: null,
+          favorite: 0,
+          rating: 0,
+          pick_flag: 'none',
+          hidden: 0,
+          thumb_url: '/api/media/501/thumb',
+          preview_url: '/api/media/501/preview',
+          original_url: '/api/media/501/original',
+          is_online: true,
+        },
+        {
+          id: 502,
+          storage_id: 1,
+          storage_status: 'online',
+          rel_path: '2025/b.jpg',
+          dir_path: '2025',
+          filename: 'b.jpg',
+          stem: 'b',
+          ext: '.jpg',
+          media_type: 'photo',
+          pair_group_id: null,
+          file_size: 1024,
+          captured_at: '2025-05-01T10:01:00Z',
+          date_source: 'exif',
+          capture_year: 2025,
+          capture_month: 5,
+          capture_day: 1,
+          camera_make: null,
+          camera_model: null,
+          lens_model: null,
+          focal_length: null,
+          aperture: null,
+          shutter_speed: null,
+          iso: null,
+          width: 1200,
+          height: 800,
+          duration_sec: null,
+          video_codec: null,
+          gps_lat: null,
+          gps_lon: null,
+          gps_source: null,
+          gps_confidence: null,
+          place_country: null,
+          place_admin1: null,
+          place_admin2: null,
+          place_display: null,
+          favorite: 0,
+          rating: 0,
+          pick_flag: 'none',
+          hidden: 0,
+          thumb_url: '/api/media/502/thumb',
+          preview_url: '/api/media/502/preview',
+          original_url: '/api/media/502/original',
+          is_online: true,
+        },
+      ],
+      total: 2,
+      has_more: false,
+      next_cursor: null,
+    })
+    const saveSpy = vi.spyOn(api, 'saveToAlbumFromFilter').mockResolvedValue({
+      ok: true,
+      album_id: 9,
+      album_name: '가족 베스트',
+      added_count: 1,
+      total_in_album: 11,
+    })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('2025년'))
+    await screen.findByAltText('a.jpg')
+
+    // Click checkbox on first photo only (id 501)
+    fireEvent.click(screen.getByLabelText('a.jpg 선택'))
+
+    // Bottom bar clearly shows '선택 1장 앨범에 저장' while top bar shows '필터 전체 앨범에 저장'
+    // and no redundant quick-add '넣기' button is shown
+    expect(screen.getByText('필터 전체 앨범에 저장')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '넣기' })).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByText('선택 1장 앨범에 저장'))
+    expect(await screen.findByText('선택한 1장 앨범에 저장')).toBeInTheDocument()
+
+    const dialog = screen.getByRole('dialog', { name: '앨범에 저장' })
+    fireEvent.click(within(dialog).getByText(/기존 앨범에 추가/))
+    fireEvent.click(within(dialog).getByText('가족 베스트'))
+    fireEvent.click(within(dialog).getByText('선택 1장 추가'))
+
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'append',
+          album_id: 9,
+          media_ids: [501],
+          filter: undefined,
+          folders: [],
+          auto_add: false,
+          recursive: false,
+        }),
+      ),
+    )
+  })
+
+  it('ignores IME composing Enter and blocks concurrent double-Enter when creating an album', async () => {
+    let resolveCreate!: (val: { id: number }) => void
+    const createSpy = vi.spyOn(api, 'createAlbum').mockImplementation(
+      () =>
+        new Promise<{ id: number }>((resolve) => {
+          resolveCreate = resolve
+        }),
+    )
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+
+    const input = await screen.findByPlaceholderText('새 앨범 이름')
+    fireEvent.change(input, { target: { value: '가족 여행' } })
+
+    // 1) Korean IME composing Enter (keyCode 229 / isComposing) must NOT trigger creation
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229, isComposing: true })
+    expect(createSpy).not.toHaveBeenCalled()
+
+    // 2) Two rapid real Enter presses while the first request is still in-flight -> only ONE call
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(createSpy).toHaveBeenCalledWith('가족 여행', '')
+
+    resolveCreate({ id: 42 })
+    await waitFor(() => expect(input).toHaveValue(''))
+  })
+
+  it('clears previous album photos immediately and shows loading state while switching albums', async () => {
+    vi.spyOn(api, 'listStorages').mockResolvedValue({
+      storages: [
+        {
+          id: 1,
+          name: 'TestDAS',
+          volume_uuid: 'VOL-1',
+          volume_name: 'TestDAS',
+          root_rel_path: '',
+          root_abs_path: '/tmp/TestDAS',
+          last_mount_path: '/tmp',
+          preview_cache_dir: null,
+          thumb_location: 'local',
+          exclude_patterns: [],
+          status: 'online',
+          auto_sync_enabled: 0,
+          last_seen_at: null,
+          last_synced_at: null,
+          last_backup_at: null,
+          item_count: 2,
+          raw_count: 0,
+          total_bytes: 2048,
+        },
+      ],
+    })
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        { id: 1, name: '앨범 A', description: '', cover_media_id: null, effective_cover_id: null, item_count: 1 },
+        { id: 2, name: '앨범 B', description: '', cover_media_id: null, effective_cover_id: null, item_count: 1 },
+      ],
+    })
+
+    const makeItem = (id: number, filename: string): MediaItem => ({
+      id,
+      storage_id: 1,
+      storage_status: 'online',
+      is_online: true,
+      rel_path: filename,
+      dir_path: '',
+      filename,
+      stem: filename.replace('.jpg', ''),
+      ext: '.jpg',
+      media_type: 'photo',
+      pair_group_id: null,
+      file_size: 1024,
+      captured_at: '2025-05-01T10:00:00Z',
+      date_source: 'exif',
+      capture_year: 2025,
+      capture_month: 5,
+      capture_day: 1,
+      camera_make: null,
+      camera_model: null,
+      lens_model: null,
+      focal_length: null,
+      aperture: null,
+      shutter_speed: null,
+      iso: null,
+      width: 1200,
+      height: 800,
+      duration_sec: null,
+      video_codec: null,
+      gps_lat: null,
+      gps_lon: null,
+      gps_source: null,
+      gps_confidence: null,
+      place_country: null,
+      place_admin1: null,
+      place_admin2: null,
+      place_display: null,
+      favorite: 0,
+      rating: 0,
+      pick_flag: 'none',
+      hidden: 0,
+      thumb_url: `/api/media/${id}/thumb`,
+      preview_url: `/api/media/${id}/preview`,
+      original_url: `/api/media/${id}/original`,
+    })
+
+    let resolveAlbumB!: (v: Awaited<ReturnType<typeof api.queryMedia>>) => void
+    vi.spyOn(api, 'queryMedia').mockImplementation((f) => {
+      if (f.album_id === 1) {
+        return Promise.resolve({ items: [makeItem(101, 'album_a_photo.jpg')], total: 1, has_more: false, next_cursor: null })
+      }
+      if (f.album_id === 2) {
+        return new Promise((resolve) => {
+          resolveAlbumB = resolve
+        })
+      }
+      return Promise.resolve({ items: [], total: 0, has_more: false, next_cursor: null })
+    })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    fireEvent.click(await screen.findByText('앨범 A'))
+    expect(await screen.findByAltText('album_a_photo.jpg')).toBeInTheDocument()
+
+    // Switch to Album B -> Album A's photo disappears immediately and loading indicator appears
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    fireEvent.click(await screen.findByText('앨범 B'))
+    expect(screen.queryByAltText('album_a_photo.jpg')).not.toBeInTheDocument()
+    expect(await screen.findByText("'앨범 B' 앨범 사진을 불러오는 중…")).toBeInTheDocument()
+
+    // Once Album B resolves -> Album B's photo appears and loading state disappears
+    resolveAlbumB({ items: [makeItem(202, 'album_b_photo.jpg')], total: 1, has_more: false, next_cursor: null })
+    expect(await screen.findByAltText('album_b_photo.jpg')).toBeInTheDocument()
+    expect(screen.queryByText("'앨범 B' 앨범 사진을 불러오는 중…")).not.toBeInTheDocument()
+  })
+
+  it('supports returning via ← 앨범 목록 button and renaming an album from both card and album view', async () => {
+    let albumList = [
+      { id: 1, name: '여름 여행', description: '', cover_media_id: null, effective_cover_id: null, item_count: 5 },
+    ]
+    vi.spyOn(api, 'listAlbums').mockImplementation(async () => ({ albums: albumList }))
+    const updateSpy = vi.spyOn(api, 'updateAlbum').mockImplementation(async (id, payload) => {
+      albumList = albumList.map((a) => (a.id === id && payload.name ? { ...a, name: payload.name } : a))
+      return { ok: true }
+    })
+    vi.spyOn(api, 'queryMedia').mockResolvedValue({ items: [], total: 0, has_more: false, next_cursor: null })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    expect(await screen.findByText('여름 여행')).toBeInTheDocument()
+
+    // 1) Rename from album card
+    fireEvent.click(screen.getByRole('button', { name: '여름 여행 이름 변경' }))
+    const cardInput = screen.getByLabelText('여름 여행 새 이름')
+    fireEvent.change(cardInput, { target: { value: '2025 제주 여행' } })
+    fireEvent.keyDown(cardInput, { key: 'Enter', keyCode: 13 })
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(1, { name: '2025 제주 여행' }))
+    expect(await screen.findByText('2025 제주 여행')).toBeInTheDocument()
+
+    // 2) Enter album -> rename inside album header bar -> return via ← 앨범 목록
+    fireEvent.click(screen.getByText('2025 제주 여행'))
+    expect(await screen.findByRole('button', { name: '← 앨범 목록' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '현재 앨범 이름 변경' }))
+    const headerInput = screen.getByLabelText('새 앨범 이름 입력')
+    fireEvent.change(headerInput, { target: { value: '제주 최종본' } })
+    fireEvent.click(screen.getByRole('button', { name: '저장' }))
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(1, { name: '제주 최종본' }))
+    expect(await screen.findByText('앨범: 제주 최종본')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '← 앨범 목록' }))
+    expect(await screen.findByText('제주 최종본')).toBeInTheDocument()
   })
 })

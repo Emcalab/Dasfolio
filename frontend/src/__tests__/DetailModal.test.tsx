@@ -62,6 +62,7 @@ describe('DetailModal AI-estimated location metadata', () => {
     const getDetailSpy = vi
       .spyOn(api, 'getMediaDetail')
       .mockResolvedValueOnce(AI_GEO_MEDIA)
+      .mockResolvedValueOnce({ ...AI_GEO_MEDIA, albums: [{ id: 3, name: '일본 여행', is_cover: true }] })
       .mockResolvedValueOnce({ ...AI_GEO_MEDIA, albums: [] })
       .mockResolvedValueOnce({
         ...AI_GEO_MEDIA,
@@ -75,6 +76,7 @@ describe('DetailModal AI-estimated location metadata', () => {
     const dismissSpy = vi
       .spyOn(api, 'dismissAILocation')
       .mockResolvedValue({ ok: true, media_id: 77 })
+    const updateAlbumSpy = vi.spyOn(api, 'updateAlbum').mockResolvedValue({ ok: true })
     const batchSpy = vi.spyOn(api, 'batchMedia').mockResolvedValue({ updated: 1 })
     const onUpdated = vi.fn()
     const onNotify = vi.fn()
@@ -111,8 +113,14 @@ describe('DetailModal AI-estimated location metadata', () => {
     fireEvent.keyDown(window, { key: 'z' })
     expect(screen.getByText('100%')).toBeInTheDocument()
 
-    // Remove from album in inspector
+    // Pin as album cover (best shot) then remove from album in inspector
     expect(screen.getByText('일본 여행')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('일본 여행 대표 사진 지정'))
+    await waitFor(() =>
+      expect(updateAlbumSpy).toHaveBeenCalledWith(3, { cover_media_id: 77 }),
+    )
+    expect(await screen.findByLabelText('일본 여행 대표 사진 해제')).toBeInTheDocument()
+
     fireEvent.click(screen.getByLabelText('일본 여행 앨범에서 빼기'))
     await waitFor(() =>
       expect(batchSpy).toHaveBeenCalledWith({ media_ids: [77], remove_album_id: 3 }),
@@ -121,8 +129,8 @@ describe('DetailModal AI-estimated location metadata', () => {
     // Click dismiss button
     fireEvent.click(screen.getByText('AI 위치 삭제'))
     await waitFor(() => expect(dismissSpy).toHaveBeenCalledWith(77))
-    expect(getDetailSpy).toHaveBeenCalledTimes(3)
-    expect(onUpdated).toHaveBeenCalledTimes(2)
+    expect(getDetailSpy).toHaveBeenCalledTimes(4)
+    expect(onUpdated).toHaveBeenCalledTimes(3)
     expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('AI 추정 위치를 삭제했습니다'))
 
     vi.restoreAllMocks()
@@ -160,5 +168,42 @@ it('keeps the stack selectable and locks face saving until a rejected request se
   reject(new Error('retry'))
   expect(await screen.findByText('저장')).toBeEnabled()
   expect(notify).toHaveBeenCalledWith('retry')
+  vi.restoreAllMocks()
+})
+
+it('clarifies global Re-ID progress banner when active and hides it once completed', async () => {
+  vi.spyOn(api, 'getPhotoStack').mockResolvedValue([])
+  vi.spyOn(api, 'getMediaDetail').mockResolvedValue({ ...AI_GEO_MEDIA, faces: [] })
+
+  const { rerender } = render(
+    <DetailModal
+      mediaId={77}
+      reid={{ state: 'running', percent: 15, revision: 3 }}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={vi.fn()}
+      onNotify={vi.fn()}
+      isLocalClient
+    />,
+  )
+
+  expect(await screen.findByText('전체 라이브러리 Re-ID 진행 중 · 15%')).toBeInTheDocument()
+  expect(screen.getByText(/이 사진 개별 상태가 아니라 전체 인물 자동 매칭 진행률/)).toBeInTheDocument()
+
+  rerender(
+    <DetailModal
+      mediaId={77}
+      reid={{ state: 'completed', percent: 100, revision: 3 }}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={vi.fn()}
+      onNotify={vi.fn()}
+      isLocalClient
+    />,
+  )
+
+  expect(screen.queryByText(/전체 라이브러리 Re-ID/)).not.toBeInTheDocument()
   vi.restoreAllMocks()
 })

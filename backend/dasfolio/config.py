@@ -173,6 +173,7 @@ class RuntimeSettings(BaseModel):
     face_reid_margin_threshold: float = 0.08
 
     # System & Finder
+    auto_self_heal: bool = False
     finder_integration_enabled: bool = True
 
 

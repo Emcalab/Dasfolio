@@ -87,6 +87,11 @@ class EventBroadcaster:
         with self._lock:
             self._subscribers = [(lp, sub) for lp, sub in self._subscribers if sub is not q]
 
+    def reopen(self) -> None:
+        """Re-enable SSE subscriptions after an aborted shutdown recovery."""
+        with self._lock:
+            self._closed = False
+
     def close_all(self) -> int:
         """Signal all active SSE streams to close immediately so uvicorn exits cleanly."""
         msg = {"type": "__shutdown__", "data": {"reason": "server_shutdown"}, "ts": utcnow_iso()}

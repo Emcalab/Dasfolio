@@ -41,6 +41,11 @@ it('queues distinct cards, ignores duplicates and continues after a failure', as
   expect(buttons[0]).toBeEnabled()
   expect(inputs[0]).toHaveValue('test')
   finish()
+  // Stable list: card #2 is removed in-place without re-fetching/re-sorting the whole proposal list
+  await waitFor(() => expect(screen.getAllByPlaceholderText('인물 이름 입력')).toHaveLength(1))
+  expect(api.getFaceProposals).toHaveBeenCalledTimes(1)
+  // Clicking manual refresh explicitly reloads proposals
+  fireEvent.click(screen.getByRole('button', { name: /새로고침/ }))
   await waitFor(() => expect(api.getFaceProposals).toHaveBeenCalledTimes(2))
   vi.restoreAllMocks()
 })
@@ -179,7 +184,7 @@ it('sorts person merge dropdown options in Korean ㄱㄴㄷ then ABC order', asy
 it('toggles group (multi-person) mode on a registered person card', async () => {
   vi.spyOn(api, 'listPeople').mockResolvedValue({
     people: [
-      { id: 32, name: '시큐아이', is_group: false, cover_face_id: null, crop_url: null, photo_count: 15, review_count: 0, prototype_count: 4 },
+      { id: 32, name: '출사 동호회', is_group: false, cover_face_id: null, crop_url: null, photo_count: 15, review_count: 0, prototype_count: 4 },
     ],
   })
   vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
@@ -207,7 +212,7 @@ it('toggles group (multi-person) mode on a registered person card', async () => 
 it('shows Re-ID action history tab and lets the user undo a mistake', async () => {
   vi.spyOn(api, 'listPeople').mockResolvedValue({
     people: [
-      { id: 52, name: 'WIPRO', is_group: true, cover_face_id: null, crop_url: null, photo_count: 10, review_count: 0, prototype_count: 3 },
+      { id: 52, name: '스냅 모임', is_group: true, cover_face_id: null, crop_url: null, photo_count: 10, review_count: 0, prototype_count: 3 },
     ],
   })
   vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
@@ -219,12 +224,12 @@ it('shows Re-ID action history tab and lets the user undo a mistake', async () =
         id: 77,
         action_type: 'label',
         person_id: 52,
-        person_name: 'WIPRO',
-        summary: "'WIPRO' 대표 얼굴 지정",
+        person_name: '스냅 모임',
+        summary: "'스냅 모임' 대표 얼굴 지정",
         primary_face_id: 159772,
         primary_media_id: 111306,
         face_crop_url: '/api/ai/faces/159772/crop',
-        filename: 'P20150606.JPG',
+        filename: 'IMG_0001.JPG',
         face_count: 1,
         undone_at: null,
         created_at: '2026-12-29T10:30:22Z',
@@ -251,8 +256,70 @@ it('shows Re-ID action history tab and lets the user undo a mistake', async () =
     />,
   )
   fireEvent.click(await screen.findByRole('button', { name: '작업 내역' }))
-  expect(await screen.findByText("'WIPRO' 대표 얼굴 지정")).toBeInTheDocument()
+  expect(await screen.findByText("'스냅 모임' 대표 얼굴 지정")).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: '되돌리기' }))
   await waitFor(() => expect(undo).toHaveBeenCalledWith(77))
+  vi.restoreAllMocks()
+})
+
+it('provides live person autocomplete when typing a name in proposals and links the selected existing person', async () => {
+  window.sessionStorage.clear()
+  vi.spyOn(api, 'listPeople').mockResolvedValue({
+    people: [
+      { id: 10, name: '김민수', cover_face_id: 1, crop_url: '/crop1', photo_count: 85, review_count: 0, prototype_count: 3 },
+      { id: 11, name: '김하늘', cover_face_id: 2, crop_url: '/crop2', photo_count: 42, review_count: 0, prototype_count: 2 },
+      { id: 12, name: '박서연', cover_face_id: 3, crop_url: '/crop3', photo_count: 18, review_count: 0, prototype_count: 1 },
+    ],
+  })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({
+    total: 2,
+    proposals: [
+      { cluster_id: 'c1', representative_face_id: 101, representative_media_id: 1, crop_url: '/c1', count: 5, face_ids: [101], quality_score: 0.9, samples: [] },
+      { cluster_id: 'c2', representative_face_id: 102, representative_media_id: 2, crop_url: '/c2', count: 3, face_ids: [102], quality_score: 0.8, samples: [] },
+    ],
+  })
+  const labelSpy = vi.spyOn(api, 'labelFace').mockResolvedValue({ ok: true, person_id: 11, reid: null })
+
+  render(
+    <PeopleAIView
+      aiStatus={{ state: 'idle' } as AIWorkerStatus}
+      aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+      storages={[]}
+      onRefreshAI={vi.fn()}
+      onOpenInstallProgress={vi.fn()}
+      onJumpToPerson={vi.fn()}
+      onOpenPhoto={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  )
+
+  fireEvent.click(await screen.findByRole('button', { name: /대표 얼굴 제안/ }))
+  const inputs = await screen.findAllByPlaceholderText('인물 이름 입력')
+  fireEvent.focus(inputs[0])
+  fireEvent.change(inputs[0], { target: { value: '김' } })
+
+  // Autocomplete listbox shows both matching registered people
+  const listbox = await screen.findByRole('listbox', { name: '인물 자동완성' })
+  expect(listbox).toHaveTextContent('김민수')
+  expect(listbox).toHaveTextContent('김하늘')
+  expect(listbox).not.toHaveTextContent('박서연')
+
+  // Keyboard ArrowDown x2 + Enter selects '김하늘' and links person_id 11
+  fireEvent.keyDown(inputs[0], { key: 'ArrowDown' })
+  fireEvent.keyDown(inputs[0], { key: 'ArrowDown' })
+  fireEvent.keyDown(inputs[0], { key: 'Enter', keyCode: 13 })
+  expect(inputs[0]).toHaveValue('김하늘')
+
+  // Pressing Enter again submits labelFace linked to existing person_id 11
+  fireEvent.keyDown(inputs[0], { key: 'Enter', keyCode: 13 })
+  await waitFor(() =>
+    expect(labelSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ face_id: 101, person_id: 11, name: undefined }),
+    ),
+  )
+  // Only card 101 is removed; card 102 stays in place without refetching proposals
+  await waitFor(() => expect(screen.getAllByPlaceholderText('인물 이름 입력')).toHaveLength(1))
+  expect(api.getFaceProposals).toHaveBeenCalledTimes(1)
   vi.restoreAllMocks()
 })

@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Check, CheckSquare, ChevronUp, Folder, HardDrive, Square, X } from 'lucide-react'
-import { api } from '../api'
+import { Check, CheckSquare, ChevronUp, Database, Folder, HardDrive, Square, X } from 'lucide-react'
+import { api, formatBytes } from '../api'
 
 interface Props {
   title: string
   initialPath?: string
   multiple?: boolean
+  fileExt?: string
   initialSelected?: string[]
   onSelect: (path: string) => void
   onSelectMultiple?: (paths: string[]) => void
@@ -16,6 +17,7 @@ export function DirPickerModal({
   title,
   initialPath,
   multiple = false,
+  fileExt,
   initialSelected,
   onSelect,
   onSelectMultiple,
@@ -24,8 +26,10 @@ export function DirPickerModal({
   const [current, setCurrent] = useState(initialPath || '/Volumes')
   const [parent, setParent] = useState<string | null>(null)
   const [entries, setEntries] = useState<Array<{ name: string; path: string }>>([])
+  const [files, setFiles] = useState<Array<{ name: string; path: string; size_bytes: number; mtime: number }>>([])
   const [shortcuts, setShortcuts] = useState<Array<{ name: string; path: string }>>([])
   const [selectedPaths, setSelectedPaths] = useState<string[]>(initialSelected || [])
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -33,10 +37,15 @@ export function DirPickerModal({
     setLoading(true)
     setError(null)
     try {
-      const res = await api.browseDirs(path)
+      const res = await api.browseDirs(
+        path,
+        fileExt ? { fileExt, includeHidden: true } : undefined,
+      )
       setCurrent(res.current)
       setParent(res.parent)
       setEntries(res.entries)
+      setFiles(res.files || [])
+      setSelectedFilePath(null)
       setShortcuts(res.shortcuts)
     } catch (e) {
       setError(e instanceof Error ? e.message : '폴더를 불러올 수 없습니다.')
@@ -47,7 +56,15 @@ export function DirPickerModal({
 
   useEffect(() => {
     load(initialPath || '/Volumes')
-  }, [initialPath])
+  }, [initialPath, fileExt])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
 
   function togglePath(path: string) {
     setSelectedPaths((prev) =>
@@ -75,6 +92,12 @@ export function DirPickerModal({
   }
 
   function handleConfirm() {
+    if (fileExt) {
+      if (!selectedFilePath) return
+      onSelect(selectedFilePath)
+      onClose()
+      return
+    }
     if (multiple && selectedPaths.length > 0) {
       if (onSelectMultiple) {
         onSelectMultiple(selectedPaths)
@@ -94,13 +117,22 @@ export function DirPickerModal({
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl rounded-2xl border border-white/[0.12] bg-[#1C1C20] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]">
+      <div
+        role="dialog"
+        aria-label={title}
+        className="w-full max-w-2xl rounded-2xl border border-white/[0.12] bg-[#1C1C20] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+      >
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08]">
           <div>
             <h3 className="font-semibold text-sm text-[#F5F5F7]">{title}</h3>
             {multiple && (
               <p className="text-[11px] text-[#98989D] mt-0.5">
                 체크박스로 여러 폴더를 동시에 선택하거나, 폴더명을 클릭해 안으로 이동할 수 있습니다.
+              </p>
+            )}
+            {fileExt && (
+              <p className="text-[11px] text-[#98989D] mt-0.5">
+                폴더를 이동한 뒤 복원할 {fileExt} 백업 파일을 선택하세요. (.dasfolio_cache 폴더도 탐색 가능)
               </p>
             )}
           </div>
@@ -155,9 +187,40 @@ export function DirPickerModal({
         <div className="flex-1 overflow-y-auto p-2 space-y-0.5 min-h-[240px]">
           {loading && <div className="p-6 text-center text-xs text-[#636366]">불러오는 중...</div>}
           {error && <div className="p-4 text-xs text-[#FF453A]">{error}</div>}
-          {!loading && entries.length === 0 && (
-            <div className="p-6 text-center text-xs text-[#636366]">하위 폴더가 없습니다.</div>
+          {!loading && entries.length === 0 && (!fileExt || files.length === 0) && (
+            <div className="p-6 text-center text-xs text-[#636366]">
+              {fileExt ? `표시할 하위 폴더나 ${fileExt} 파일이 없습니다.` : '하위 폴더가 없습니다.'}
+            </div>
           )}
+          {!loading &&
+            fileExt &&
+            files.map((file) => {
+              const isSelected = selectedFilePath === file.path
+              return (
+                <button
+                  key={file.path}
+                  type="button"
+                  onClick={() => setSelectedFilePath(file.path)}
+                  onDoubleClick={() => {
+                    onSelect(file.path)
+                    onClose()
+                  }}
+                  className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-left text-[13px] transition ${
+                    isSelected
+                      ? 'bg-[#0A84FF]/20 border border-[#0A84FF]/50 text-white'
+                      : 'border border-transparent hover:bg-white/[0.06] text-[#F5F5F7]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Database className="w-4 h-4 text-[#30D158] shrink-0" />
+                    <span className="truncate font-mono text-xs">{file.name}</span>
+                  </span>
+                  <span className="text-[11px] text-[#98989D] tabular-nums shrink-0">
+                    {formatBytes(file.size_bytes)}
+                  </span>
+                </button>
+              )
+            })}
           {!loading &&
             entries.map((entry) => {
               const isSelected = multiple && selectedPaths.includes(entry.path)
@@ -246,9 +309,11 @@ export function DirPickerModal({
 
         <div className="px-4 py-3 border-t border-white/[0.08] bg-[#161619] flex items-center justify-between gap-2">
           <span className="text-xs text-[#98989D] truncate font-mono">
-            {multiple && selectedPaths.length > 0
-              ? `${selectedPaths.length}개 폴더 선택됨`
-              : current}
+            {fileExt
+              ? selectedFilePath || `${fileExt} 파일을 선택해 주세요`
+              : multiple && selectedPaths.length > 0
+                ? `${selectedPaths.length}개 폴더 선택됨`
+                : current}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -260,10 +325,15 @@ export function DirPickerModal({
             </button>
             <button
               type="button"
+              disabled={Boolean(fileExt && !selectedFilePath)}
               onClick={handleConfirm}
-              className="px-3.5 py-1.5 rounded-lg text-xs bg-[#0A84FF] hover:bg-[#0071E3] text-white font-medium"
+              className="px-3.5 py-1.5 rounded-lg text-xs bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-40 text-white font-medium"
             >
-              {multiple && selectedPaths.length > 0 ? `${selectedPaths.length}개 폴더 선택` : '선택'}
+              {fileExt
+                ? '이 백업 파일 선택'
+                : multiple && selectedPaths.length > 0
+                  ? `${selectedPaths.length}개 폴더 선택`
+                  : '선택'}
             </button>
           </div>
         </div>

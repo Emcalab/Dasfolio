@@ -262,7 +262,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   const activeDevices = (status?.devices || []).filter((d) => !d.revoked_at)
 
   return (
-    <section className="rounded-xl border border-white/[0.08] bg-[#1C1C1E]/70 p-4 space-y-5">
+    <section className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-5 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Smartphone className="w-4 h-4 text-[#0A84FF]" />

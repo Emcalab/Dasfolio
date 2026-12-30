@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -145,6 +146,15 @@ class AppState:
             emit_cb=lambda payload: self.broadcaster.publish("ai_readiness", payload)
         )
         self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
+        self._sse_host_lock = threading.Lock()
+        self._sse_queues_by_host: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+        self.instance_id: str = os.environ.get("DASFOLIO_INSTANCE_ID", "").strip() or secrets.token_hex(8)
+        self._instance_id_enforced: bool = bool(os.environ.get("DASFOLIO_INSTANCE_ID", "").strip())
+        self._background_started: bool = False
+        self._shutdown_watchdog_lock = threading.Lock()
+        self._shutdown_watchdog: threading.Timer | None = None
+        from .self_diagnostics import SelfDiagnosticMonitor
+        self.diagnostics: SelfDiagnosticMonitor = SelfDiagnosticMonitor()
         self.mobile_security: MobileSecurityStore = MobileSecurityStore()
         self.public_share_csrf_token: str = secrets.token_urlsafe(32)
         self.public_share: PublicShareManager = PublicShareManager()
@@ -160,13 +170,49 @@ class AppState:
             mobile_backup=self.mobile_backup,
         )
 
+    def recover_from_aborted_shutdown(self) -> None:
+        """Restore complete service lifecycle (storage, SSE broadcaster, DB workers, mobile backup)."""
+        self.cancel_shutdown_watchdog()
+        self.broadcaster.reopen()
+        self.storage_coord.resume()
+        self.db.start_background(self)
+        self.mobile_backup.start()
+        self.diagnostics.clear_incidents(
+            {"preview_quiesce_fallback", "video_quiesce_blocked", "background_worker_stopped"}
+        )
+
+    def schedule_shutdown_watchdog(self, delay_sec: float = 20.0) -> None:
+        """Auto-resume storage, SSE, mobile backup & background workers if SIGTERM never arrived."""
+        with self._shutdown_watchdog_lock:
+            if self._shutdown_watchdog is not None:
+                self._shutdown_watchdog.cancel()
+
+            def _recover() -> None:
+                logger.warning(
+                    "prepare-shutdown watchdog fired after %.1fs without SIGTERM — restoring full service lifecycle",
+                    delay_sec,
+                )
+                self.recover_from_aborted_shutdown()
+
+            t = threading.Timer(delay_sec, _recover)
+            t.daemon = True
+            t.name = "shutdown-watchdog"
+            self._shutdown_watchdog = t
+            t.start()
+
+    def cancel_shutdown_watchdog(self) -> None:
+        with self._shutdown_watchdog_lock:
+            if self._shutdown_watchdog is not None:
+                self._shutdown_watchdog.cancel()
+                self._shutdown_watchdog = None
+
     def switch_database(self, new_db_path: str, mode: Literal["create", "connect", "migrate"]) -> None:
         if not self.ai_worker.stop_and_wait(timeout=10.0):
             raise RuntimeError("AI 작업이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
         idx_res = self.indexer.request_safe_eject(wait_timeout=10.0)
         if not idx_res.get("quiesced", False):
             raise RuntimeError("인덱서 작업이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
-        if not self.storage_coord.quiesce_and_wait(timeout=8.0):
+        if not self.storage_coord.quiesce_and_wait(timeout=8.0, reason="db_switch"):
             self.storage_coord.resume()
             raise RuntimeError("모바일 미디어 스트림이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
         if not self.db.stop_background():
@@ -315,6 +361,7 @@ class AlbumUpdateReq(BaseModel):
     name: str | None = None
     description: str | None = None
     cover_media_id: int | None = None
+    clear_cover: bool = False
 
 
 class AlbumItemsReq(BaseModel):
@@ -358,6 +405,11 @@ class FinderRevealReq(BaseModel):
 
 class RestoreBackupReq(BaseModel):
     backup_path: str
+
+
+class ExportBackupReq(BaseModel):
+    dest_dir: str
+    filename: str | None = None
 
 
 class AIStartReq(BaseModel):
@@ -487,11 +539,14 @@ def create_app(
                 name="aesthetic-backfill",
             ).start()
         try:
+            state._background_started = True
             yield
         finally:
+            state.cancel_shutdown_watchdog()
+            state._background_started = False
             state.mobile_backup.stop()
             state.db.stop_background()
-            state.storage_coord.quiesce_and_wait(timeout=3.0)
+            state.storage_coord.quiesce_and_wait(timeout=3.0, reason="shutdown")
             state.broadcaster.close_all()
             if enable_mount_watcher:
                 state.mount_watcher.stop()
@@ -672,11 +727,41 @@ def create_app(
     # -------------------- HEALTH & SYSTEM --------------------
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        issues, _ = state.diagnostics.collect_issues(state)
         return {
             "status": "ok",
             "version": __version__,
+            "pid": os.getpid(),
+            "instance_id": state.instance_id,
+            "degraded": len(issues) > 0,
+            "issues_count": len(issues),
             "auth_mode": state.bootstrap.auth_mode,
             "indexer_state": state.indexer.get_status()["state"],
+        }
+
+    @app.get("/api/system/diagnostics", dependencies=[Depends(require_access)])
+    def get_system_diagnostics() -> dict[str, Any]:
+        _, report = state.diagnostics.collect_issues(state)
+        rt = state.db.get_runtime_settings()
+        return {
+            **report,
+            "auto_self_heal": bool(rt.auto_self_heal),
+        }
+
+    @app.post("/api/system/self-heal", dependencies=[Depends(require_access)])
+    def run_system_self_heal(
+        request: Request,
+        action: str = Query(default="all"),
+        enable_auto_heal: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        _require_local_admin(request)
+        if enable_auto_heal is not None:
+            state.db.save_runtime_settings({"auto_self_heal": bool(enable_auto_heal)})
+        res = state.diagnostics.run_self_heal(state, action=action)
+        rt_after = state.db.get_runtime_settings()
+        return {
+            **res,
+            "auto_self_heal": bool(rt_after.auto_self_heal),
         }
 
     @app.get("/api/auth/status")
@@ -705,24 +790,56 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/system/browse-dirs", dependencies=[Depends(require_access)])
-    def browse_dirs(request: Request, path: str | None = None) -> dict[str, Any]:
+    def browse_dirs(
+        request: Request,
+        path: str | None = None,
+        file_ext: str | None = None,
+        include_hidden: bool = False,
+    ) -> dict[str, Any]:
         if not _is_local_request(request):
             raise HTTPException(status_code=403, detail="로컬 접속에서만 폴더 탐색이 가능합니다.")
         base = Path(path).expanduser() if path else Path("/Volumes")
         if not base.exists() or not base.is_dir():
             base = Path.home()
+        want_ext = (
+            ("." + file_ext.lstrip(".")).lower()
+            if file_ext and file_ext.strip()
+            else None
+        )
         entries = []
+        files = []
         try:
             for p in sorted(base.iterdir(), key=lambda x: x.name.lower()):
-                if p.name.startswith("."):
+                is_hidden = p.name.startswith(".")
+                if is_hidden and not (include_hidden and p.name == ".dasfolio_cache"):
                     continue
                 if p.is_dir():
                     entries.append({"name": p.name, "path": str(p)})
+                elif want_ext and p.is_file():
+                    lower_name = p.name.lower()
+                    if lower_name.endswith(want_ext) and not lower_name.endswith(
+                        ("-wal", "-shm", ".tmp", ".restore_tmp")
+                    ):
+                        try:
+                            st = p.stat()
+                            files.append(
+                                {
+                                    "name": p.name,
+                                    "path": str(p),
+                                    "size_bytes": st.st_size,
+                                    "mtime": st.st_mtime,
+                                }
+                            )
+                        except OSError:
+                            pass
         except PermissionError:
             pass
+        files.sort(key=lambda item: item["mtime"], reverse=True)
         shortcuts = [
             {"name": "외장 디스크 (/Volumes)", "path": "/Volumes"},
             {"name": "홈 폴더", "path": str(Path.home())},
+            {"name": "데스크톱 (Desktop)", "path": str(Path.home() / "Desktop")},
+            {"name": "다운로드 (Downloads)", "path": str(Path.home() / "Downloads")},
             {"name": "사진 (Pictures)", "path": str(Path.home() / "Pictures")},
             {
                 "name": "Dasfolio 기본 폴더",
@@ -733,6 +850,7 @@ def create_app(
             "current": str(base),
             "parent": str(base.parent) if base.parent != base else None,
             "entries": entries[:300],
+            "files": files[:300],
             "shortcuts": [s for s in shortcuts if os.path.isdir(s["path"])],
             "mounted_volumes": [v.__dict__ for v in list_mounted_volumes()],
         }
@@ -1066,6 +1184,88 @@ def create_app(
                     created.append(path)
         return {"ok": True, "created": created}
 
+    @app.post("/api/settings/backup/export", dependencies=[Depends(require_access)])
+    async def export_backup(req: ExportBackupReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        dest_dir = Path(req.dest_dir).expanduser().resolve()
+        if not dest_dir.exists() or not dest_dir.is_dir():
+            raise HTTPException(status_code=400, detail="내보낼 대상 폴더를 찾을 수 없습니다.")
+        if not os.access(dest_dir, os.W_OK):
+            raise HTTPException(status_code=403, detail="선택한 폴더에 쓰기 권한이 없습니다.")
+
+        if req.filename and req.filename.strip():
+            raw_name = req.filename.strip()
+            if "/" in raw_name or "\\" in raw_name or raw_name in (".", "..") or ".." in raw_name:
+                raise HTTPException(status_code=400, detail="올바른 백업 파일 이름이 아닙니다.")
+            clean_name = raw_name if raw_name.lower().endswith(".db") else f"{raw_name}.db"
+        else:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            clean_name = f"dasfolio_{stamp}.db"
+
+        target = (dest_dir / clean_name).resolve()
+        active_db = Path(state.bootstrap.db_path).expanduser().resolve()
+        reserved_db_paths = {
+            active_db,
+            Path(f"{active_db}-wal"),
+            Path(f"{active_db}-shm"),
+            Path(f"{active_db}-journal"),
+        }
+        if target in reserved_db_paths or target.parent != dest_dir:
+            raise HTTPException(
+                status_code=400,
+                detail="현재 실행 중인 데이터베이스 파일 위치에는 직접 내보낼 수 없습니다. 다른 폴더나 파일명을 선택해 주세요.",
+            )
+        if target.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"이미 같은 이름의 파일이 존재합니다: {clean_name}. 다른 파일명을 입력해 주세요.",
+            )
+
+        def _do_export() -> int:
+            import tempfile
+
+            fd, tmp_str = tempfile.mkstemp(prefix=f".{clean_name}.", suffix=".export_tmp", dir=str(dest_dir))
+            os.close(fd)
+            tmp_path = Path(tmp_str)
+            try:
+                state.db.backup_to(tmp_path)
+                Database.validate_backup_file(tmp_path)
+                try:
+                    os.link(tmp_path, target)
+                except FileExistsError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"이미 같은 이름의 파일이 생성되었습니다: {clean_name}",
+                    ) from exc
+                finally:
+                    if tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                return target.stat().st_size
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
+
+        try:
+            size_bytes = await run_in_threadpool(_do_export)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"DB 백업 내보내기 실패: {exc}") from exc
+
+        return {
+            "ok": True,
+            "path": str(target),
+            "filename": clean_name,
+            "size_bytes": size_bytes,
+        }
+
     @app.post("/api/settings/restore", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
     def restore_backup(req: RestoreBackupReq, request: Request) -> dict[str, Any]:
         _require_local_admin(request)
@@ -1091,7 +1291,7 @@ def create_app(
                 status_code=409,
                 detail="인덱서 작업이 완전히 종료되지 않아 복원을 보류했습니다.",
             )
-        if not state.storage_coord.quiesce_and_wait(timeout=8.0):
+        if not state.storage_coord.quiesce_and_wait(timeout=8.0, reason="restore"):
             state.storage_coord.resume()
             raise HTTPException(
                 status_code=409,
@@ -1130,17 +1330,23 @@ def create_app(
                 except OSError:
                     pass
             # C4 automatic rollback if new DB failed to initialize after swap
-            if replaced and backed_up and rollback_bak.exists():
-                try:
-                    shutil.copy2(rollback_bak, dest)
-                    state.db = Database(dest)
-                except Exception:
-                    pass
+            rollback_note = "원본 DB 유지"
+            if replaced:
+                if backed_up and rollback_bak.exists():
+                    try:
+                        shutil.copy2(rollback_bak, dest)
+                        state.db = Database(dest)
+                        rollback_note = "원본 자동 복구됨"
+                    except Exception as rb_exc:
+                        logger.exception("Restore rollback failed")
+                        rollback_note = f"원본 자동 복구 실패({rb_exc}) — 백업 파일({rollback_bak.name})을 확인해 주세요"
+                else:
+                    rollback_note = "사전 백업이 없어 자동 복구하지 못했습니다"
             state.mobile_backup.update_db(state.db)
             state.storage_coord.resume()
             state.db.start_background(state)
             state.mobile_backup.start()
-            raise HTTPException(status_code=500, detail=f"DB 복원 중 오류(원본 자동 복구됨): {exc}") from exc
+            raise HTTPException(status_code=500, detail=f"DB 복원 중 오류({rollback_note}): {exc}") from exc
 
         state.db = new_db
         state.indexer.update_dependencies(state.db, state.bootstrap)
@@ -1371,7 +1577,7 @@ def create_app(
             if st_row and st_row["volume_uuid"]:
                 vol_uuid = str(st_row["volume_uuid"])
         state.storage_coord.quiesce_and_wait(
-            storage_id=storage_id, volume_uuid=vol_uuid, timeout=5.0
+            storage_id=storage_id, volume_uuid=vol_uuid, timeout=5.0, reason="delete_storage"
         )
         try:
             with state.db.write() as conn:
@@ -1494,6 +1700,7 @@ def create_app(
             storage_id=target_storage_id,
             volume_uuid=target_vol_uuid,
             timeout=8.0,
+            reason="safe_eject",
         )
         idx_status = state.indexer.request_safe_eject(wait_timeout=12.0)
         quiesced = bool(idx_status.get("quiesced"))
@@ -1636,15 +1843,24 @@ def create_app(
         return state.indexer.cancel()
 
     @app.post("/api/system/prepare-shutdown", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
-    def prepare_shutdown(request: Request) -> dict[str, Any]:
+    def prepare_shutdown(request: Request, force: bool = Query(default=False)) -> dict[str, Any]:
         """Gracefully quiesce workers, mobile reads, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
         _require_local_admin(request)
-        mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0)
+        if state._instance_id_enforced and not force:
+            req_iid = (request.headers.get("X-Dasfolio-Instance-Id") or "").strip()
+            if req_iid != state.instance_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="다른 앱 인스턴스의 종료 요청이므로 이 서버는 종료 대기 상태로 전환하지 않습니다.",
+                )
+        mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0, reason="prepare_shutdown")
         state.mobile_backup.stop()
         stacks_stopped = state.db.stop_background()
         closed_streams = state.broadcaster.close_all()
         ai_stopped = state.ai_worker.stop_and_wait(timeout=5.0)
         idx_res = state.indexer.request_safe_eject(wait_timeout=6.0)
+        # Safety watchdog: if SIGTERM never arrives within 20s, auto-resume so this server can never stay wedged.
+        state.schedule_shutdown_watchdog(delay_sec=20.0)
         return {
             "ok": bool(stacks_stopped and mobile_drained and ai_stopped and idx_res.get("quiesced", False)),
             "closed_sse_streams": closed_streams,
@@ -1668,7 +1884,16 @@ def create_app(
     @app.get("/api/events", dependencies=[Depends(require_access)])
     async def sse_events(request: Request):
         loop = asyncio.get_running_loop()
-        q = state.broadcaster.subscribe(loop)
+        client_host = (request.client.host if request.client else None) or "unknown"
+        max_sse_per_host = 3
+        with state._sse_host_lock:
+            host_list = state._sse_queues_by_host.setdefault(client_host, [])
+            if len(host_list) >= max_sse_per_host:
+                # HTTP 204 tells browsers' EventSource to stop auto-reconnecting
+                # (prevents reconnect ping-pong storms and HTTP/1.1 6-socket exhaustion).
+                return Response(status_code=204)
+            q = state.broadcaster.subscribe(loop)
+            host_list.append((loop, q))
 
         async def event_gen():
             try:
@@ -1717,11 +1942,22 @@ def create_app(
                         if msg.get("type") == "__shutdown__":
                             yield f"data: {json.dumps({'type': 'server_shutdown', 'ts': utcnow_iso()})}\n\n"
                             break
+                        if msg.get("type") == "__replaced__":
+                            yield f"data: {json.dumps({'type': 'sse_replaced', 'ts': utcnow_iso()})}\n\n"
+                            break
                         yield f"data: {json.dumps(msg, ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
             finally:
                 state.broadcaster.unsubscribe(q)
+                with state._sse_host_lock:
+                    host_list = state._sse_queues_by_host.get(client_host)
+                    if host_list is not None:
+                        state._sse_queues_by_host[client_host] = [
+                            pair for pair in host_list if pair[1] is not q
+                        ]
+                        if not state._sse_queues_by_host[client_host]:
+                            state._sse_queues_by_host.pop(client_host, None)
 
         return StreamingResponse(
             event_gen(),
@@ -2245,14 +2481,20 @@ def create_app(
                 ).fetchall()
             ]
             albums = [
-                dict(r)
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "is_cover": bool(r["is_cover"]),
+                }
                 for r in conn.execute(
                     """
-                    SELECT a.id, a.name FROM albums a
+                    SELECT a.id, a.name,
+                           CASE WHEN a.cover_media_id = ? THEN 1 ELSE 0 END AS is_cover
+                    FROM albums a
                     JOIN album_items ai ON ai.album_id = a.id
                     WHERE ai.media_id = ?
                     """,
-                    (media_id,),
+                    (media_id, media_id),
                 ).fetchall()
             ]
             siblings = []
@@ -2366,6 +2608,10 @@ def create_app(
             if req.remove_album_id is not None:
                 conn.execute(
                     f"DELETE FROM album_items WHERE album_id = ? AND media_id IN ({ph})",
+                    (req.remove_album_id, *req.media_ids),
+                )
+                conn.execute(
+                    f"UPDATE albums SET cover_media_id = NULL WHERE id = ? AND cover_media_id IN ({ph})",
                     (req.remove_album_id, *req.media_ids),
                 )
 
@@ -2866,6 +3112,16 @@ def create_app(
                 f"""
                 SELECT a.*,
                        COUNT(ai.media_id) AS item_count,
+                       (
+                           SELECT MAX(m3.captured_at)
+                           FROM album_items ai3
+                           JOIN media_items m3 ON m3.id = ai3.media_id
+                           WHERE ai3.album_id = a.id
+                             AND m3.is_missing = 0
+                             AND m3.hidden = 0
+                             AND m3.captured_at IS NOT NULL
+                             AND m3.date_source IS NOT 'mtime'
+                       ) AS latest_captured_at,
                        COALESCE(
                            a.cover_media_id,
                            (
@@ -2921,15 +3177,41 @@ def create_app(
                 raise HTTPException(404, "연동 조건을 찾을 수 없습니다.")
         return {"ok": True}
 
+    def _find_recent_duplicate_album(
+        conn, clean_name: str, now_dt: datetime, window_seconds: int = 5
+    ) -> int | None:
+        """Prevent IME double-Enter / double-click bursts from creating twin albums."""
+        cutoff = (now_dt - timedelta(seconds=window_seconds)).isoformat()
+        row = conn.execute(
+            """
+            SELECT id FROM albums
+            WHERE LOWER(TRIM(name)) = LOWER(?)
+              AND created_at >= ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (clean_name, cutoff),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
     @app.post("/api/albums", dependencies=[Depends(require_access)])
     def create_album(req: AlbumCreateReq) -> dict[str, Any]:
-        now = utcnow_iso()
+        clean_name = req.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="새 앨범 이름을 입력해 주세요.")
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         with state.db.write() as conn:
-            cur = conn.execute(
-                "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (req.name.strip(), req.description.strip(), now, now),
-            )
-            aid = int(cur.lastrowid)
+            existing_id = _find_recent_duplicate_album(conn, clean_name, now_dt)
+            if existing_id is not None:
+                aid = existing_id
+                conn.execute("UPDATE albums SET updated_at = ? WHERE id = ?", (now, aid))
+            else:
+                cur = conn.execute(
+                    "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (clean_name, req.description.strip(), now, now),
+                )
+                aid = int(cur.lastrowid)
             if req.media_ids:
                 conn.executemany(
                     "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
@@ -2940,17 +3222,23 @@ def create_app(
     @app.post("/api/albums/save-from-filter", dependencies=[Depends(require_access)])
     def save_to_album_from_filter(req: AlbumSaveFromFilterReq) -> dict[str, Any]:
         """Create a new album or append to an existing album using either explicit media_ids or all photos matching a filter."""
-        now = utcnow_iso()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         with state.db.write() as conn:
             if req.mode == "create":
                 clean_name = (req.name or "").strip()
                 if not clean_name:
                     raise HTTPException(status_code=400, detail="새 앨범 이름을 입력해 주세요.")
-                cur = conn.execute(
-                    "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                    (clean_name, req.description.strip(), now, now),
-                )
-                aid = int(cur.lastrowid)
+                existing_id = _find_recent_duplicate_album(conn, clean_name, now_dt)
+                if existing_id is not None:
+                    aid = existing_id
+                    conn.execute("UPDATE albums SET updated_at = ? WHERE id = ?", (now, aid))
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                        (clean_name, req.description.strip(), now, now),
+                    )
+                    aid = int(cur.lastrowid)
                 album_name = clean_name
             else:
                 if req.album_id is None:
@@ -2975,9 +3263,15 @@ def create_app(
                 ).fetchone()[0]
             )
 
-            if req.auto_add:
-                if req.media_ids is not None:
+            if req.media_ids is not None:
+                if req.auto_add:
                     raise HTTPException(422, "직접 선택한 사진은 자동 추가 대상이 아닙니다.")
+                if req.media_ids:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
+                        [(aid, int(mid), now) for mid in req.media_ids],
+                    )
+            elif req.auto_add:
                 filters = [{**req.filter, **folder.model_dump()} for folder in req.folders] or [req.filter]
                 add_rules(conn, aid, filters, req.recursive, now)
             elif req.folders:
@@ -2990,12 +3284,6 @@ def create_app(
                         SELECT ?, m.id, ? FROM media_items m WHERE {where_sql}
                         """,
                         (aid, now, *params),
-                    )
-            elif req.media_ids is not None:
-                if req.media_ids:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
-                        [(aid, int(mid), now) for mid in req.media_ids],
                     )
             else:
                 where_sql, params = match_sql(req.filter, req.recursive)
@@ -3033,12 +3321,17 @@ def create_app(
         updates: list[str] = []
         params: list[Any] = []
         if req.name is not None:
+            clean_name = req.name.strip()
+            if not clean_name:
+                raise HTTPException(status_code=400, detail="앨범 이름을 입력해 주세요.")
             updates.append("name = ?")
-            params.append(req.name.strip())
+            params.append(clean_name)
         if req.description is not None:
             updates.append("description = ?")
             params.append(req.description.strip())
-        if req.cover_media_id is not None:
+        if req.clear_cover:
+            updates.append("cover_media_id = NULL")
+        elif req.cover_media_id is not None:
             updates.append("cover_media_id = ?")
             params.append(req.cover_media_id)
         if updates:
@@ -3046,7 +3339,19 @@ def create_app(
             params.append(utcnow_iso())
             params.append(album_id)
             with state.db.write() as conn:
-                conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
+                if not req.clear_cover and req.cover_media_id is not None:
+                    in_album = conn.execute(
+                        "SELECT 1 FROM album_items WHERE album_id = ? AND media_id = ?",
+                        (album_id, req.cover_media_id),
+                    ).fetchone()
+                    if not in_album:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="해당 앨범에 포함된 사진만 대표 사진으로 지정할 수 있습니다.",
+                        )
+                cur = conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="앨범을 찾을 수 없습니다.")
         return {"ok": True}
 
     @app.delete("/api/albums/{album_id}", dependencies=[Depends(require_access)])
@@ -4313,9 +4618,7 @@ def create_app(
             state.indexer.start_scan(storage_id=storage_id, job_type="rebuild_thumbs")
         return {"queued": len(ids)}
 
-    # -------------------- MEDIA STREAMING & PREVIEWS --------------------
-    @app.get("/api/media/{media_id}/thumb", dependencies=[Depends(require_access)])
-    def serve_thumb(media_id: int):
+    def _serve_thumb_response(media_id: int, *, fallback: bool = False):
         with state.db.read() as conn:
             m = conn.execute(
                 "SELECT storage_id, thumb_rel_path, thumb_location FROM media_items WHERE id = ?",
@@ -4340,11 +4643,17 @@ def create_app(
         p = base / m["thumb_rel_path"]
         if not p.exists():
             raise HTTPException(status_code=404, detail="썸네일 파일을 찾을 수 없습니다.")
-        return FileResponse(
-            p,
-            media_type="image/webp",
-            headers={"Cache-Control": "private, max-age=86400"},
+        headers = (
+            {"Cache-Control": "no-store", "X-Dasfolio-Preview-Fallback": "thumb"}
+            if fallback
+            else {"Cache-Control": "private, max-age=86400"}
         )
+        return FileResponse(p, media_type="image/webp", headers=headers)
+
+    # -------------------- MEDIA STREAMING & PREVIEWS --------------------
+    @app.get("/api/media/{media_id}/thumb", dependencies=[Depends(require_access)])
+    def serve_thumb(media_id: int):
+        return _serve_thumb_response(media_id, fallback=False)
 
     @app.get("/api/media/{media_id}/preview", dependencies=[Depends(require_access)])
     def serve_preview(media_id: int):
@@ -4387,14 +4696,22 @@ def create_app(
             )
 
         if not is_online:
-            # Graceful fallback to local grid thumb when DAS is offline
-            return serve_thumb(media_id)
+            # Graceful fallback to local grid thumb when DAS is offline (never cache under /preview)
+            return _serve_thumb_response(media_id, fallback=True)
 
         vol_uuid = (st_dict.get("volume_uuid") or "").strip() or None
         try:
             with state.storage_coord.track_read(int(m["storage_id"]), volume_uuid=vol_uuid) as cancel_ev:
                 if cancel_ev.is_set():
-                    return serve_thumb(media_id)
+                    state.diagnostics.record_incident(
+                        "preview_quiesce_fallback",
+                        feature="사진 프리뷰",
+                        target=str(m["filename"] or f"media#{media_id}"),
+                        detail="온라인 저장소 읽기 취소로 고해상도 프리뷰 대신 저해상도 썸네일이 표시되었습니다.",
+                        severity="warning",
+                        heal_action="resume_storage",
+                    )
+                    return _serve_thumb_response(media_id, fallback=True)
                 src_path = Path(root_abs) / m["rel_path"]
                 if not src_path.exists():
                     raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
@@ -4411,7 +4728,15 @@ def create_app(
                         )
                         evict_lru_cache(cache_base, settings.preview_cache_max_gb)
         except StorageQuiescingError:
-            return serve_thumb(media_id)
+            state.diagnostics.record_incident(
+                "preview_quiesce_fallback",
+                feature="사진 프리뷰",
+                target=str(m["filename"] or f"media#{media_id}"),
+                detail="저장소 읽기 잠김(quiesce)으로 인해 고해상도 프리뷰 대신 400px 썸네일이 반환되었습니다.",
+                severity="critical",
+                heal_action="resume_storage",
+            )
+            return _serve_thumb_response(media_id, fallback=True)
 
         with state.db.write() as conn:
             conn.execute(
@@ -4454,6 +4779,14 @@ def create_app(
             raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
 
         if state.storage_coord.is_quiescing(storage_id_val, vol_uuid):
+            state.diagnostics.record_incident(
+                "video_quiesce_blocked",
+                feature="원본 · 동영상 재생",
+                target=str(m["filename"] or f"media#{media_id}"),
+                detail="저장소 읽기 잠김(quiesce) 상태로 원본 파일/동영상 스트리밍이 차단되었습니다.",
+                severity="critical",
+                heal_action="resume_storage",
+            )
             raise HTTPException(status_code=503, detail="DAS 안전 분리가 진행 중입니다.")
 
         file_size = file_path.stat().st_size

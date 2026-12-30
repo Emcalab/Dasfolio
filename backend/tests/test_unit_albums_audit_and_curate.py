@@ -254,3 +254,215 @@ def test_smart_hierarchical_korean_and_storage_search(
         res_eu = client.get("/api/media", params={"q": "유럽"}).json()
         assert res_eu["total"] == 1
         assert res_eu["items"][0]["filename"] == "EIFFEL_001.jpg"
+
+
+def test_album_save_selection_priority_and_latest_captured_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    cfg_dir = tmp_path / "cfg_album_prio"
+    das_dir = tmp_path / "das_prio"
+    (das_dir / "Trip").mkdir(parents=True)
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+
+    for idx in range(3):
+        Image.new("RGB", (320, 240), (40 + idx * 50, 90, 180)).save(
+            das_dir / "Trip" / f"IMG_{idx + 1:03d}.jpg",
+            format="JPEG",
+        )
+
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        st_res = client.post(
+            "/api/storages",
+            json={"name": "TripDAS", "root_abs_path": str(das_dir), "start_scan_now": False},
+        )
+        assert st_res.status_code == 200
+        sid = st_res.json()["id"]
+
+        client.post("/api/indexer/start", json={"job_type": "incremental"})
+        for _ in range(80):
+            if client.get("/api/indexer/status").json()["state"] in ("completed", "idle"):
+                break
+            time.sleep(0.05)
+
+        items = sorted(client.get("/api/media").json()["items"], key=lambda x: x["filename"])
+        assert len(items) == 3
+        id1, id2, id3 = items[0]["id"], items[1]["id"], items[2]["id"]
+
+        # Assign distinct capture dates: id1=2017 EXIF, id2=2025 EXIF, id3=2026 mtime (should be ignored)
+        with app.state.dasfolio.db.write() as conn:
+            conn.execute(
+                "UPDATE media_items SET captured_at = '2017-08-06T03:09:58+00:00', date_source = 'exif' WHERE id = ?",
+                (id1,),
+            )
+            conn.execute(
+                "UPDATE media_items SET captured_at = '2025-03-10T12:00:00+00:00', date_source = 'exif' WHERE id = ?",
+                (id2,),
+            )
+            conn.execute(
+                "UPDATE media_items SET captured_at = '2026-12-30T00:00:00+00:00', date_source = 'mtime' WHERE id = ?",
+                (id3,),
+            )
+
+        # 1) Explicit media_ids MUST strictly override folders & filter (only 1 selected photo added, never whole folder!)
+        r_sel = client.post(
+            "/api/albums/save-from-filter",
+            json={
+                "mode": "create",
+                "name": "단일 선택 앨범",
+                "media_ids": [id1],
+                "folders": [{"storage_id": sid, "dir_path": "Trip"}],
+                "filter": {"storage_id": sid, "dir_path": "Trip"},
+                "auto_add": False,
+            },
+        )
+        assert r_sel.status_code == 200
+        sel_data = r_sel.json()
+        assert sel_data["added_count"] == 1
+        assert sel_data["total_in_album"] == 1
+
+        # 2) Explicit media_ids + auto_add=True must be rejected with 422
+        r_bad = client.post(
+            "/api/albums/save-from-filter",
+            json={
+                "mode": "append",
+                "album_id": sel_data["album_id"],
+                "media_ids": [id2],
+                "auto_add": True,
+            },
+        )
+        assert r_bad.status_code == 422
+
+        # 3) Create second album with id2 (2025 EXIF) and id3 (2026 mtime) -> latest_captured_at must ignore mtime
+        r_alb2 = client.post(
+            "/api/albums",
+            json={"name": "2025 스냅", "description": "", "media_ids": [id2, id3]},
+        )
+        assert r_alb2.status_code == 200
+        alb2_id = r_alb2.json()["id"]
+
+        albums = {a["id"]: a for a in client.get("/api/albums").json()["albums"]}
+        assert albums[sel_data["album_id"]]["latest_captured_at"] == "2017-08-06T03:09:58+00:00"
+        assert albums[alb2_id]["latest_captured_at"] == "2025-03-10T12:00:00+00:00"
+
+
+def test_album_create_deduplicates_rapid_duplicate_burst(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rapid double-submit / IME double-Enter bursts must not create twin 0-item albums."""
+    import time
+
+    cfg_dir = tmp_path / "cfg_album_dedup"
+    das_dir = tmp_path / "das_dedup"
+    das_dir.mkdir(parents=True)
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+    Image.new("RGB", (320, 240), (120, 140, 160)).save(das_dir / "IMG_001.jpg", format="JPEG")
+
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        st_res = client.post(
+            "/api/storages",
+            json={"name": "DedupDAS", "root_abs_path": str(das_dir), "start_scan_now": False},
+        )
+        assert st_res.status_code == 200
+        client.post("/api/indexer/start", json={"job_type": "incremental"})
+        for _ in range(80):
+            if client.get("/api/indexer/status").json()["state"] in ("completed", "idle"):
+                break
+            time.sleep(0.05)
+        mids = [m["id"] for m in client.get("/api/media").json()["items"]]
+        assert len(mids) == 1
+
+        # 1) Rapid duplicate POST /api/albums with same Korean name -> single album row
+        r1 = client.post("/api/albums", json={"name": "가족 스냅", "description": ""})
+        r2 = client.post("/api/albums", json={"name": "가족 스냅 ", "description": ""})
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.json()["id"] == r2.json()["id"]
+
+        # 2) Rapid duplicate POST /api/albums/save-from-filter mode="create" -> single album row
+        sf1 = client.post(
+            "/api/albums/save-from-filter",
+            json={"mode": "create", "name": "겨울 여행", "media_ids": [mids[0]]},
+        )
+        sf2 = client.post(
+            "/api/albums/save-from-filter",
+            json={"mode": "create", "name": "겨울 여행", "media_ids": [mids[0]]},
+        )
+        assert sf1.status_code == 200 and sf2.status_code == 200
+        assert sf1.json()["album_id"] == sf2.json()["album_id"]
+
+        albums = client.get("/api/albums").json()["albums"]
+        assert len([a for a in albums if a["name"] == "가족 스냅"]) == 1
+        assert len([a for a in albums if a["name"] == "겨울 여행"]) == 1
+        winter = next(a for a in albums if a["name"] == "겨울 여행")
+        assert winter["item_count"] == 1
+
+
+def test_album_manual_cover_pin_dashboard_best_shot_and_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pinning an album cover updates both effective_cover_id and dashboard featured best shot."""
+    import time
+
+    cfg_dir = tmp_path / "cfg_album_cover"
+    das_dir = tmp_path / "das_cover"
+    das_dir.mkdir(parents=True)
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+    Image.new("RGB", (640, 480), (40, 90, 200)).save(das_dir / "IMG_001.jpg", format="JPEG")
+    Image.new("RGB", (640, 480), (200, 120, 40)).save(das_dir / "IMG_002.jpg", format="JPEG")
+
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        st_res = client.post(
+            "/api/storages",
+            json={"name": "CoverDAS", "root_abs_path": str(das_dir), "start_scan_now": False},
+        )
+        assert st_res.status_code == 200
+        client.post("/api/indexer/start", json={"job_type": "incremental"})
+        for _ in range(80):
+            if client.get("/api/indexer/status").json()["state"] in ("completed", "idle"):
+                break
+            time.sleep(0.05)
+
+        items = sorted(client.get("/api/media").json()["items"], key=lambda x: x["filename"])
+        id1, id2 = items[0]["id"], items[1]["id"]
+
+        # Create album containing only id1 and id2
+        aid = client.post("/api/albums", json={"name": "베스트 테스트", "media_ids": [id1, id2]}).json()["id"]
+
+        # Reject pinning a media_id not in the album
+        bad = client.patch(f"/api/albums/{aid}", json={"cover_media_id": 999999})
+        assert bad.status_code == 400
+
+        # Pin id2 as album cover
+        ok = client.patch(f"/api/albums/{aid}", json={"cover_media_id": id2})
+        assert ok.status_code == 200
+
+        alb = client.get("/api/albums").json()["albums"][0]
+        assert alb["cover_media_id"] == id2
+        assert alb["effective_cover_id"] == id2
+
+        # Detail API reports is_cover=True for id2 and False for id1
+        d2 = client.get(f"/api/media/{id2}").json()
+        d1 = client.get(f"/api/media/{id1}").json()
+        assert d2["albums"][0]["is_cover"] is True
+        assert d1["albums"][0]["is_cover"] is False
+
+        # Dashboard featured photos lead with pinned album cover id2
+        dash = client.get("/api/dashboard").json()
+        assert dash["featured"][0]["id"] == id2
+
+        # Clear cover reverts cover_media_id to None
+        clr = client.patch(f"/api/albums/{aid}", json={"clear_cover": True})
+        assert clr.status_code == 200
+        alb_after = client.get("/api/albums").json()["albums"][0]
+        assert alb_after["cover_media_id"] is None
+
+        # Pin id1 then remove id1 from album -> cover_media_id automatically cleared
+        assert client.patch(f"/api/albums/{aid}", json={"cover_media_id": id1}).status_code == 200
+        assert client.post("/api/media/batch", json={"media_ids": [id1], "remove_album_id": aid}).status_code == 200
+        alb_removed = client.get("/api/albums").json()["albums"][0]
+        assert alb_removed["cover_media_id"] is None
+        assert alb_removed["effective_cover_id"] == id2

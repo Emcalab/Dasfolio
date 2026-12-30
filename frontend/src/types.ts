@@ -162,7 +162,7 @@ export interface MediaItem {
   preview_url: string
   original_url: string
   tags?: Array<{ id: number; name: string; category: string; source: string; confidence: number }>
-  albums?: Array<{ id: number; name: string }>
+  albums?: Array<{ id: number; name: string; is_cover?: boolean }>
   pair_siblings?: Array<{ id: number; filename: string; ext: string; media_type: string; file_size: number }>
   faces?: FaceDetection[]
   ai_score?: number
@@ -412,6 +412,9 @@ export interface Album {
   cover_media_id: number | null
   effective_cover_id: number | null
   item_count: number
+  created_at?: string
+  updated_at?: string
+  latest_captured_at?: string | null
 }
 
 export interface SmartCategory {
@@ -558,6 +561,7 @@ export interface SettingsPayload {
     global_exclude_patterns: string[]
     folder_tag_rules: FolderTagRule[]
     face_model_id: string
+    auto_self_heal?: boolean
     scene_model_id: string
     geo_model_id?: string
     ai_feature_tags_enabled: boolean
@@ -703,6 +707,40 @@ export interface MapClustersPayload {
       cover_media_id: number
     }>
     years: Array<{ year: number; count: number }>
+  }
+}
+
+export interface SystemDiagnosticIssue {
+  code: string
+  severity: 'warning' | 'critical' | string
+  feature: string
+  target: string
+  detail: string
+  heal_action: string
+  requires_restart: boolean
+  count: number
+  detected_at: string
+}
+
+export interface SystemDiagnosticsReport {
+  status: 'ok' | 'degraded' | 'critical' | string
+  issues: SystemDiagnosticIssue[]
+  auto_self_heal?: boolean
+  checked_at: string
+  metrics: {
+    pid: number
+    instance_id: string
+    db_ok: boolean
+    db_latency_ms: number
+    wal_bytes: number
+    storage_quiesce_all: boolean
+    storage_quiesced_count: number
+    active_storage_ops: number
+    face_directory_alive: boolean
+    photo_stacks_alive: boolean
+    disk_free_bytes: number
+    last_heal_at: string | null
+    last_heal_summary: string | null
   }
 }
 

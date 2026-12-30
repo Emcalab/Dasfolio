@@ -26,6 +26,7 @@ import type {
   SettingsPayload,
   SmartCategory,
   StorageItem,
+  SystemDiagnosticsReport,
 } from './types'
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -119,6 +120,29 @@ export function formatEta(sec: number | null | undefined): string {
 }
 
 export const api = {
+  getHealth: (signal?: AbortSignal) =>
+    apiFetch<{
+      status: string
+      version: string
+      pid?: number
+      instance_id?: string
+      degraded?: boolean
+      issues_count?: number
+      auth_mode: 'none' | 'owner_token'
+      indexer_state: string
+    }>('/api/health', signal ? { signal } : undefined),
+  getSystemDiagnostics: () => apiFetch<SystemDiagnosticsReport>('/api/system/diagnostics'),
+  runSystemSelfHeal: (action = 'all', enableAutoHeal?: boolean) => {
+    const params = new URLSearchParams({ action })
+    if (enableAutoHeal !== undefined) params.set('enable_auto_heal', String(enableAutoHeal))
+    return apiFetch<{
+      ok: boolean
+      healed_actions: string[]
+      summary: string
+      auto_self_heal: boolean
+      diagnostics: SystemDiagnosticsReport
+    }>(`/api/system/self-heal?${params.toString()}`, { method: 'POST' })
+  },
   getAuthStatus: () =>
     apiFetch<{ auth_mode: 'none' | 'owner_token'; authenticated: boolean; password_configured: boolean }>(
       '/api/auth/status',
@@ -172,6 +196,14 @@ export const api = {
       `/api/settings/backup${storage_id ? `?storage_id=${storage_id}` : ''}`,
       { method: 'POST' },
     ),
+  exportBackup: (dest_dir: string, filename?: string) =>
+    apiFetch<{ ok: boolean; path: string; filename: string; size_bytes: number }>(
+      '/api/settings/backup/export',
+      {
+        method: 'POST',
+        body: JSON.stringify({ dest_dir, ...(filename ? { filename } : {}) }),
+      },
+    ),
   restoreBackup: (backup_path: string) =>
     apiFetch<{ ok: boolean }>('/api/settings/restore', {
       method: 'POST',
@@ -183,14 +215,21 @@ export const api = {
       { method: 'POST' },
     ),
 
-  browseDirs: (path?: string) =>
-    apiFetch<{
+  browseDirs: (path?: string, opts?: { fileExt?: string; includeHidden?: boolean }) => {
+    const params = new URLSearchParams()
+    if (path) params.set('path', path)
+    if (opts?.fileExt) params.set('file_ext', opts.fileExt)
+    if (opts?.includeHidden) params.set('include_hidden', 'true')
+    const qs = params.toString()
+    return apiFetch<{
       current: string
       parent: string | null
       entries: Array<{ name: string; path: string }>
+      files?: Array<{ name: string; path: string; size_bytes: number; mtime: number }>
       shortcuts: Array<{ name: string; path: string }>
       mounted_volumes: Array<{ mount_point: string; volume_uuid: string | null; volume_name: string }>
-    }>(`/api/system/browse-dirs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+    }>(`/api/system/browse-dirs${qs ? `?${qs}` : ''}`)
+  },
 
   revealInFinder: (payload: {
     media_id?: number
@@ -270,6 +309,7 @@ export const api = {
     cursor?: { captured_at: string; id: number } | null,
     limit = 120,
     stackSimilar = true,
+    signal?: AbortSignal,
   ) => {
     const p = new URLSearchParams()
     if (stackSimilar) p.set('stack_similar', 'true')
@@ -313,7 +353,7 @@ export const api = {
       has_more: boolean
       stacks_pending?: boolean
       next_cursor: { captured_at: string; id: number } | null
-    }>(`/api/media?${p.toString()}`)
+    }>(`/api/media?${p.toString()}`, signal ? { signal } : undefined)
   },
 
   getMapClusters: (params?: {
@@ -454,6 +494,14 @@ export const api = {
     apiFetch<{ id: number }>('/api/albums', {
       method: 'POST',
       body: JSON.stringify({ name, description, media_ids }),
+    }),
+  updateAlbum: (
+    albumId: number,
+    payload: { name?: string; description?: string; cover_media_id?: number; clear_cover?: boolean },
+  ) =>
+    apiFetch<{ ok: boolean }>(`/api/albums/${albumId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
   updateAlbumRule: (
     albumId: number,
