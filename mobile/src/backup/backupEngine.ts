@@ -35,8 +35,10 @@ import {
   type BackupScopeKey,
   type DeviceBackupPrefs,
   isTargetSubdirUnderBase,
+  serializeBackupScope,
 } from './backupPrefs'
 import { classifyAssetFastPath } from './backupPolicy'
+import { SingleFlightRunner } from './ledgerConcurrency'
 import { type BackupRunOutcomeStatus, dedupeSelectedAssets } from './selectiveBackup'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 
@@ -178,6 +180,10 @@ export class MobileBackupEngine {
   private currentMode: BackupRunMode | null = null
   private abortController: AbortController | null = null
   private activeScope: BackupScopeKey | null = null
+  private readonly presenceSyncRunner = new SingleFlightRunner<void>()
+  private presenceSyncEpoch = 0
+  private presenceAbortController: AbortController | null = null
+  private tearingDown = false
   private onProgress: ((p: BackupEngineProgress) => void) | null = null
   private onCounts: ((c: LedgerSummaryCounts) => void) | null = null
   private onWifiBlocked: (() => void) | null = null
@@ -224,6 +230,14 @@ export class MobileBackupEngine {
   }
 
   async openForScope(scope: BackupScopeKey): Promise<void> {
+    const nextSer = serializeBackupScope(scope)
+    const prevSer = this.activeScope ? serializeBackupScope(this.activeScope) : null
+    if (prevSer !== nextSer) {
+      this.presenceSyncEpoch += 1
+      this.presenceAbortController?.abort()
+      this.presenceAbortController = null
+      await this.presenceSyncRunner.waitForAll()
+    }
     this.activeScope = scope
     await this.ledger.openForScope(scope)
     await cleanupNativeBackupStaging()
@@ -252,17 +266,26 @@ export class MobileBackupEngine {
   }
 
   async teardownAndWipe(wipeDb: boolean): Promise<void> {
-    await this.abortCurrentRun()
-    await cleanupNativeBackupStaging()
-    if (wipeDb) {
-      await this.ledger.wipeCurrent()
-    } else {
-      await this.ledger.close()
-    }
+    this.tearingDown = true
+    this.presenceSyncEpoch += 1
     this.activeScope = null
-    useBackupBadgeStore.getState().clearAll()
-    this.progress = { ...INITIAL_ENGINE_PROGRESS }
-    this.onProgress?.(this.progress)
+    this.presenceAbortController?.abort()
+    this.presenceAbortController = null
+    try {
+      await this.abortCurrentRun()
+      await this.presenceSyncRunner.waitForAll()
+      await cleanupNativeBackupStaging()
+      if (wipeDb) {
+        await this.ledger.wipeCurrent()
+      } else {
+        await this.ledger.close()
+      }
+      useBackupBadgeStore.getState().clearAll()
+      this.progress = { ...INITIAL_ENGINE_PROGRESS }
+      this.onProgress?.(this.progress)
+    } finally {
+      this.tearingDown = false
+    }
   }
 
   async checkLibraryPermission(): Promise<LibraryPermissionState> {
@@ -291,55 +314,126 @@ export class MobileBackupEngine {
   }
 
   async syncPresenceCursor(signal?: AbortSignal): Promise<void> {
-    if (!this.activeScope || !this.ledger.isOpenForScope(this.activeScope)) return
-    let cursor = Number((await this.ledger.getKv('presence_revision')) || '0')
-    if (!Number.isFinite(cursor) || cursor < 0) cursor = 0
+    if (this.tearingDown) return
+    const scope = this.activeScope
+    if (!scope || !this.ledger.isOpenForScope(scope)) return
+    const epoch = this.presenceSyncEpoch
+    const flightKey = `${epoch}:${serializeBackupScope(scope)}`
 
-    let safetyLoops = 0
-    let changed = false
-    let dirtySinceBump = false
-    while (safetyLoops < 10000) {
-      if (signal?.aborted) break
-      safetyLoops += 1
-      const res = await mobileApi.getBackupPresenceChanges(cursor, 1000, signal)
-      // Advance by the last returned event revision while has_more is true so no events are skipped
-      const nextCursor =
-        res.has_more && res.events.length > 0
-          ? res.events[res.events.length - 1].revision
-          : res.latest_revision
-      await this.ledger.applyPresenceChanges(res.storages, res.events, nextCursor)
-      if (res.events.length > 0 || nextCursor !== cursor) {
-        changed = true
-        dirtySinceBump = true
-      }
-      cursor = nextCursor
-      if (dirtySinceBump && safetyLoops % 10 === 0) {
-        useBackupBadgeStore.getState().bumpRevision()
-        dirtySinceBump = false
-      }
-      if (!res.has_more || res.events.length === 0) break
-    }
-    if (changed && dirtySinceBump) {
-      useBackupBadgeStore.getState().bumpRevision()
-    }
+    return this.presenceSyncRunner.run(
+      flightKey,
+      async () => {
+        if (
+          this.tearingDown ||
+          this.presenceSyncEpoch !== epoch ||
+          !this.ledger.isOpenForScope(scope)
+        ) {
+          return
+        }
+        const ctrl = new AbortController()
+        this.presenceAbortController = ctrl
+        try {
+          let cursor = Number((await this.ledger.getKv('presence_revision')) || '0')
+          if (!Number.isFinite(cursor) || cursor < 0) cursor = 0
+
+          let safetyLoops = 0
+          let changed = false
+          let dirtySinceBump = false
+          while (safetyLoops < 10000) {
+            if (
+              this.tearingDown ||
+              ctrl.signal.aborted ||
+              this.presenceSyncEpoch !== epoch ||
+              !this.ledger.isOpenForScope(scope)
+            ) {
+              break
+            }
+            safetyLoops += 1
+            const res = await mobileApi.getBackupPresenceChanges(cursor, 1000, ctrl.signal)
+            if (
+              this.tearingDown ||
+              ctrl.signal.aborted ||
+              this.presenceSyncEpoch !== epoch ||
+              !this.ledger.isOpenForScope(scope)
+            ) {
+              break
+            }
+            // Advance by the last returned event revision while has_more is true so no events are skipped
+            const nextCursor =
+              res.has_more && res.events.length > 0
+                ? res.events[res.events.length - 1].revision
+                : res.latest_revision
+            await this.ledger.applyPresenceChanges(res.storages, res.events, nextCursor)
+            if (
+              this.tearingDown ||
+              ctrl.signal.aborted ||
+              this.presenceSyncEpoch !== epoch ||
+              !this.ledger.isOpenForScope(scope)
+            ) {
+              break
+            }
+            if (res.events.length > 0 || nextCursor !== cursor) {
+              changed = true
+              dirtySinceBump = true
+            }
+            cursor = nextCursor
+            if (dirtySinceBump && safetyLoops % 10 === 0) {
+              useBackupBadgeStore.getState().bumpRevision()
+              dirtySinceBump = false
+            }
+            if (!res.has_more || res.events.length === 0) break
+          }
+          if (
+            changed &&
+            dirtySinceBump &&
+            !this.tearingDown &&
+            !ctrl.signal.aborted &&
+            this.presenceSyncEpoch === epoch &&
+            this.ledger.isOpenForScope(scope)
+          ) {
+            useBackupBadgeStore.getState().bumpRevision()
+          }
+        } catch (err) {
+          if ((ctrl.signal.aborted || this.tearingDown) && isAbortError(err)) {
+            return
+          }
+          throw err
+        } finally {
+          if (this.presenceAbortController === ctrl) {
+            this.presenceAbortController = null
+          }
+        }
+      },
+      signal,
+    )
   }
 
   async resolvePageBadges(items: MobileMediaItem[]): Promise<void> {
-    if (!this.activeScope || !this.ledger.isOpenForScope(this.activeScope)) return
+    if (this.tearingDown) return
+    const scope = this.activeScope
+    if (!scope || !this.ledger.isOpenForScope(scope)) return
     if (items.length === 0) return
+    const epoch = this.presenceSyncEpoch
     try {
       const patch = await this.ledger.queryBadgeStatesForPage(items)
-      useBackupBadgeStore.getState().mergeBadges(patch)
+      if (!this.tearingDown && this.presenceSyncEpoch === epoch && this.ledger.isOpenForScope(scope)) {
+        useBackupBadgeStore.getState().mergeBadges(patch)
+      }
     } catch {
       // ignore if ledger closing
     }
   }
 
   async resolveDetailBadge(item: MobileMediaItem): Promise<void> {
-    if (!this.activeScope || !this.ledger.isOpenForScope(this.activeScope)) return
+    if (this.tearingDown) return
+    const scope = this.activeScope
+    if (!scope || !this.ledger.isOpenForScope(scope)) return
+    const epoch = this.presenceSyncEpoch
     try {
       const patch = await this.ledger.queryBadgeStatesForPage([item])
-      useBackupBadgeStore.getState().mergeDetailBadges(patch)
+      if (!this.tearingDown && this.presenceSyncEpoch === epoch && this.ledger.isOpenForScope(scope)) {
+        useBackupBadgeStore.getState().mergeDetailBadges(patch)
+      }
     } catch {
       // ignore if ledger closing
     }
