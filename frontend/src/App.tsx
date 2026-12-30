@@ -48,6 +48,7 @@ import { SelfDiagnosticModal } from './components/SelfDiagnosticModal'
 import { TimelineDateScrubber } from './components/TimelineDateScrubber'
 import { buildJumpCursor, type ScrubberStop, type TimelineBucket } from './utils/timelineScrubber'
 import { compareKoreanNames } from './utils/koSort'
+import { filterAlbumsByQuery } from './utils/albumFilter'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
@@ -337,6 +338,7 @@ export default function App() {
   const [linkedFolders, setLinkedFolders] = useState<{ storage_id: number; dir_path: string }[]>([])
   const [saveAlbumDesc, setSaveAlbumDesc] = useState('')
   const [saveAlbumSearch, setSaveAlbumSearch] = useState('')
+  const [saveAlbumRegex, setSaveAlbumRegex] = useState(false)
   const albumsSortedByName = useMemo(
     () => [...albums].sort((a, b) => compareKoreanNames(a.name, b.name)),
     [albums],
@@ -4761,32 +4763,64 @@ export default function App() {
                     <label className="text-[#98989D] font-medium">
                       추가할 앨범 선택 ({albumsSortedByName.length}개)
                     </label>
-                    <div className="relative w-full sm:w-64">
-                      <Search className="w-3.5 h-3.5 text-[#636366] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        value={saveAlbumSearch}
-                        onChange={(e) => setSaveAlbumSearch(e.target.value)}
-                        placeholder="앨범 이름 검색..."
-                        aria-label="추가할 앨범 검색"
-                        className="w-full rounded-lg bg-[#111113] border border-white/[0.1] pl-8 pr-7 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
-                      />
-                      {saveAlbumSearch && (
-                        <button
-                          type="button"
-                          onClick={() => setSaveAlbumSearch('')}
-                          aria-label="앨범 검색 초기화"
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#636366] hover:text-white"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      )}
+                    <div className="flex items-center gap-1.5 w-full sm:w-auto">
+                      <div className="relative flex-1 sm:w-64">
+                        <Search className="w-3.5 h-3.5 text-[#636366] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          value={saveAlbumSearch}
+                          onChange={(e) => setSaveAlbumSearch(e.target.value)}
+                          placeholder={
+                            saveAlbumRegex
+                              ? '정규식 검색 (예: ^여행.*20(24|25)|일본)'
+                              : '앨범 이름 검색...'
+                          }
+                          aria-label="추가할 앨범 검색"
+                          className={`w-full rounded-lg bg-[#111113] border pl-8 pr-7 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none ${
+                            saveAlbumRegex
+                              ? 'border-[#BF5AF2]/50 focus:border-[#BF5AF2] font-mono'
+                              : 'border-white/[0.1] focus:border-[#0A84FF]'
+                          }`}
+                        />
+                        {saveAlbumSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setSaveAlbumSearch('')}
+                            aria-label="앨범 검색 초기화"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[#636366] hover:text-white"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSaveAlbumRegex((v) => !v)}
+                        aria-pressed={saveAlbumRegex}
+                        aria-label="정규식(Regex) 검색 전환"
+                        title="정규식(Regex) 모드 전환 (예: 여행|스냅, ^2025)"
+                        className={`px-2 py-1.5 rounded-lg border font-mono text-[11px] font-semibold transition shrink-0 ${
+                          saveAlbumRegex
+                            ? 'bg-[#BF5AF2]/20 border-[#BF5AF2]/60 text-[#DA8FFF]'
+                            : 'bg-white/[0.05] border-white/[0.1] text-[#98989D] hover:text-white hover:bg-white/[0.1]'
+                        }`}
+                      >
+                        .*
+                      </button>
                     </div>
                   </div>
                   {(() => {
-                    const q = saveAlbumSearch.trim().toLowerCase()
-                    const filtered = q
-                      ? albumsSortedByName.filter((a) => a.name.toLowerCase().includes(q))
-                      : albumsSortedByName
+                    const { items: filtered, regexError } = filterAlbumsByQuery(
+                      albumsSortedByName,
+                      saveAlbumSearch,
+                      saveAlbumRegex,
+                    )
+                    if (regexError) {
+                      return (
+                        <div className="rounded-xl border border-[#FF453A]/35 bg-[#FF453A]/10 px-4 py-6 text-center text-[11px] text-[#FF6961] font-mono">
+                          정규식 문법 오류: {regexError}
+                        </div>
+                      )
+                    }
                     if (filtered.length === 0) {
                       return (
                         <div className="rounded-xl border border-white/[0.08] bg-[#141417] py-10 text-center text-[#636366]">
