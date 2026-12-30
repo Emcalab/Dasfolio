@@ -137,6 +137,9 @@ EXIF GPS · 시간 보간 · 폴더 기반 위치 추정으로 국내외 출사 
 </p>
 
 - **스토어 다운로드**: [iOS — Apple App Store](https://apps.apple.com/app/dasfolio/id6852638968) · [Android — ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [Android APK — GitHub Releases](https://github.com/Emcalab/Dasfolio/releases/latest) *(macOS 데스크톱 서버 연동 전용, 서버 없이 체험 가능한 데모 모드 포함)*
+- **서버 설정 & 가족/지인 초대 A to Z 가이드**: 👉 [**`docs/MOBILE_SETUP_GUIDE.md`**](docs/MOBILE_SETUP_GUIDE.md)
+  - **서버(Mac) 최초 1회**: Tailscale `MagicDNS + HTTPS` 활성화 → `tailscale serve --bg --https=443 http://127.0.0.1:8766` → Dasfolio `설정 → 모바일 앱 원격 연결`에서 게이트웨이 활성화 및 개인 비밀 암호문 설정
+  - **가족 · 지인 초대 (Node Sharing)**: Tailscale Admin Console에서 **내 Mac 1대만 `Share...`**로 공유(집 안 다른 기기 비노출) → Dasfolio에서 `열람 전용` / `열람 + 앨범·선별` 권한 선택 후 120초 초대 QR/코드 발급 → 6자리 확인 번호(SAS) 대조 후 승인
 - **전체 DAS 중복 방지 자동 백업**: 외장하드 전체 SHA-256 해시를 대조해 이미 백업된 사진은 건너뛰고 새 사진만 Wi-Fi 전용으로 안전 미러링하며, 타임라인에 **초록색 백업 완료 배지**를 표시합니다.
 - **3-슬롯 물리 스와이프 뷰어 & Tailscale 3-Factor QR 연결**: 외부 클라우드 구독료 없이 개인 Mac DAS에 E2E 암호화로 직결됩니다.
 
