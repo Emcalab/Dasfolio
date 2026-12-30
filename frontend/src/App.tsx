@@ -1149,20 +1149,25 @@ export default function App() {
       setSaveAlbumError('추가할 기존 앨범을 선택해 주세요.')
       return
     }
+    if (saveAlbumSource === 'selection' && selectedIds.size === 0) {
+      setSaveAlbumError('선택한 사진이 없습니다.')
+      return
+    }
     setSavingToAlbum(true)
     setSaveAlbumError(null)
     try {
-      const hasFolderScope = linkedFolders.length > 0 || albumFilter.dir_path != null
+      const isSelection = saveAlbumSource === 'selection'
+      const hasFolderScope = !isSelection && (linkedFolders.length > 0 || albumFilter.dir_path != null)
       const res = await api.saveToAlbumFromFilter({
         mode: saveAlbumMode,
         album_id: saveAlbumMode === 'append' ? Number(saveTargetAlbumId) : null,
         name: saveAlbumMode === 'create' ? saveAlbumName.trim() : null,
         description: saveAlbumMode === 'create' ? saveAlbumDesc.trim() : '',
-        filter: saveAlbumSource === 'filter' ? albumFilter : undefined,
-        auto_add: autoAdd,
+        filter: isSelection ? undefined : albumFilter,
+        auto_add: isSelection ? false : autoAdd,
         recursive: hasFolderScope ? includeChildren : false,
-        folders: linkedFolders,
-        media_ids: saveAlbumSource === 'selection' ? Array.from(selectedIds) : null,
+        folders: isSelection ? [] : linkedFolders,
+        media_ids: isSelection ? Array.from(selectedIds) : null,
       })
       setShowSaveAlbumModal(false)
       setSaveAlbumName('')
@@ -2319,10 +2324,10 @@ export default function App() {
                         type="button"
                         onClick={() => openSaveToAlbumModal('filter')}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0A84FF]/15 hover:bg-[#0A84FF]/25 border border-[#0A84FF]/35 text-[#64B5FF] text-xs font-medium transition"
-                        title="현재 필터에 맞는 사진들을 새 앨범이나 기존 앨범에 담습니다."
+                        title={`현재 필터 결과 전체(${total.toLocaleString()}장)를 새 앨범이나 기존 앨범에 담습니다.`}
                       >
                         <Layers className="w-3.5 h-3.5" />
-                        앨범에 저장
+                        필터 전체 앨범에 저장
                       </button>
                       <button
                         type="button"
@@ -4118,9 +4123,10 @@ export default function App() {
             type="button"
             onClick={() => openSaveToAlbumModal('selection')}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A84FF]/20 hover:bg-[#0A84FF]/30 border border-[#0A84FF]/35 text-[#64B5FF] font-medium transition"
+            title={`선택한 ${selectedIds.size.toLocaleString()}장만 앨범에 담습니다.`}
           >
             <Layers className="w-3 h-3" />
-            앨범에 저장
+            선택 {selectedIds.size.toLocaleString()}장 앨범에 저장
           </button>
 
           {isLocalClient && (
@@ -4277,10 +4283,16 @@ export default function App() {
           >
             <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
               <div>
-                <h2 className="text-sm font-semibold text-[#F5F5F7]">앨범에 저장</h2>
+                <h2 className="text-sm font-semibold text-[#F5F5F7]">
+                  {saveAlbumSource === 'selection'
+                    ? `선택한 ${selectedIds.size.toLocaleString()}장 앨범에 저장`
+                    : linkedFolders.length > 0
+                      ? '선택한 폴더 앨범에 저장'
+                      : '필터 결과 전체 앨범에 저장'}
+                </h2>
                 <p className="text-[11px] text-[#98989D] mt-0.5 tabular-nums">
                   {saveAlbumSource === 'selection'
-                    ? `선택한 ${selectedIds.size.toLocaleString()}장의 사진을 앨범에 담습니다.`
+                    ? `직접 선택한 ${selectedIds.size.toLocaleString()}장의 사진만 앨범에 담습니다.`
                     : autoAdd ? '지금 일치하는 사진과 앞으로 조건에 맞는 사진을 자동으로 추가합니다.'
                     : `현재 필터 결과 전체 ${total.toLocaleString()}장을 앨범에 담습니다.`}
                 </p>
@@ -4481,7 +4493,13 @@ export default function App() {
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 text-white text-xs font-medium"
               >
                 {savingToAlbum && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {saveAlbumMode === 'create' ? '새 앨범으로 저장' : '선택한 앨범에 추가'}
+                {saveAlbumMode === 'create'
+                  ? saveAlbumSource === 'selection'
+                    ? `선택 ${selectedIds.size.toLocaleString()}장으로 생성`
+                    : '새 앨범으로 저장'
+                  : saveAlbumSource === 'selection'
+                    ? `선택 ${selectedIds.size.toLocaleString()}장 추가`
+                    : '선택한 앨범에 추가'}
               </button>
             </div>
           </div>

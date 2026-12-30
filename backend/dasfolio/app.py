@@ -3061,9 +3061,15 @@ def create_app(
                 ).fetchone()[0]
             )
 
-            if req.auto_add:
-                if req.media_ids is not None:
+            if req.media_ids is not None:
+                if req.auto_add:
                     raise HTTPException(422, "직접 선택한 사진은 자동 추가 대상이 아닙니다.")
+                if req.media_ids:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
+                        [(aid, int(mid), now) for mid in req.media_ids],
+                    )
+            elif req.auto_add:
                 filters = [{**req.filter, **folder.model_dump()} for folder in req.folders] or [req.filter]
                 add_rules(conn, aid, filters, req.recursive, now)
             elif req.folders:
@@ -3076,12 +3082,6 @@ def create_app(
                         SELECT ?, m.id, ? FROM media_items m WHERE {where_sql}
                         """,
                         (aid, now, *params),
-                    )
-            elif req.media_ids is not None:
-                if req.media_ids:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
-                        [(aid, int(mid), now) for mid in req.media_ids],
                     )
             else:
                 where_sql, params = match_sql(req.filter, req.recursive)

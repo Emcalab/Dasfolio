@@ -451,9 +451,9 @@ describe('App Sidebar Actions', () => {
     render(<App />)
     await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
 
-    // Activate a filter (2025년) so 앨범에 저장 button appears
+    // Activate a filter (2025년) so 필터 전체 앨범에 저장 button appears
     fireEvent.click(screen.getByText('2025년'))
-    const saveBtn = await screen.findByText('앨범에 저장')
+    const saveBtn = await screen.findByText('필터 전체 앨범에 저장')
     fireEvent.click(saveBtn)
 
     // Modal opens with auto-suggested album name and both create / append modes
@@ -476,7 +476,7 @@ describe('App Sidebar Actions', () => {
     )
 
     // Also verify switching to Existing Album mode
-    fireEvent.click(await screen.findByText('앨범에 저장'))
+    fireEvent.click(await screen.findByText('필터 전체 앨범에 저장'))
     fireEvent.click(await screen.findByText('조건에 맞는 사진 자동 추가'))
     fireEvent.click(await screen.findByText(/기존 앨범에 추가/))
     fireEvent.click(await screen.findByText('가족 베스트'))
