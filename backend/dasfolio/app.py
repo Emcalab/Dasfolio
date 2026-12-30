@@ -3239,8 +3239,11 @@ def create_app(
         updates: list[str] = []
         params: list[Any] = []
         if req.name is not None:
+            clean_name = req.name.strip()
+            if not clean_name:
+                raise HTTPException(status_code=400, detail="앨범 이름을 입력해 주세요.")
             updates.append("name = ?")
-            params.append(req.name.strip())
+            params.append(clean_name)
         if req.description is not None:
             updates.append("description = ?")
             params.append(req.description.strip())
@@ -3252,7 +3255,9 @@ def create_app(
             params.append(utcnow_iso())
             params.append(album_id)
             with state.db.write() as conn:
-                conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
+                cur = conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="앨범을 찾을 수 없습니다.")
         return {"ok": True}
 
     @app.delete("/api/albums/{album_id}", dependencies=[Depends(require_access)])

@@ -1054,4 +1054,42 @@ describe('App Sidebar Actions', () => {
     expect(await screen.findByAltText('album_b_photo.jpg')).toBeInTheDocument()
     expect(screen.queryByText("'앨범 B' 앨범 사진을 불러오는 중…")).not.toBeInTheDocument()
   })
+
+  it('supports returning via ← 앨범 목록 button and renaming an album from both card and album view', async () => {
+    let albumList = [
+      { id: 1, name: '여름 여행', description: '', cover_media_id: null, effective_cover_id: null, item_count: 5 },
+    ]
+    vi.spyOn(api, 'listAlbums').mockImplementation(async () => ({ albums: albumList }))
+    const updateSpy = vi.spyOn(api, 'updateAlbum').mockImplementation(async (id, payload) => {
+      albumList = albumList.map((a) => (a.id === id && payload.name ? { ...a, name: payload.name } : a))
+      return { ok: true }
+    })
+    vi.spyOn(api, 'queryMedia').mockResolvedValue({ items: [], total: 0, has_more: false, next_cursor: null })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    expect(await screen.findByText('여름 여행')).toBeInTheDocument()
+
+    // 1) Rename from album card
+    fireEvent.click(screen.getByRole('button', { name: '여름 여행 이름 변경' }))
+    const cardInput = screen.getByLabelText('여름 여행 새 이름')
+    fireEvent.change(cardInput, { target: { value: '2025 제주 여행' } })
+    fireEvent.keyDown(cardInput, { key: 'Enter', keyCode: 13 })
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(1, { name: '2025 제주 여행' }))
+    expect(await screen.findByText('2025 제주 여행')).toBeInTheDocument()
+
+    // 2) Enter album -> rename inside album header bar -> return via ← 앨범 목록
+    fireEvent.click(screen.getByText('2025 제주 여행'))
+    expect(await screen.findByRole('button', { name: '← 앨범 목록' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '현재 앨범 이름 변경' }))
+    const headerInput = screen.getByLabelText('새 앨범 이름 입력')
+    fireEvent.change(headerInput, { target: { value: '제주 최종본' } })
+    fireEvent.click(screen.getByRole('button', { name: '저장' }))
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(1, { name: '제주 최종본' }))
+    expect(await screen.findByText('앨범: 제주 최종본')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '← 앨범 목록' }))
+    expect(await screen.findByText('제주 최종본')).toBeInTheDocument()
+  })
 })

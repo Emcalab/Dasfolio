@@ -495,6 +495,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name, description, media_ids }),
     }),
+  updateAlbum: (
+    albumId: number,
+    payload: { name?: string; description?: string; cover_media_id?: number },
+  ) =>
+    apiFetch<{ ok: boolean }>(`/api/albums/${albumId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
   updateAlbumRule: (
     albumId: number,
     ruleId: number,
