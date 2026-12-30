@@ -1835,20 +1835,16 @@ def create_app(
     @app.get("/api/events", dependencies=[Depends(require_access)])
     async def sse_events(request: Request):
         loop = asyncio.get_running_loop()
-        q = state.broadcaster.subscribe(loop)
         client_host = (request.client.host if request.client else None) or "unknown"
         max_sse_per_host = 3
-        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
         with state._sse_host_lock:
             host_list = state._sse_queues_by_host.setdefault(client_host, [])
+            if len(host_list) >= max_sse_per_host:
+                # HTTP 204 tells browsers' EventSource to stop auto-reconnecting
+                # (prevents reconnect ping-pong storms and HTTP/1.1 6-socket exhaustion).
+                return Response(status_code=204)
+            q = state.broadcaster.subscribe(loop)
             host_list.append((loop, q))
-            while len(host_list) > max_sse_per_host:
-                evicted.append(host_list.pop(0))
-        for old_loop, old_q in evicted:
-            try:
-                old_loop.call_soon_threadsafe(old_q.put_nowait, {"type": "__replaced__"})
-            except RuntimeError:
-                pass
 
         async def event_gen():
             try:

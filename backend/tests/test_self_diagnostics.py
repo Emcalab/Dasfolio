@@ -140,10 +140,10 @@ def test_online_preview_quiesce_fallback_is_no_store_recorded_and_healed_end_to_
         assert ok_im.size == (1280, 960)
 
 
-def test_sse_per_host_cap_evicts_oldest_stream(
+def test_sse_per_host_cap_returns_204_without_ping_pong(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Opening >3 SSE streams from the same host must evict the oldest stream so HTTP/1.1 never deadlocks."""
+    """Opening >3 SSE streams from the same host must return HTTP 204 so EventSource stops reconnecting."""
     import asyncio
 
     cfg_dir = tmp_path / "cfg_sse_cap"
@@ -160,19 +160,11 @@ def test_sse_per_host_cap_evicts_oldest_stream(
                 q = state.broadcaster.subscribe(loop)
                 queues.append(q)
                 host_list.append((loop, q))
-        # Connecting a 4th real SSE client from the same host must evict queues[0] with __replaced__
+        # A 4th SSE client from the same host receives HTTP 204 (no eviction storm, existing 3 untouched)
         with TestClient(app) as client:
-            with client.stream("GET", "/api/events") as resp:
-                assert resp.status_code == 200
-                # Consume first initial event so generator starts
-                first_line = next(resp.iter_lines())
-                assert first_line.startswith("data:")
-            # Flush call_soon_threadsafe callbacks on this event loop before TestClient shutdown
-            await asyncio.sleep(0)
-            evicted_msg = queues[0].get_nowait()
-            assert evicted_msg == {"type": "__replaced__"}
-            assert queues[1].empty()
-            assert queues[2].empty()
+            resp = client.get("/api/events")
+            assert resp.status_code == 204
+            assert all(q.empty() for q in queues)
         for q in queues:
             state.broadcaster.unsubscribe(q)
 

@@ -11,6 +11,7 @@ class MockEventSource {
 
 describe('App Sidebar Actions', () => {
   beforeEach(() => {
+    window.sessionStorage.clear()
     vi.stubGlobal('EventSource', MockEventSource)
     vi.spyOn(api, 'getSettings').mockResolvedValue({
       bootstrap: {

@@ -237,7 +237,24 @@ function formatMediaTypes(value?: string): string {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<NavTab>('dashboard')
+  const [tab, setTab] = useState<NavTab>(() => {
+    try {
+      const raw = window.sessionStorage.getItem('dasfolio_nav_state_v1')
+      if (raw) {
+        const parsed = JSON.parse(raw) as { tab?: string }
+        const valid: NavTab[] = [
+          'dashboard', 'timeline', 'raw', 'people', 'places', 'directories',
+          'explore', 'albums', 'shares', 'audit', 'settings',
+        ]
+        if (parsed.tab && valid.includes(parsed.tab as NavTab)) {
+          return parsed.tab as NavTab
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'dashboard'
+  })
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [settings, setSettings] = useState<SettingsPayload | null>(null)
   const [diagModalReport, setDiagModalReport] = useState<SystemDiagnosticsReport | null>(null)
@@ -260,7 +277,31 @@ export default function App() {
   const [authSessionVersion, setAuthSessionVersion] = useState(0)
   const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
 
-  const [filter, setFilter] = useState<MediaFilter>({ stack_pairs: true })
+  const [filter, setFilter] = useState<MediaFilter>(() => {
+    try {
+      const raw = window.sessionStorage.getItem('dasfolio_nav_state_v1')
+      if (raw) {
+        const parsed = JSON.parse(raw) as { filter?: MediaFilter }
+        if (parsed.filter && typeof parsed.filter === 'object') {
+          return { stack_pairs: true, ...parsed.filter }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { stack_pairs: true }
+  })
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(
+        'dasfolio_nav_state_v1',
+        JSON.stringify({ tab, filter }),
+      )
+    } catch {
+      // ignore storage errors
+    }
+  }, [tab, filter])
   const [searchInput, setSearchInput] = useState('')
   const [stackSimilar, setStackSimilar] = useState(true)
   const [stackState, setStackState] = useState<'idle' | 'pending' | 'ready'>('idle')
