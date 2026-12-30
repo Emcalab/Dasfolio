@@ -684,6 +684,11 @@ export const api = {
       '/api/ai/reid/run',
       { method: 'POST' },
     ),
+  flushReIDNow: () =>
+    apiFetch<{ ok: boolean; reid: import('../../packages/shared/faceQueue').ReIDStatus }>(
+      '/api/ai/reid/flush',
+      { method: 'POST' },
+    ),
 
   semanticSearch: (q: string, limit = 80, stackSimilar = true) =>
     apiFetch<{ items: MediaItem[]; total: number }>(

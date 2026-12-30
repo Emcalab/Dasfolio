@@ -485,6 +485,7 @@ def test_background_registration_shared_progress_and_followup(env, monkeypatch):
 
     events = Mock()
     worker = ResumableAIWorker(env.state.db, env.state.bootstrap, events)
+    worker.reid.set_idle_delay(0.05)
     env.state.ai_worker = worker
     running, release = threading.Event(), threading.Event()
     calls = []
@@ -510,18 +511,26 @@ def test_background_registration_shared_progress_and_followup(env, monkeypatch):
         assert worker.get_status()["reid"]["state"] == "running"
         assert env.desktop.post("/api/ai/faces/label", json=payload).json()["reid"] is None
         assert env.client.post(API + "/faces/label", json=payload).is_success
-        assert not worker.stop_and_wait(0.01)
+        assert not worker.reid.wait(0.01, cancel_queued=False)
         assert len(calls) == 1
     finally:
         release.set()
-    assert worker.stop_and_wait(5)
+    assert worker.reid.wait(5, cancel_queued=False)
     assert calls == [env.state.db, env.state.db]
-    assert env.client.get(status).json() == {"state": "completed", "percent": 100, "revision": 3}
-    events.publish.assert_any_call("reid_status", {"state": "running", "percent": 50, "revision": 1})
+    st = env.client.get(status).json()
+    assert st["state"] == "completed"
+    assert st["percent"] == 100
+    assert st["revision"] == 3
+    assert st["pending_changes"] == 0
+    assert st["auto_run_at"] is None
+    events.publish.assert_any_call(
+        "reid_status",
+        {"state": "running", "percent": 50, "revision": 1, "pending_changes": 0, "auto_run_at": None},
+    )
 
     monkeypatch.setattr("dasfolio.ai_worker.run_high_precision_reid", Mock(side_effect=RuntimeError("failure")))
     assert env.client.post(API + "/faces/label", json=payload).is_success
-    assert worker.stop_and_wait(5)
+    assert worker.reid.wait(5, cancel_queued=False)
     assert env.client.get(status).json()["state"] == "error"
 
 

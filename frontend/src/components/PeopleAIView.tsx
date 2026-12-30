@@ -342,7 +342,10 @@ export function PeopleAIView({
     }
   }, [queued, size, page, aiStatus.state, aiStatus.named_people_count,
     aiStatus.reid?.state === 'completed' ? aiStatus.reid.revision : 0])
-  const matching = aiStatus.reid?.state === 'queued' || aiStatus.reid?.state === 'running'
+  const reidRunning = aiStatus.reid?.state === 'running'
+  const reidQueued = aiStatus.reid?.state === 'queued'
+  const pendingReidChanges = aiStatus.reid?.pending_changes ?? 0
+  const matching = reidRunning
 
   const isRunning =
     aiStatus.state === 'running' ||
@@ -359,6 +362,10 @@ export function PeopleAIView({
 
   function queueFace(id: number, action: string, work: () => Promise<void>) {
     if (labelLock.current) return
+    if (reidRunning) {
+      onNotify('인물 일괄 매칭이 진행 중입니다. 완료 후(약 3~6초) 추가 지정할 수 있습니다.')
+      return
+    }
     faceQueue.enqueue({
       id, action,
       run: async () => {
@@ -402,7 +409,7 @@ export function PeopleAIView({
         add_as_prototype: true,
         background_reid: true,
       })
-      onNotify('대표 얼굴을 등록했습니다. Re-ID는 백그라운드에서 진행됩니다.')
+      onNotify('대표 얼굴을 저장했습니다. (45초 후 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
       setNameInputs((m) => ({ ...m, [faceId]: '' }))
       setLinkPersonIds((m) => ({ ...m, [faceId]: '' }))
     })
@@ -416,7 +423,7 @@ export function PeopleAIView({
     queueFace(faceId, action, async () => {
       await api.reviewFace(faceId, action, expectedPerson)
       onNotify({
-        confirm_as_prototype: '대표 얼굴을 추가했습니다. Re-ID는 백그라운드에서 진행됩니다.',
+        confirm_as_prototype: '대표 얼굴을 추가했습니다. (유휴 시 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)',
         confirm: '인물 태그를 확정했습니다.',
         reject: '매칭을 해제했습니다.',
         ignore: '해당 얼굴을 무시 처리했습니다.',
@@ -424,10 +431,35 @@ export function PeopleAIView({
     })
   }
 
+  async function handleFlushReID() {
+    if (reidRunning || operation === 'reid') return
+    await faceQueue.waitUntilIdle()
+    if (reidQueued) {
+      await runOperation('reid', async () => {
+        await api.flushReIDNow()
+        onNotify('인물 일괄 매칭을 즉시 시작했습니다.')
+        onRefreshAI()
+      })
+      return
+    }
+    await runOperation('reid', async () => {
+      const res = await api.runReID()
+      onNotify(
+        `인물 일괄 매칭 완료 (확정 ${res.reid.auto_confirmed} · 확인 필요 ${res.reid.needs_review})`,
+      )
+      await loadAll()
+      onRefreshAI()
+    })
+  }
+
   async function handleBatchReviewAction(
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
   ) {
     if (selectedReviewIds.size === 0 || batchReviewing) return
+    if (reidRunning) {
+      onNotify('인물 일괄 매칭이 진행 중입니다. 완료 후 다시 시도해 주세요.')
+      return
+    }
     if (labelLock.current || faceQueue.getSnapshot().length) return
     labelLock.current = true
     setOperation(`batch:${action}`)
@@ -582,7 +614,7 @@ export function PeopleAIView({
             return (
               <div className="relative">
                 <input
-                  disabled={pending}
+                  disabled={pending || reidRunning}
                   value={rawInput}
                   onFocus={() => {
                     setFocusedProposalFaceId(fid)
@@ -704,7 +736,7 @@ export function PeopleAIView({
           })()}
           {people.length > 0 && (
             <select
-              disabled={pending}
+              disabled={pending || reidRunning}
               value={linkPersonIds[fid] || ''}
               onChange={(e) => {
                 const nextId = e.target.value
@@ -726,19 +758,22 @@ export function PeopleAIView({
           )}
           <div className="flex gap-1.5">
             <button
-              disabled={pending}
+              disabled={pending || reidRunning}
               aria-busy={job?.action === 'label'}
+              title={reidRunning ? '인물 일괄 매칭이 완료된 후 추가 지정할 수 있습니다.' : undefined}
               onClick={() => handleLabelProposal(prop)}
               className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs font-medium"
             >
               {job?.action === 'label' ? (
                 <><Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> {waiting ? '대기 중' : '처리 중…'}</>
+              ) : reidRunning ? (
+                <><Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> 일괄 매칭 중…</>
               ) : (
                 <><Check className="w-3.5 h-3.5" /> 지정 & Re-ID</>
               )}
             </button>
             <button
-              disabled={pending}
+              disabled={pending || reidRunning}
               onClick={() => queueFace(fid, 'ignore', async () => {
                 const { processed, skipped } = await api.ignoreFaceProposal(prop.face_ids)
                 onNotify(`유사 얼굴 ${processed}건 무시 완료` +
@@ -829,18 +864,19 @@ export function PeopleAIView({
           )}
           <button
             disabled={labeling || matching || !aiReadiness.face.ready || aiReadiness.any_busy}
-            onClick={() => runOperation('reid', async () => {
-              const res = await api.runReID()
-              onNotify(
-                `Re-ID 재매칭 완료 (확정 ${res.reid.auto_confirmed} · 확인 필요 ${res.reid.needs_review})`,
-              )
-              await loadAll()
-              onRefreshAI()
-            })}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-35 disabled:cursor-not-allowed text-[#E5E5EA] text-xs transition"
+            onClick={() => void handleFlushReID()}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg disabled:opacity-35 disabled:cursor-not-allowed text-xs font-medium transition ${
+              reidQueued
+                ? 'bg-[#FF9F0A]/20 hover:bg-[#FF9F0A]/30 border border-[#FF9F0A]/45 text-[#FFD60A]'
+                : 'bg-white/[0.07] hover:bg-white/[0.12] text-[#E5E5EA]'
+            }`}
           >
-            <RefreshCw className={operation === 'reid' ? 'w-3.5 h-3.5 animate-spin' : 'w-3.5 h-3.5'} />
-            {operation === 'reid' ? '재매칭 중…' : 'Re-ID 재매칭'}
+            <RefreshCw className={operation === 'reid' || reidRunning ? 'w-3.5 h-3.5 animate-spin' : 'w-3.5 h-3.5'} />
+            {operation === 'reid' || reidRunning
+              ? '일괄 매칭 중…'
+              : reidQueued && pendingReidChanges > 0
+                ? `인물 일괄 매칭 (${pendingReidChanges}건)`
+                : '인물 일괄 매칭'}
           </button>
 
           {!aiReadiness.all_ready && (
@@ -877,7 +913,7 @@ export function PeopleAIView({
         </div>
       </header>
 
-      <ReIDProgress status={aiStatus.reid} />
+      <ReIDProgress status={aiStatus.reid} onRunNow={() => void handleFlushReID()} busy={operation === 'reid'} />
       {/* Live Progress Strip */}
       {isRunning && (
         <div className="rounded-xl border border-white/[0.08] bg-[#1B1B1F] p-3.5 space-y-2 text-xs">
@@ -1016,9 +1052,9 @@ export function PeopleAIView({
                     ))}
                   </select>
                   <button
-                    disabled={labeling}
+                    disabled={labeling || reidRunning}
                     onClick={() => runOperation('merge', handleMerge)}
-                    className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium"
+                    className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[#F5F5F7] font-medium disabled:opacity-45"
                   >
                     {operation === 'merge' ? '병합 중…' : '병합'}
                   </button>
@@ -1123,7 +1159,7 @@ export function PeopleAIView({
                     <button
                       type="button"
                       aria-pressed={Boolean(p.is_group)}
-                      disabled={labeling || editingPersonId === p.id}
+                      disabled={labeling || reidRunning || editingPersonId === p.id}
                       onClick={() => togglePersonGroup(p)}
                       title={
                         p.is_group
@@ -1144,7 +1180,7 @@ export function PeopleAIView({
                       그룹
                     </button>
                     <button
-                      disabled={labeling}
+                      disabled={labeling || reidRunning}
                       onClick={() => {
                         if (editingPersonId === p.id) return setEditingPersonId(null)
                         setOriginalName(p.name)
@@ -1174,8 +1210,8 @@ export function PeopleAIView({
                           onNotify(e instanceof Error ? e.message : '인물 삭제 실패')
                         }
                       }}
-                      className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#FF453A]"
-                      disabled={labeling || editingPersonId === p.id}
+                      className="p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#FF453A] disabled:opacity-45"
+                      disabled={labeling || reidRunning || editingPersonId === p.id}
                       title="삭제"
                     >
                       <Trash2 className="w-3.5 h-3.5" />

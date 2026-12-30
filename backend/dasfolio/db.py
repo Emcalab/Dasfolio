@@ -405,9 +405,23 @@ class Database:
             self.query_cache.clear()
 
     def start_background(self, state):
-        self.face_directory.start()
+        self.face_directory.start(state)
         self.photo_stacks.start(state)
         self.album_sync.start(state)
+
+    def checkpoint_wal_passive(self) -> tuple[int, int, int] | None:
+        """Run a non-blocking PASSIVE WAL checkpoint to keep -wal size bounded after bulk writes."""
+        try:
+            conn = self._connect(readonly=False)
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                if row is not None:
+                    return (int(row[0]), int(row[1]), int(row[2]))
+                return None
+            finally:
+                conn.close()
+        except Exception:
+            return None
 
     def stop_background(self):
         albums = self.album_sync.stop()

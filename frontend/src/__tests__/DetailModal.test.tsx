@@ -188,8 +188,8 @@ it('clarifies global Re-ID progress banner when active and hides it once complet
     />,
   )
 
-  expect(await screen.findByText('전체 라이브러리 Re-ID 진행 중 · 15%')).toBeInTheDocument()
-  expect(screen.getByText(/이 사진 개별 상태가 아니라 전체 인물 자동 매칭 진행률/)).toBeInTheDocument()
+  expect(await screen.findByText('인물 일괄 매칭 진행 중 · 15%')).toBeInTheDocument()
+  expect(screen.getByText(/매칭이 끝날 때까지 추가 얼굴 지정이 잠시 잠깁니다/)).toBeInTheDocument()
 
   rerender(
     <DetailModal
@@ -204,7 +204,7 @@ it('clarifies global Re-ID progress banner when active and hides it once complet
     />,
   )
 
-  expect(screen.queryByText(/전체 라이브러리 Re-ID/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/인물 일괄 매칭 진행 중/)).not.toBeInTheDocument()
   vi.restoreAllMocks()
 })
 
