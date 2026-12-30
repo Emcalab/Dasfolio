@@ -30,7 +30,7 @@ export interface StoredAppPrefs {
 }
 
 export const DEFAULT_APP_PREFS: StoredAppPrefs = {
-  biometricLockEnabled: true,
+  biometricLockEnabled: false,
   strictBiometricOnly: false,
   themePreference: 'dark',
   gridColumns: 3,

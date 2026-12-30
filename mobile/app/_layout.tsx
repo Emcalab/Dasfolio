@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { AppState, AppStateStatus, Pressable, StyleSheet, Text, View } from 'react-native'
+import { Alert, AppState, AppStateStatus, Pressable, StyleSheet, Text, View } from 'react-native'
 import { Stack, useRouter, useSegments } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
@@ -72,7 +72,20 @@ function BiometricLockOverlay() {
         </Pressable>
         <Pressable
           onPress={() => {
-            void signOut()
+            Alert.alert(
+              '기기 연결을 해제할까요?',
+              '연결을 해제하면 Mac 소유자에게 다시 초대 QR 또는 일회용 코드를 받아 재연결해야 합니다.',
+              [
+                { text: '취소', style: 'cancel' },
+                {
+                  text: '연결 해제',
+                  style: 'destructive',
+                  onPress: () => {
+                    void signOut()
+                  },
+                },
+              ],
+            )
           }}
           style={{ marginTop: 12, paddingVertical: 8, paddingHorizontal: 14 }}
         >
