@@ -12,6 +12,7 @@ import { ThemeProvider, useTheme } from '@/theme/ThemeProvider'
 import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { authenticateDeviceOwner, getBiometricCapability } from '@/security/biometricGate'
+import { PermissionNoticeModal } from '@/components/PermissionNoticeModal'
 import { RADII, SPACING } from '@/theme/tokens'
 
 const queryClient = new QueryClient({
@@ -244,6 +245,7 @@ function RootNavigator() {
           <Lock size={28} color={colors.textMuted} />
         </View>
       ) : null}
+      <PermissionNoticeModal />
     </View>
   )
 }
