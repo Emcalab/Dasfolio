@@ -107,4 +107,27 @@ describe('subscribeSharedEvents', () => {
     sub2.close()
     expect(FakeEventSource.instances[1].closed).toBe(true)
   })
+
+  it('retries with backoff when EventSource closes terminally (e.g. HTTP 204)', () => {
+    vi.stubGlobal('EventSource', FakeEventSource)
+    vi.stubGlobal('BroadcastChannel', undefined)
+    vi.useFakeTimers()
+    try {
+      const sub = subscribeSharedEvents('/api/events', { onMessage: vi.fn() })
+      expect(FakeEventSource.instances).toHaveLength(1)
+
+      // Simulate browser setting readyState = CLOSED (2) after HTTP 204
+      ;(FakeEventSource.instances[0] as unknown as { readyState: number }).readyState = 2
+      FakeEventSource.instances[0].onerror?.()
+      expect(FakeEventSource.instances[0].closed).toBe(true)
+
+      // Controlled backoff reopens after 15s
+      vi.advanceTimersByTime(15_000)
+      expect(FakeEventSource.instances).toHaveLength(2)
+
+      sub.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

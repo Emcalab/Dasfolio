@@ -213,7 +213,7 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     private var bundleVersionStamp: String {
-        let shortVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.1"
+        let shortVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.2.0"
         let buildVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
         let lockHash = (Bundle.main.object(forInfoDictionaryKey: "DasfolioLockHash") as? String) ?? "nolock"
         return "\(shortVer)-\(buildVer)-\(lockHash)"

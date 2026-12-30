@@ -61,14 +61,16 @@ Purpose-built archival workflows rarely found in standard photo managers or NAS 
 4. **High-Precision Local Face Re-ID, Group (Multi-Person) Mode & Undo History**
    - Minimizes false positives via face quality gating, multi-prototype matching, second-best margin checks, and same-photo mutual exclusion. Borderline matches are routed to a dedicated **Needs Review** queue for one-click confirmation.
    - Toggle **Group (Multi-Person) Mode** on cohort/club labels so multiple distinct people under one label match purely against the closest prototype (zero centroid dilution) and allow multi-face matching inside the same group photo.
-   - Sort registered people by **Most Photos** or **Name (Korean ㄱㄴㄷ → ABC)**, and reverse any accidental face label, ignore, or rename in one click from the **Action History** tab with automatic background Re-ID recalculation.
+   - Sort registered people by **Most Photos** or **Name (Korean ㄱㄴㄷ → ABC)**, label proposals rapidly with **live face autocomplete (`↑`/`↓`/`Enter`)** and a non-jumping stable list, monitor live background Re-ID progress right in the bottom status bar, and reverse any accidental face label, ignore, or rename in one click from the **Action History** tab.
 5. **Zero-Port Expiring Public Link Share (BYOC Cloudflare R2 + SQLite DO)**
    - Connect your own Cloudflare private R2 bucket and Workers (free tier) to share expiring web galleries (24h–30d) and QR codes without opening a single port on your Mac.
    - Supports **original quality & EXIF preservation** (local folder paths never exposed), 6–16 char PIN protection (rate-limited with 15-attempt permanent lockout), instant revocation, and automatic 15-minute Cron GC deletion down to `0 B`.
-6. **Real-Time Self-Diagnostic & User-Confirmed Zero-Downtime Recovery**
-   - Continuously monitors storage quiesce locks, online preview-to-thumb fallbacks, SQLite latency/WAL size, and background worker liveness.
-   - When an anomaly occurs, Dasfolio explicitly reports **which feature and which file** were affected and asks for confirmation before running non-destructive recovery — with an optional **"Automatically recover next time without asking"** preference.
-7. **100%–500% Lightbox Zoom & Pan, Year/Month Timeline Scrubber & Keyboard Culling**
+6. **Real-Time Self-Diagnostic, Multi-Tab SSE Stability & One-Click Full DB Backup/Restore**
+   - Continuously monitors storage quiesce locks, online preview-to-thumb fallbacks, SQLite latency/WAL size (`256 MB` threshold), and background worker liveness, reporting **which feature and which file** were affected before running non-destructive recovery (with an opt-in automatic recovery preference).
+   - Shares a **single SSE connection across all browser tabs** via Web Locks + BroadcastChannel to prevent HTTP/1.1 6-socket exhaustion.
+   - Export a verified online `.db` snapshot to any folder and restore your entire archive (albums, tags, people, settings) directly from a `.db` file even on a fresh Mac install.
+7. **4-Way Album Sorting, Manual Best-Shot Cover, Regex Album Search & 100%–500% Lightbox**
+   - Sort albums 4 ways (Name, Most Photos, Recently Updated, Newest Photo), rename inline, **pin/clear manual album cover (Dashboard Best Shot)**, and filter large album lists in a wide 2-column picker with live **Regex (`.*`) search**.
    - Inspect focus on high-res RAWs and photos with wheel/pinch/double-click/`Z` zoom and drag panning, jump across decades via the right-edge **Year/Month Timeline Scrubber**, and cull rapidly with keyboard shortcuts (`F`, `1–5`, `P`/`X`, `O` for Finder).
 
 ---

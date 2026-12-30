@@ -36,11 +36,16 @@ class SelfDiagnosticMonitor:
 
     INCIDENT_TTL_SEC = 300.0
 
+    ACTIVE_MAINTENANCE_REASONS = frozenset({"restore", "db_switch", "shutdown", "delete_storage"})
+    INTENTIONAL_QUIESCE_REASONS = frozenset({"safe_eject"})
+    WAL_HEAL_COOLDOWN_SEC = 300.0
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._incidents: dict[str, DiagnosticIncident] = {}
         self._last_heal_at: str | None = None
         self._last_heal_summary: str | None = None
+        self._wal_heal_cooldown_until: float = 0.0
 
     def record_incident(
         self,
@@ -105,26 +110,47 @@ class SelfDiagnosticMonitor:
         # 1. StorageOperationCoordinator stuck quiesce check
         coord_snap = state.storage_coord.snapshot()
         quiesce_all = bool(coord_snap.get("quiesce_all"))
+        quiesce_reason = str(coord_snap.get("quiesce_reason") or "unspecified")
+        quiesce_age_sec = coord_snap.get("quiesce_age_sec")
         quiesced_storages = list(coord_snap.get("quiesced_storages") or [])
         quiesced_volumes = list(coord_snap.get("quiesced_volumes") or [])
+        reasons_by_storage = dict(coord_snap.get("quiesce_reasons_by_storage") or {})
+        reasons_by_volume = dict(coord_snap.get("quiesce_reasons_by_volume") or {})
 
-        if quiesce_all:
-            seen_codes.add("storage_quiesce_all")
-            issues.append(
-                {
-                    "code": "storage_quiesce_all",
-                    "severity": "critical",
-                    "feature": "저장소 읽기 · 프리뷰 · 동영상",
-                    "target": "StorageOperationCoordinator (전체 저장소)",
-                    "detail": "저장소 전체가 종료 대기(quiesce) 상태로 잠겨 고해상도 프리뷰와 원본 읽기가 차단되고 있습니다.",
-                    "heal_action": "resume_storage",
-                    "requires_restart": False,
-                    "count": 1,
-                    "detected_at": _utcnow_iso(),
-                }
-            )
-        elif quiesced_storages or quiesced_volumes:
-            # Check if any quiesced storage is actually still online (stale lock)
+        in_active_maintenance = quiesce_all and quiesce_reason in self.ACTIVE_MAINTENANCE_REASONS
+        in_intentional_eject = quiesce_all and quiesce_reason in self.INTENTIONAL_QUIESCE_REASONS
+
+        if quiesce_all and not in_active_maintenance and not in_intentional_eject:
+            # Do not report an in-progress prepare_shutdown as a fault during its initial 3s grace window
+            if quiesce_reason != "prepare_shutdown" or quiesce_age_sec is None or float(quiesce_age_sec) >= 3.0:
+                seen_codes.add("storage_quiesce_all")
+                issues.append(
+                    {
+                        "code": "storage_quiesce_all",
+                        "severity": "critical",
+                        "feature": "저장소 읽기 · 프리뷰 · 동영상",
+                        "target": "StorageOperationCoordinator (전체 저장소)",
+                        "detail": "저장소 전체가 종료 대기(quiesce) 상태로 잠겨 고해상도 프리뷰와 원본 읽기가 차단되고 있습니다.",
+                        "heal_action": "resume_storage",
+                        "requires_restart": False,
+                        "count": 1,
+                        "detected_at": _utcnow_iso(),
+                    }
+                )
+        elif not in_active_maintenance and (quiesced_storages or quiesced_volumes):
+            # Ignore intentional safe_eject or active delete_storage locks; flag only stale/unspecified locks
+            stale_storage_ids = {
+                sid
+                for sid in quiesced_storages
+                if reasons_by_storage.get(sid, "unspecified")
+                not in (self.ACTIVE_MAINTENANCE_REASONS | self.INTENTIONAL_QUIESCE_REASONS)
+            }
+            stale_volumes = {
+                vu
+                for vu in quiesced_volumes
+                if reasons_by_volume.get(vu, "unspecified")
+                not in (self.ACTIVE_MAINTENANCE_REASONS | self.INTENTIONAL_QUIESCE_REASONS)
+            }
             try:
                 with state.db.read() as conn:
                     online_locked = [
@@ -132,8 +158,8 @@ class SelfDiagnosticMonitor:
                         for r in conn.execute(
                             "SELECT id, name, volume_uuid, status FROM storages WHERE status = 'online'"
                         ).fetchall()
-                        if int(r["id"]) in quiesced_storages
-                        or (r["volume_uuid"] and str(r["volume_uuid"]) in quiesced_volumes)
+                        if int(r["id"]) in stale_storage_ids
+                        or (r["volume_uuid"] and str(r["volume_uuid"]) in stale_volumes)
                     ]
             except Exception:
                 online_locked = []
@@ -184,7 +210,7 @@ class SelfDiagnosticMonitor:
             wal_path = Path(str(state.db.db_path) + "-wal")
             if wal_path.exists():
                 wal_bytes = wal_path.stat().st_size
-            if wal_bytes > 256 * 1024 * 1024:
+            if wal_bytes > 256 * 1024 * 1024 and time.monotonic() >= self._wal_heal_cooldown_until:
                 issues.append(
                     {
                         "code": "sqlite_wal_bloated",
@@ -290,6 +316,18 @@ class SelfDiagnosticMonitor:
 
     def run_self_heal(self, state: Any, action: str = "all") -> dict[str, Any]:
         """Execute safe, non-destructive recovery actions and return refreshed diagnostics."""
+        coord_snap = state.storage_coord.snapshot()
+        quiesce_all = bool(coord_snap.get("quiesce_all"))
+        quiesce_reason = str(coord_snap.get("quiesce_reason") or "unspecified")
+        if quiesce_all and quiesce_reason in self.ACTIVE_MAINTENANCE_REASONS:
+            _, report = self.collect_issues(state)
+            return {
+                "ok": True,
+                "healed_actions": [],
+                "summary": "DB 복원·전환 또는 종료 작업이 진행 중이라 자동 복구를 보류했습니다.",
+                "diagnostics": report,
+            }
+
         healed: list[str] = []
         issues_before, _ = self.collect_issues(state)
         needed_actions = (
@@ -299,23 +337,50 @@ class SelfDiagnosticMonitor:
         )
 
         if "resume_storage" in needed_actions or action == "resume_storage":
-            state.cancel_shutdown_watchdog()
-            state.storage_coord.resume()
-            self.clear_incidents({"preview_quiesce_fallback", "video_quiesce_blocked"})
-            healed.append("저장소 읽기 잠금 해제 (프리뷰·동영상 정상화)")
+            if quiesce_all and quiesce_reason in self.INTENTIONAL_QUIESCE_REASONS and action == "all":
+                healed.append("DAS 안전 분리 상태 유지 (자동 해제 생략)")
+            else:
+                if hasattr(state, "recover_from_aborted_shutdown"):
+                    state.recover_from_aborted_shutdown()
+                else:
+                    state.cancel_shutdown_watchdog()
+                    if hasattr(state, "broadcaster") and hasattr(state.broadcaster, "reopen"):
+                        state.broadcaster.reopen()
+                    state.storage_coord.resume()
+                    state.db.start_background(state)
+                    if hasattr(state, "mobile_backup"):
+                        state.mobile_backup.start()
+                self.clear_incidents({"preview_quiesce_fallback", "video_quiesce_blocked"})
+                healed.append("저장소 읽기 잠금 해제 및 백그라운드 서비스 정상화")
 
         if "restart_background_workers" in needed_actions or action == "restart_background_workers":
             state.db.start_background(state)
+            if hasattr(state, "broadcaster") and hasattr(state.broadcaster, "reopen"):
+                state.broadcaster.reopen()
+            if hasattr(state, "mobile_backup"):
+                state.mobile_backup.start()
             self.clear_incidents({"background_worker_stopped"})
             healed.append("백그라운드 인물·사진 묶음 스레드 재시작")
 
         if "checkpoint_wal" in needed_actions or action == "checkpoint_wal":
             try:
                 with state.db.write() as conn:
-                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                self.clear_incidents({"sqlite_wal_bloated"})
-                healed.append("SQLite WAL 체크포인트 정리")
+                    row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                busy = int(row[0]) if row is not None else 0
+                wal_path = Path(str(state.db.db_path) + "-wal")
+                post_wal = wal_path.stat().st_size if wal_path.exists() else 0
+                if busy == 0 and post_wal <= 256 * 1024 * 1024:
+                    self.clear_incidents({"sqlite_wal_bloated"})
+                    healed.append("SQLite WAL 체크포인트 정리 완료")
+                else:
+                    with self._lock:
+                        self._wal_heal_cooldown_until = time.monotonic() + self.WAL_HEAL_COOLDOWN_SEC
+                    healed.append(
+                        f"SQLite WAL 체크포인트 일부 보류 (활성 읽기 작업 존재 · 잔여 {post_wal / (1024 * 1024):.0f} MB)"
+                    )
             except Exception as exc:
+                with self._lock:
+                    self._wal_heal_cooldown_until = time.monotonic() + self.WAL_HEAL_COOLDOWN_SEC
                 healed.append(f"SQLite WAL 체크포인트 실패: {exc}")
 
         # Always clear resolved transient incidents if action == 'all' and no hard lock remains

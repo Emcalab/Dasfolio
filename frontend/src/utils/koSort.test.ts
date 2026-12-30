@@ -17,4 +17,10 @@ describe('compareKoreanNames', () => {
       '2026 제주',
     ])
   })
+
+  it('normalizes macOS NFD decomposed Hangul into the Korean-first group', () => {
+    const nfdKorean = '유럽'.normalize('NFD')
+    const sorted = ['Apple', '2025', nfdKorean].sort(compareKoreanNames)
+    expect(sorted[0]).toBe(nfdKorean)
+  })
 })

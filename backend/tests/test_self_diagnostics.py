@@ -169,3 +169,44 @@ def test_sse_per_host_cap_returns_204_without_ping_pong(
             state.broadcaster.unsubscribe(q)
 
     asyncio.run(_run())
+
+
+def test_diagnostics_respects_maintenance_and_restores_full_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Maintenance/safe-eject locks must not be cleared by auto-heal; aborted shutdown recovery must reopen SSE & mobile backup."""
+    cfg_dir = tmp_path / "cfg_maint"
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+    app = create_app(enable_mount_watcher=False)
+    state = app.state.dasfolio
+
+    with TestClient(app) as client:
+        # 1) Active restore maintenance must NOT be flagged or cleared by self-heal
+        state.storage_coord.quiesce_and_wait(timeout=1.0, reason="restore")
+        diag = client.get("/api/system/diagnostics").json()
+        assert not any(i["code"] == "storage_quiesce_all" for i in diag["issues"])
+        heal = client.post("/api/system/self-heal?action=all").json()
+        assert state.storage_coord.is_quiescing() is True
+        assert "보류" in heal["summary"]
+        state.storage_coord.resume()
+
+        # 2) Intentional safe_eject must NOT be flagged as a critical fault
+        state.storage_coord.quiesce_and_wait(timeout=1.0, reason="safe_eject")
+        diag_eject = client.get("/api/system/diagnostics").json()
+        assert not any(i["code"] == "storage_quiesce_all" for i in diag_eject["issues"])
+        state.storage_coord.resume()
+
+        # 3) Aborted prepare-shutdown -> recovery restores broadcaster + mobile_backup + storage_coord
+        r_shut = client.post(
+            "/api/system/prepare-shutdown",
+            headers={"X-Dasfolio-Instance-Id": state.instance_id},
+        )
+        assert r_shut.status_code == 200
+        assert state.broadcaster.is_closed is True
+        assert state.storage_coord.is_quiescing() is True
+
+        state.recover_from_aborted_shutdown()
+        assert state.broadcaster.is_closed is False
+        assert state.storage_coord.is_quiescing() is False
+        assert state.mobile_backup._worker_thread is not None
+        assert state.mobile_backup._worker_thread.is_alive() is True

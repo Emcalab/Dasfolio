@@ -1,7 +1,7 @@
 const koNameCollator = new Intl.Collator('ko-KR', { sensitivity: 'base', numeric: true })
 
 function getSortGroup(name: string): number {
-  const ch = name.trim().charAt(0)
+  const ch = name.normalize('NFC').trim().charAt(0)
   if (!ch) return 3
   if (/[\uAC00-\uD7A3\u3131-\u318E]/.test(ch)) return 0 // 한글 (ㄱㄴㄷ)
   if (/[A-Za-z]/.test(ch)) return 1 // 영문 (ABC)

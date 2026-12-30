@@ -170,20 +170,29 @@ class AppState:
             mobile_backup=self.mobile_backup,
         )
 
+    def recover_from_aborted_shutdown(self) -> None:
+        """Restore complete service lifecycle (storage, SSE broadcaster, DB workers, mobile backup)."""
+        self.cancel_shutdown_watchdog()
+        self.broadcaster.reopen()
+        self.storage_coord.resume()
+        self.db.start_background(self)
+        self.mobile_backup.start()
+        self.diagnostics.clear_incidents(
+            {"preview_quiesce_fallback", "video_quiesce_blocked", "background_worker_stopped"}
+        )
+
     def schedule_shutdown_watchdog(self, delay_sec: float = 20.0) -> None:
-        """Auto-resume storage & background workers if SIGTERM never arrived after prepare-shutdown."""
+        """Auto-resume storage, SSE, mobile backup & background workers if SIGTERM never arrived."""
         with self._shutdown_watchdog_lock:
             if self._shutdown_watchdog is not None:
                 self._shutdown_watchdog.cancel()
 
             def _recover() -> None:
                 logger.warning(
-                    "prepare-shutdown watchdog fired after %.1fs without SIGTERM — resuming storage & workers",
+                    "prepare-shutdown watchdog fired after %.1fs without SIGTERM — restoring full service lifecycle",
                     delay_sec,
                 )
-                self.storage_coord.resume()
-                self.db.start_background(self)
-                self.diagnostics.clear_incidents({"preview_quiesce_fallback", "video_quiesce_blocked"})
+                self.recover_from_aborted_shutdown()
 
             t = threading.Timer(delay_sec, _recover)
             t.daemon = True
@@ -203,7 +212,7 @@ class AppState:
         idx_res = self.indexer.request_safe_eject(wait_timeout=10.0)
         if not idx_res.get("quiesced", False):
             raise RuntimeError("인덱서 작업이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
-        if not self.storage_coord.quiesce_and_wait(timeout=8.0):
+        if not self.storage_coord.quiesce_and_wait(timeout=8.0, reason="db_switch"):
             self.storage_coord.resume()
             raise RuntimeError("모바일 미디어 스트림이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.")
         if not self.db.stop_background():
@@ -537,7 +546,7 @@ def create_app(
             state._background_started = False
             state.mobile_backup.stop()
             state.db.stop_background()
-            state.storage_coord.quiesce_and_wait(timeout=3.0)
+            state.storage_coord.quiesce_and_wait(timeout=3.0, reason="shutdown")
             state.broadcaster.close_all()
             if enable_mount_watcher:
                 state.mount_watcher.stop()
@@ -1193,14 +1202,47 @@ def create_app(
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             clean_name = f"dasfolio_{stamp}.db"
 
-        target = dest_dir / clean_name
-        tmp_path = dest_dir / f".{clean_name}.export_tmp"
+        target = (dest_dir / clean_name).resolve()
+        active_db = Path(state.bootstrap.db_path).expanduser().resolve()
+        reserved_db_paths = {
+            active_db,
+            Path(f"{active_db}-wal"),
+            Path(f"{active_db}-shm"),
+            Path(f"{active_db}-journal"),
+        }
+        if target in reserved_db_paths or target.parent != dest_dir:
+            raise HTTPException(
+                status_code=400,
+                detail="현재 실행 중인 데이터베이스 파일 위치에는 직접 내보낼 수 없습니다. 다른 폴더나 파일명을 선택해 주세요.",
+            )
+        if target.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"이미 같은 이름의 파일이 존재합니다: {clean_name}. 다른 파일명을 입력해 주세요.",
+            )
 
         def _do_export() -> int:
+            import tempfile
+
+            fd, tmp_str = tempfile.mkstemp(prefix=f".{clean_name}.", suffix=".export_tmp", dir=str(dest_dir))
+            os.close(fd)
+            tmp_path = Path(tmp_str)
             try:
                 state.db.backup_to(tmp_path)
                 Database.validate_backup_file(tmp_path)
-                os.replace(tmp_path, target)
+                try:
+                    os.link(tmp_path, target)
+                except FileExistsError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"이미 같은 이름의 파일이 생성되었습니다: {clean_name}",
+                    ) from exc
+                finally:
+                    if tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
                 return target.stat().st_size
             except Exception:
                 if tmp_path.exists():
@@ -1249,7 +1291,7 @@ def create_app(
                 status_code=409,
                 detail="인덱서 작업이 완전히 종료되지 않아 복원을 보류했습니다.",
             )
-        if not state.storage_coord.quiesce_and_wait(timeout=8.0):
+        if not state.storage_coord.quiesce_and_wait(timeout=8.0, reason="restore"):
             state.storage_coord.resume()
             raise HTTPException(
                 status_code=409,
@@ -1288,17 +1330,23 @@ def create_app(
                 except OSError:
                     pass
             # C4 automatic rollback if new DB failed to initialize after swap
-            if replaced and backed_up and rollback_bak.exists():
-                try:
-                    shutil.copy2(rollback_bak, dest)
-                    state.db = Database(dest)
-                except Exception:
-                    pass
+            rollback_note = "원본 DB 유지"
+            if replaced:
+                if backed_up and rollback_bak.exists():
+                    try:
+                        shutil.copy2(rollback_bak, dest)
+                        state.db = Database(dest)
+                        rollback_note = "원본 자동 복구됨"
+                    except Exception as rb_exc:
+                        logger.exception("Restore rollback failed")
+                        rollback_note = f"원본 자동 복구 실패({rb_exc}) — 백업 파일({rollback_bak.name})을 확인해 주세요"
+                else:
+                    rollback_note = "사전 백업이 없어 자동 복구하지 못했습니다"
             state.mobile_backup.update_db(state.db)
             state.storage_coord.resume()
             state.db.start_background(state)
             state.mobile_backup.start()
-            raise HTTPException(status_code=500, detail=f"DB 복원 중 오류(원본 자동 복구됨): {exc}") from exc
+            raise HTTPException(status_code=500, detail=f"DB 복원 중 오류({rollback_note}): {exc}") from exc
 
         state.db = new_db
         state.indexer.update_dependencies(state.db, state.bootstrap)
@@ -1529,7 +1577,7 @@ def create_app(
             if st_row and st_row["volume_uuid"]:
                 vol_uuid = str(st_row["volume_uuid"])
         state.storage_coord.quiesce_and_wait(
-            storage_id=storage_id, volume_uuid=vol_uuid, timeout=5.0
+            storage_id=storage_id, volume_uuid=vol_uuid, timeout=5.0, reason="delete_storage"
         )
         try:
             with state.db.write() as conn:
@@ -1652,6 +1700,7 @@ def create_app(
             storage_id=target_storage_id,
             volume_uuid=target_vol_uuid,
             timeout=8.0,
+            reason="safe_eject",
         )
         idx_status = state.indexer.request_safe_eject(wait_timeout=12.0)
         quiesced = bool(idx_status.get("quiesced"))
@@ -1804,7 +1853,7 @@ def create_app(
                     status_code=409,
                     detail="다른 앱 인스턴스의 종료 요청이므로 이 서버는 종료 대기 상태로 전환하지 않습니다.",
                 )
-        mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0)
+        mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0, reason="prepare_shutdown")
         state.mobile_backup.stop()
         stacks_stopped = state.db.stop_background()
         closed_streams = state.broadcaster.close_all()

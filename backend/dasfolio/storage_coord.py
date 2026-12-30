@@ -91,8 +91,12 @@ class StorageOperationCoordinator:
         self._next_id = 1
         self._active: dict[int, _ActiveOp] = {}
         self._quiesce_all = False
+        self._quiesce_reason: str | None = None
+        self._quiesce_since_mono: float | None = None
         self._quiesced_storages: set[int] = set()
         self._quiesced_volumes: set[str] = set()
+        self._quiesce_reasons_by_storage: dict[int, str] = {}
+        self._quiesce_reasons_by_volume: dict[str, str] = {}
         self._preview_stripes: list[threading.Lock] = [threading.Lock() for _ in range(128)]
 
     def get_preview_lock(self, media_id: int) -> threading.Lock:
@@ -113,10 +117,19 @@ class StorageOperationCoordinator:
     def snapshot(self) -> dict[str, object]:
         """Return a thread-safe diagnostic snapshot of quiesce locks and active operations."""
         with self._lock:
+            age_sec = (
+                round(max(0.0, time.monotonic() - self._quiesce_since_mono), 2)
+                if self._quiesce_all and self._quiesce_since_mono is not None
+                else None
+            )
             return {
                 "quiesce_all": self._quiesce_all,
+                "quiesce_reason": self._quiesce_reason,
+                "quiesce_age_sec": age_sec,
                 "quiesced_storages": sorted(self._quiesced_storages),
                 "quiesced_volumes": sorted(self._quiesced_volumes),
+                "quiesce_reasons_by_storage": dict(self._quiesce_reasons_by_storage),
+                "quiesce_reasons_by_volume": dict(self._quiesce_reasons_by_volume),
                 "active_ops": len(self._active),
             }
 
@@ -205,18 +218,24 @@ class StorageOperationCoordinator:
         timeout: float = 8.0,
         *,
         volume_uuid: str | None = None,
+        reason: str = "unspecified",
     ) -> bool:
         """Block new operations on storage/volume, signal active ones to stop, and wait until drained."""
         deadline = time.monotonic() + max(0.1, timeout)
         norm_vol = (volume_uuid or "").strip() or None
+        clean_reason = (reason or "unspecified").strip() or "unspecified"
         with self._cond:
             if storage_id is None and norm_vol is None:
                 self._quiesce_all = True
+                self._quiesce_reason = clean_reason
+                self._quiesce_since_mono = time.monotonic()
             else:
                 if storage_id is not None:
                     self._quiesced_storages.add(storage_id)
+                    self._quiesce_reasons_by_storage[storage_id] = clean_reason
                 if norm_vol is not None:
                     self._quiesced_volumes.add(norm_vol)
+                    self._quiesce_reasons_by_volume[norm_vol] = clean_reason
 
             def _matches(op: _ActiveOp) -> bool:
                 if storage_id is None and norm_vol is None:
@@ -246,10 +265,16 @@ class StorageOperationCoordinator:
         with self._lock:
             if storage_id is None and norm_vol is None:
                 self._quiesce_all = False
+                self._quiesce_reason = None
+                self._quiesce_since_mono = None
                 self._quiesced_storages.clear()
                 self._quiesced_volumes.clear()
+                self._quiesce_reasons_by_storage.clear()
+                self._quiesce_reasons_by_volume.clear()
             else:
                 if storage_id is not None:
                     self._quiesced_storages.discard(storage_id)
+                    self._quiesce_reasons_by_storage.pop(storage_id, None)
                 if norm_vol is not None:
                     self._quiesced_volumes.discard(norm_vol)
+                    self._quiesce_reasons_by_volume.pop(norm_vol, None)

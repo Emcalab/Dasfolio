@@ -126,3 +126,36 @@ def test_export_backup_browse_db_files_and_fresh_install_restore_e2e(
 
         media = client_b.get("/api/media").json()["items"]
         assert len(media) == 2
+
+
+def test_export_backup_rejects_active_db_and_existing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Export must refuse overwriting the live DB or an existing file."""
+    cfg_dir = tmp_path / "cfg_guard"
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+    app = create_app(enable_mount_watcher=False)
+    state = app.state.dasfolio
+
+    with TestClient(app) as client:
+        active_db = Path(state.bootstrap.db_path).resolve()
+        # 1) Reject targeting the live database file directly
+        r_live = client.post(
+            "/api/settings/backup/export",
+            json={"dest_dir": str(active_db.parent), "filename": active_db.name},
+        )
+        assert r_live.status_code == 400
+
+        # 2) Reject overwriting an already-existing export file
+        out_dir = tmp_path / "exports"
+        out_dir.mkdir()
+        r_first = client.post(
+            "/api/settings/backup/export",
+            json={"dest_dir": str(out_dir), "filename": "snapshot.db"},
+        )
+        assert r_first.status_code == 200
+        r_dup = client.post(
+            "/api/settings/backup/export",
+            json={"dest_dir": str(out_dir), "filename": "snapshot.db"},
+        )
+        assert r_dup.status_code == 409

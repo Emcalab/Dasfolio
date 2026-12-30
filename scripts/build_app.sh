@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_BUNDLE="$ROOT_DIR/dist/Dasfolio.app"
 CONTENTS="$APP_BUNDLE/Contents"
-VERSION="${DASFOLIO_VERSION:-0.1.1}"
+VERSION="${DASFOLIO_VERSION:-0.2.0}"
 DEV_MODE=false
 
 for arg in "$@"; do
