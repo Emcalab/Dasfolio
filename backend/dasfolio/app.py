@@ -337,6 +337,7 @@ class MediaUpdateReq(BaseModel):
     rating: int | None = Field(default=None, ge=0, le=5)
     pick_flag: Literal["none", "pick", "reject"] | None = None
     hidden: bool | None = None
+    exclude_from_cover: bool | None = None
 
 
 class BatchMediaReq(BaseModel):
@@ -345,6 +346,7 @@ class BatchMediaReq(BaseModel):
     rating: int | None = Field(default=None, ge=0, le=5)
     pick_flag: Literal["none", "pick", "reject"] | None = None
     hidden: bool | None = None
+    exclude_from_cover: bool | None = None
     add_tags: list[str] = Field(default_factory=list)
     remove_tag_ids: list[int] = Field(default_factory=list)
     add_album_id: int | None = None
@@ -2549,6 +2551,9 @@ def create_app(
         if req.hidden is not None:
             updates.append("hidden = ?")
             params.append(1 if req.hidden else 0)
+        if req.exclude_from_cover is not None:
+            updates.append("exclude_from_cover = ?")
+            params.append(1 if req.exclude_from_cover else 0)
         if not updates:
             return {"ok": True}
         updates.append("updated_at = ?")
@@ -2556,6 +2561,11 @@ def create_app(
         params.append(media_id)
         with state.db.write() as conn:
             conn.execute(f"UPDATE media_items SET {', '.join(updates)} WHERE id = ?", params)
+            if req.exclude_from_cover is True:
+                conn.execute(
+                    "UPDATE albums SET cover_media_id = NULL WHERE cover_media_id = ?",
+                    (media_id,),
+                )
         return {"ok": True}
 
     @app.post("/api/media/batch", dependencies=[Depends(require_access)])
@@ -2579,6 +2589,9 @@ def create_app(
             if req.hidden is not None:
                 updates.append("hidden = ?")
                 params.append(1 if req.hidden else 0)
+            if req.exclude_from_cover is not None:
+                updates.append("exclude_from_cover = ?")
+                params.append(1 if req.exclude_from_cover else 0)
             if updates:
                 updates.append("updated_at = ?")
                 params.append(now)
@@ -2586,6 +2599,11 @@ def create_app(
                     f"UPDATE media_items SET {', '.join(updates)} WHERE id IN ({ph})",
                     (*params, *req.media_ids),
                 )
+                if req.exclude_from_cover is True:
+                    conn.execute(
+                        f"UPDATE albums SET cover_media_id = NULL WHERE cover_media_id IN ({ph})",
+                        (*req.media_ids,),
+                    )
 
             for tag_name in req.add_tags:
                 if not tag_name.strip():
@@ -3131,6 +3149,7 @@ def create_app(
                                WHERE ai2.album_id = a.id
                                  AND m.is_missing = 0
                                  AND m.hidden = 0
+                                 AND COALESCE(m.exclude_from_cover, 0) = 0
                                ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
                                         COALESCE(m.captured_at, m.created_at) DESC,
                                         m.id DESC
@@ -3352,6 +3371,11 @@ def create_app(
                 cur = conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
                 if cur.rowcount == 0:
                     raise HTTPException(status_code=404, detail="앨범을 찾을 수 없습니다.")
+                if not req.clear_cover and req.cover_media_id is not None:
+                    conn.execute(
+                        "UPDATE media_items SET exclude_from_cover = 0 WHERE id = ? AND exclude_from_cover = 1",
+                        (req.cover_media_id,),
+                    )
         return {"ok": True}
 
     @app.delete("/api/albums/{album_id}", dependencies=[Depends(require_access)])

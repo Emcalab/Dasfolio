@@ -158,6 +158,7 @@ export interface MediaItem {
   rating: number
   pick_flag: 'none' | 'pick' | 'reject'
   hidden: number
+  exclude_from_cover?: number
   thumb_url: string
   preview_url: string
   original_url: string

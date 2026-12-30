@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Compass,
   Download,
+  EyeOff,
   Film,
   Flag,
   Folder,
@@ -1475,6 +1476,26 @@ export default function App() {
       )
     } catch (e) {
       notify(e instanceof Error ? e.message : '앨범 대표 사진 지정에 실패했습니다.')
+    }
+  }
+
+  async function handleToggleExcludeFromCover(mediaId: number, currentlyExcluded: boolean) {
+    try {
+      const next = !currentlyExcluded
+      await api.patchMedia(mediaId, { exclude_from_cover: next })
+      setItems((prev) =>
+        prev.map((m) => (m.id === mediaId ? { ...m, exclude_from_cover: next ? 1 : 0 } : m)),
+      )
+      const res = await api.listAlbums()
+      setAlbums(res.albums)
+      loadMetaState()
+      notify(
+        next
+          ? '이 사진을 대시보드·앨범 대표사진 후보에서 제외했습니다.'
+          : '이 사진의 대표사진 제외 설정을 해제했습니다.',
+      )
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '대표사진 제외 설정 변경에 실패했습니다.')
     }
   }
 
@@ -3528,41 +3549,71 @@ export default function App() {
                                     {item.pick_flag === 'reject' && (
                                       <span className="text-[#FF6961] font-semibold">제외</span>
                                     )}
+                                    {Boolean(item.exclude_from_cover) && (
+                                      <span className="text-[#FF9F0A] font-semibold">대표제외</span>
+                                    )}
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-1 shrink-0">
                                   {filter.album_id != null && (() => {
                                     const currentAlb = albums.find((a) => a.id === filter.album_id)
                                     const isPinnedCover = currentAlb?.cover_media_id === item.id
+                                    const isExcludedCover = Boolean(item.exclude_from_cover)
                                     return (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          void handleSetAlbumCover(
-                                            filter.album_id!,
-                                            isPinnedCover ? null : item.id,
-                                          )
-                                        }}
-                                        aria-label={
-                                          isPinnedCover
-                                            ? `${item.filename} 앨범 대표 사진 해제`
-                                            : `${item.filename} 앨범 대표 사진 지정`
-                                        }
-                                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
-                                          isPinnedCover
-                                            ? 'bg-[#FFD60A] hover:bg-[#FFE047] text-black'
-                                            : 'bg-black/65 hover:bg-[#FFD60A]/90 text-white hover:text-black'
-                                        }`}
-                                        title={
-                                          isPinnedCover
-                                            ? '클릭하여 대표 사진 지정 해제 (자동 베스트샷으로 복원)'
-                                            : '이 사진을 앨범 대표 사진(대시보드 베스트샷)으로 지정'
-                                        }
-                                      >
-                                        <Star className={`w-2.5 h-2.5 ${isPinnedCover ? 'fill-black' : ''}`} />
-                                        대표
-                                      </button>
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            void handleSetAlbumCover(
+                                              filter.album_id!,
+                                              isPinnedCover ? null : item.id,
+                                            )
+                                          }}
+                                          aria-label={
+                                            isPinnedCover
+                                              ? `${item.filename} 앨범 대표 사진 해제`
+                                              : `${item.filename} 앨범 대표 사진 지정`
+                                          }
+                                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
+                                            isPinnedCover
+                                              ? 'bg-[#FFD60A] hover:bg-[#FFE047] text-black'
+                                              : 'bg-black/65 hover:bg-[#FFD60A]/90 text-white hover:text-black'
+                                          }`}
+                                          title={
+                                            isPinnedCover
+                                              ? '클릭하여 대표 사진 지정 해제 (자동 베스트샷으로 복원)'
+                                              : '이 사진을 앨범 대표 사진(대시보드 베스트샷)으로 지정'
+                                          }
+                                        >
+                                          <Star className={`w-2.5 h-2.5 ${isPinnedCover ? 'fill-black' : ''}`} />
+                                          대표
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            void handleToggleExcludeFromCover(item.id, isExcludedCover)
+                                          }}
+                                          aria-label={
+                                            isExcludedCover
+                                              ? `${item.filename} 대표사진 제외 해제`
+                                              : `${item.filename} 대표사진 제외`
+                                          }
+                                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
+                                            isExcludedCover
+                                              ? 'bg-[#FF9F0A] hover:bg-[#FFB340] text-black'
+                                              : 'bg-black/65 hover:bg-[#FF9F0A]/90 text-white hover:text-black'
+                                          }`}
+                                          title={
+                                            isExcludedCover
+                                              ? '대표사진 제외됨 — 클릭하여 해제'
+                                              : '이 사진을 대시보드·앨범 대표사진으로 사용하지 않기'
+                                          }
+                                        >
+                                          <EyeOff className="w-2.5 h-2.5" />
+                                        </button>
+                                      </>
                                     )
                                   })()}
                                   {filter.album_id != null && (
@@ -4459,6 +4510,15 @@ export default function App() {
             title="선별/제외 표시 해제"
           >
             표시 해제
+          </button>
+          <button
+            type="button"
+            onClick={() => runBatch({ exclude_from_cover: true })}
+            className="px-2 py-1 rounded-md bg-[#FF9F0A]/15 hover:bg-[#FF9F0A]/25 text-[#FF9F0A] inline-flex items-center gap-1"
+            title="선택한 사진을 대시보드·앨범 대표사진 자동 선정에서 제외합니다 (사진은 그대로 유지)"
+          >
+            <EyeOff className="w-3 h-3" />
+            대표 제외
           </button>
 
           <div className="flex items-center gap-0.5">

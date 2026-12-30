@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS media_items (
     pick_flag TEXT NOT NULL DEFAULT 'none',
     aesthetic_score REAL,
     hidden INTEGER NOT NULL DEFAULT 0,
+    exclude_from_cover INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(storage_id, rel_path)
@@ -434,6 +435,10 @@ class Database:
                 media_cols = {r["name"] for r in conn.execute("PRAGMA table_info(media_items)")}
                 if "aesthetic_score" not in media_cols:
                     conn.execute("ALTER TABLE media_items ADD COLUMN aesthetic_score REAL")
+                if "exclude_from_cover" not in media_cols:
+                    conn.execute(
+                        "ALTER TABLE media_items ADD COLUMN exclude_from_cover INTEGER NOT NULL DEFAULT 0"
+                    )
                 people_cols = {r["name"] for r in conn.execute("PRAGMA table_info(people)")}
                 if "is_group" not in people_cols:
                     conn.execute("ALTER TABLE people ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0")

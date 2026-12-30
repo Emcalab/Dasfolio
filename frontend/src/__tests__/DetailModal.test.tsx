@@ -207,3 +207,30 @@ it('clarifies global Re-ID progress banner when active and hides it once complet
   expect(screen.queryByText(/전체 라이브러리 Re-ID/)).not.toBeInTheDocument()
   vi.restoreAllMocks()
 })
+
+it('toggles exclude_from_cover right from DetailModal curate controls', async () => {
+  vi.spyOn(api, 'getPhotoStack').mockResolvedValue([])
+  vi.spyOn(api, 'getMediaDetail')
+    .mockResolvedValueOnce({ ...AI_GEO_MEDIA, exclude_from_cover: 0, faces: [] })
+    .mockResolvedValueOnce({ ...AI_GEO_MEDIA, exclude_from_cover: 1, faces: [] })
+  const patchSpy = vi.spyOn(api, 'patchMedia').mockResolvedValue({ ok: true })
+  const notify = vi.fn()
+
+  render(
+    <DetailModal
+      mediaId={77}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={vi.fn()}
+      onNotify={notify}
+      isLocalClient
+    />,
+  )
+
+  const btn = await screen.findByText('대표사진에 사용 안 함')
+  fireEvent.click(btn)
+  await waitFor(() => expect(patchSpy).toHaveBeenCalledWith(77, { exclude_from_cover: true }))
+  expect(await screen.findByText('대표사진 제외됨 (해제하려면 클릭)')).toBeInTheDocument()
+  vi.restoreAllMocks()
+})

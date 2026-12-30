@@ -49,7 +49,8 @@ VALID_MEDIA_TYPES = ("photo", "raw", "video")
 # with sharp faces, place context, and standard aspect ratios over screenshots,
 # rejects, tiny images, or videos.
 BEST_SHOT_SCORE_SQL = """(
-    (CASE WHEN m.favorite = 1 THEN 100 ELSE 0 END)
+    (CASE WHEN COALESCE(m.exclude_from_cover, 0) = 1 THEN -10000 ELSE 0 END)
+    + (CASE WHEN m.favorite = 1 THEN 100 ELSE 0 END)
     + (CASE WHEN m.pick_flag = 'pick' THEN 60 WHEN m.pick_flag = 'reject' THEN -150 ELSE 0 END)
     + (COALESCE(m.rating, 0) * 15)
     + (COALESCE(m.aesthetic_score, 0.0) * 1.5)
@@ -98,6 +99,7 @@ def select_dashboard_featured_rows(
                 (
                     SELECT m.id FROM media_items m
                     WHERE m.id = a.cover_media_id AND {visible_where}
+                      AND COALESCE(m.exclude_from_cover, 0) = 0
                     LIMIT 1
                 ),
                 (
@@ -105,6 +107,7 @@ def select_dashboard_featured_rows(
                     FROM album_items ai
                     JOIN media_items m ON m.id = ai.media_id
                     WHERE ai.album_id = a.id AND {visible_where}
+                      AND COALESCE(m.exclude_from_cover, 0) = 0
                     ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
                              {order_fallback_sql},
                              m.id DESC
@@ -153,6 +156,7 @@ def select_dashboard_featured_rows(
             SELECT m.*
             FROM media_items m
             WHERE {visible_where}
+              AND COALESCE(m.exclude_from_cover, 0) = 0
               AND NOT (m.media_type = 'raw' AND m.pair_group_id IS NOT NULL)
               {exclude_sql}
             ORDER BY {BEST_SHOT_SCORE_SQL} DESC,

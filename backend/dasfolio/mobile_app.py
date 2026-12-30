@@ -1328,6 +1328,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                     FROM album_items ai2
                     JOIN media_items m2 ON m2.id=ai2.media_id
                     WHERE ai2.album_id=a.id AND m2.is_missing=0 AND m2.hidden=0
+                      AND COALESCE(m2.exclude_from_cover, 0)=0
                       AND m2.index_stage='geocoded' AND m2.index_error IS NULL
                     ORDER BY {BEST_SHOT_SCORE_SQL.replace('m.', 'm2.')} DESC,
                              COALESCE(m2.captured_at, m2.created_at) DESC,
