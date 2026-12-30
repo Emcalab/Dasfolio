@@ -91,7 +91,7 @@ export interface BackupUiPolicyInput {
   }
   progress: {
     running: boolean
-    mode: 'backup' | 'badge_only' | null
+    mode: 'backup' | 'badge_only' | 'selected_backup' | null
     phaseLabel: string
     scannedAssets: number
     totalAssets: number | null
@@ -109,6 +109,20 @@ export function deriveBackupUiSummary(input: BackupUiPolicyInput): BackupUiSumma
   const { prefs, permission, isWifi, targets, counts, progress } = input
 
   if (!prefs.enabled) {
+    if (progress.running && progress.mode === 'selected_backup') {
+      return {
+        code: 'backing_up',
+        label: '선택 사진 백업 중',
+        detail:
+          progress.phaseLabel ||
+          `${
+            progress.totalAssets != null && progress.totalAssets > 0
+              ? `${progress.scannedAssets.toLocaleString()} / ${progress.totalAssets.toLocaleString()}건`
+              : `처리 ${progress.scannedAssets.toLocaleString()}건`
+          } · 업로드 ${progress.uploadedThisRun.toLocaleString()}건 · 중복 건너뜀 ${progress.skippedThisRun.toLocaleString()}건`,
+        tone: 'info',
+      }
+    }
     if (progress.running && progress.mode === 'badge_only') {
       return {
         code: 'backing_up',
@@ -221,7 +235,12 @@ export function deriveBackupUiSummary(input: BackupUiPolicyInput): BackupUiSumma
   if (progress.running) {
     return {
       code: 'backing_up',
-      label: progress.mode === 'badge_only' ? '배지 확인 중' : '백업 진행 중',
+      label:
+        progress.mode === 'badge_only'
+          ? '배지 확인 중'
+          : progress.mode === 'selected_backup'
+            ? '선택 사진 백업 중'
+            : '백업 진행 중',
       detail:
         progress.phaseLabel ||
         `${
