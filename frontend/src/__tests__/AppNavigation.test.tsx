@@ -917,4 +917,33 @@ describe('App Sidebar Actions', () => {
       ),
     )
   })
+
+  it('ignores IME composing Enter and blocks concurrent double-Enter when creating an album', async () => {
+    let resolveCreate!: (val: { id: number }) => void
+    const createSpy = vi.spyOn(api, 'createAlbum').mockImplementation(
+      () =>
+        new Promise<{ id: number }>((resolve) => {
+          resolveCreate = resolve
+        }),
+    )
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+
+    const input = await screen.findByPlaceholderText('새 앨범 이름')
+    fireEvent.change(input, { target: { value: '가족 여행' } })
+
+    // 1) Korean IME composing Enter (keyCode 229 / isComposing) must NOT trigger creation
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229, isComposing: true })
+    expect(createSpy).not.toHaveBeenCalled()
+
+    // 2) Two rapid real Enter presses while the first request is still in-flight -> only ONE call
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(createSpy).toHaveBeenCalledWith('가족 여행', '')
+
+    resolveCreate({ id: 42 })
+    await waitFor(() => expect(input).toHaveValue(''))
+  })
 })

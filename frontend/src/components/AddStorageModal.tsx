@@ -221,7 +221,7 @@ export function AddStorageModal({ open, onClose, onAdded, onNotify }: Props) {
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
+                  onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === 'Enter' && handleSubmit()}
                   placeholder={isBatchMode ? '비워두면 각 폴더명 자동 사용' : '예: 메인 PhotoDAS 16TB'}
                   className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
                 />

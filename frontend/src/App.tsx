@@ -36,6 +36,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, formatBytes, formatDuration } from './api'
+import { isImeComposing } from './utils/keyboard'
 import { AddStorageModal } from './components/AddStorageModal'
 import { AIInstallProgressModal } from './components/AIInstallProgressModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
@@ -320,6 +321,7 @@ export default function App() {
   const [modalAlbumName, setModalAlbumName] = useState('')
   const [modalAlbumDesc, setModalAlbumDesc] = useState('')
   const [creatingAlbum, setCreatingAlbum] = useState(false)
+  const creatingAlbumRef = useRef(false)
   const [albumFormError, setAlbumFormError] = useState<string | null>(null)
   const [showSaveAlbumModal, setShowSaveAlbumModal] = useState(false)
   const [saveAlbumSource, setSaveAlbumSource] = useState<'filter' | 'selection'>('filter')
@@ -371,12 +373,14 @@ export default function App() {
   }, [showCreateAlbumModal, showSaveAlbumModal])
   const [saveTargetAlbumId, setSaveTargetAlbumId] = useState<string>('')
   const [savingToAlbum, setSavingToAlbum] = useState(false)
+  const savingToAlbumRef = useRef(false)
   const [saveAlbumError, setSaveAlbumError] = useState<string | null>(null)
   const [folderSelectionClearKey, setFolderSelectionClearKey] = useState(0)
   const [folderPicked, setFolderPicked] = useState<PickedFolderMap>({})
   const [folderCollapsedKeys, setFolderCollapsedKeys] = useState<Set<string>>(new Set())
   const [quickTargetAlbumId, setQuickTargetAlbumId] = useState<string>('')
   const [quickAppendingFolders, setQuickAppendingFolders] = useState(false)
+  const quickAppendingFoldersRef = useRef(false)
   const folderScrollTopRef = useRef<number>(0)
   const restoreFolderScrollRef = useRef<boolean>(false)
   const [lastAppendAlbumId, setLastAppendAlbumId] = useState<string>('')
@@ -1140,6 +1144,7 @@ export default function App() {
   }
 
   async function handleConfirmSaveToAlbum() {
+    if (savingToAlbumRef.current) return
     if (saveAlbumMode === 'create' && !saveAlbumName.trim()) {
       setSaveAlbumError('새 앨범 이름을 입력해 주세요.')
       return
@@ -1152,6 +1157,7 @@ export default function App() {
       setSaveAlbumError('선택한 사진이 없습니다.')
       return
     }
+    savingToAlbumRef.current = true
     setSavingToAlbum(true)
     setSaveAlbumError(null)
     try {
@@ -1195,6 +1201,7 @@ export default function App() {
       setSaveAlbumError(msg)
       notify(msg)
     } finally {
+      savingToAlbumRef.current = false
       setSavingToAlbum(false)
     }
   }
@@ -1204,7 +1211,8 @@ export default function App() {
     folders: { storage_id: number; dir_path: string }[],
     clearSelection = false,
   ) {
-    if (!folders.length) return
+    if (!folders.length || quickAppendingFoldersRef.current) return
+    quickAppendingFoldersRef.current = true
     setQuickAppendingFolders(true)
     try {
       const res = await api.saveToAlbumFromFilter({
@@ -1230,6 +1238,7 @@ export default function App() {
     } catch (e) {
       notify(e instanceof Error ? e.message : '앨범 누적 추가 실패')
     } finally {
+      quickAppendingFoldersRef.current = false
       setQuickAppendingFolders(false)
     }
   }
@@ -1265,11 +1274,13 @@ export default function App() {
   }
 
   async function handleCreateAlbum(albumName: string, description = '') {
+    if (creatingAlbumRef.current) return false
     const clean = albumName.trim()
     if (!clean) {
       setAlbumFormError('앨범 이름을 입력해 주세요.')
       return false
     }
+    creatingAlbumRef.current = true
     setCreatingAlbum(true)
     setAlbumFormError(null)
     try {
@@ -1292,6 +1303,7 @@ export default function App() {
       notify(msg)
       return false
     } finally {
+      creatingAlbumRef.current = false
       setCreatingAlbum(false)
     }
   }
@@ -3732,6 +3744,7 @@ export default function App() {
                     value={newAlbumName}
                     onChange={(e) => setNewAlbumName(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isImeComposing(e)) return
                       if (e.key === 'Enter' && newAlbumName.trim()) {
                         handleCreateAlbum(newAlbumName)
                       }
@@ -4084,6 +4097,7 @@ export default function App() {
               value={batchTagInput}
               onChange={(e) => setBatchTagInput(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return
                 if (e.key === 'Enter' && batchTagInput.trim()) {
                   runBatch({ add_tags: [batchTagInput.trim()] })
                   setBatchTagInput('')
@@ -4212,6 +4226,7 @@ export default function App() {
                     if (smartFilterError) setSmartFilterError(null)
                   }}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return
                     if (e.key === 'Enter') handleConfirmSmartFilter()
                     else if (e.key === 'Escape') setShowSmartFilterModal(false)
                   }}
@@ -4350,6 +4365,7 @@ export default function App() {
                         if (saveAlbumError) setSaveAlbumError(null)
                       }}
                       onKeyDown={(e) => {
+                        if (isImeComposing(e)) return
                         if (e.key === 'Enter') handleConfirmSaveToAlbum()
                         else if (e.key === 'Escape') setShowSaveAlbumModal(false)
                       }}
@@ -4390,6 +4406,7 @@ export default function App() {
                       value={saveAlbumDesc}
                       onChange={(e) => setSaveAlbumDesc(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isImeComposing(e)) return
                         if (e.key === 'Enter') handleConfirmSaveToAlbum()
                       }}
                       placeholder="간단한 메모나 설명"
@@ -4506,11 +4523,43 @@ export default function App() {
                     setAlbumFormError(null)
                   }}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return
                     if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc)
                   }}
                   placeholder="예: 2025 오키나와 여행"
                   className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
                 />
+                {(() => {
+                  const dup = modalAlbumName.trim()
+                    ? albums.find(
+                        (a) =>
+                          a.name.trim().toLowerCase() === modalAlbumName.trim().toLowerCase(),
+                      )
+                    : undefined
+                  if (!dup) return null
+                  return (
+                    <div className="rounded-lg bg-[#FF9F0A]/12 border border-[#FF9F0A]/35 px-3 py-2 text-[11px] text-[#FFD60A] space-y-1.5">
+                      <div>
+                        이미 <strong>‘{dup.name}’</strong> 앨범({dup.item_count.toLocaleString()}장)이 있습니다.
+                      </div>
+                      {tab === 'directories' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickTargetAlbumId(String(dup.id))
+                            setLastAppendAlbumId(String(dup.id))
+                            setShowCreateAlbumModal(false)
+                            setModalAlbumName('')
+                            setModalAlbumDesc('')
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-[#0A84FF] hover:bg-[#0071E3] text-white font-medium text-[11px]"
+                        >
+                          기존 ‘{dup.name}’ 앨범 선택하기
+                        </button>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
               <div className="space-y-1.5">
                 <label className="text-[#98989D] font-medium block">설명 (선택)</label>
@@ -4518,6 +4567,7 @@ export default function App() {
                   value={modalAlbumDesc}
                   onChange={(e) => setModalAlbumDesc(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return
                     if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc)
                   }}
                   placeholder="간단한 메모나 설명"

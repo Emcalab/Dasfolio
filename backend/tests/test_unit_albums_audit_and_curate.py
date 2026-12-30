@@ -346,3 +346,55 @@ def test_album_save_selection_priority_and_latest_captured_at(
         albums = {a["id"]: a for a in client.get("/api/albums").json()["albums"]}
         assert albums[sel_data["album_id"]]["latest_captured_at"] == "2017-08-06T03:09:58+00:00"
         assert albums[alb2_id]["latest_captured_at"] == "2025-03-10T12:00:00+00:00"
+
+
+def test_album_create_deduplicates_rapid_duplicate_burst(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rapid double-submit / IME double-Enter bursts must not create twin 0-item albums."""
+    import time
+
+    cfg_dir = tmp_path / "cfg_album_dedup"
+    das_dir = tmp_path / "das_dedup"
+    das_dir.mkdir(parents=True)
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+    Image.new("RGB", (320, 240), (120, 140, 160)).save(das_dir / "IMG_001.jpg", format="JPEG")
+
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        st_res = client.post(
+            "/api/storages",
+            json={"name": "DedupDAS", "root_abs_path": str(das_dir), "start_scan_now": False},
+        )
+        assert st_res.status_code == 200
+        client.post("/api/indexer/start", json={"job_type": "incremental"})
+        for _ in range(80):
+            if client.get("/api/indexer/status").json()["state"] in ("completed", "idle"):
+                break
+            time.sleep(0.05)
+        mids = [m["id"] for m in client.get("/api/media").json()["items"]]
+        assert len(mids) == 1
+
+        # 1) Rapid duplicate POST /api/albums with same Korean name -> single album row
+        r1 = client.post("/api/albums", json={"name": "가족 스냅", "description": ""})
+        r2 = client.post("/api/albums", json={"name": "가족 스냅 ", "description": ""})
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.json()["id"] == r2.json()["id"]
+
+        # 2) Rapid duplicate POST /api/albums/save-from-filter mode="create" -> single album row
+        sf1 = client.post(
+            "/api/albums/save-from-filter",
+            json={"mode": "create", "name": "겨울 여행", "media_ids": [mids[0]]},
+        )
+        sf2 = client.post(
+            "/api/albums/save-from-filter",
+            json={"mode": "create", "name": "겨울 여행", "media_ids": [mids[0]]},
+        )
+        assert sf1.status_code == 200 and sf2.status_code == 200
+        assert sf1.json()["album_id"] == sf2.json()["album_id"]
+
+        albums = client.get("/api/albums").json()["albums"]
+        assert len([a for a in albums if a["name"] == "가족 스냅"]) == 1
+        assert len([a for a in albums if a["name"] == "겨울 여행"]) == 1
+        winter = next(a for a in albums if a["name"] == "겨울 여행")
+        assert winter["item_count"] == 1

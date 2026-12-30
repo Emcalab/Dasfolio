@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -3007,15 +3008,41 @@ def create_app(
                 raise HTTPException(404, "연동 조건을 찾을 수 없습니다.")
         return {"ok": True}
 
+    def _find_recent_duplicate_album(
+        conn, clean_name: str, now_dt: datetime, window_seconds: int = 5
+    ) -> int | None:
+        """Prevent IME double-Enter / double-click bursts from creating twin albums."""
+        cutoff = (now_dt - timedelta(seconds=window_seconds)).isoformat()
+        row = conn.execute(
+            """
+            SELECT id FROM albums
+            WHERE LOWER(TRIM(name)) = LOWER(?)
+              AND created_at >= ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (clean_name, cutoff),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
     @app.post("/api/albums", dependencies=[Depends(require_access)])
     def create_album(req: AlbumCreateReq) -> dict[str, Any]:
-        now = utcnow_iso()
+        clean_name = req.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="새 앨범 이름을 입력해 주세요.")
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         with state.db.write() as conn:
-            cur = conn.execute(
-                "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (req.name.strip(), req.description.strip(), now, now),
-            )
-            aid = int(cur.lastrowid)
+            existing_id = _find_recent_duplicate_album(conn, clean_name, now_dt)
+            if existing_id is not None:
+                aid = existing_id
+                conn.execute("UPDATE albums SET updated_at = ? WHERE id = ?", (now, aid))
+            else:
+                cur = conn.execute(
+                    "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (clean_name, req.description.strip(), now, now),
+                )
+                aid = int(cur.lastrowid)
             if req.media_ids:
                 conn.executemany(
                     "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
@@ -3026,17 +3053,23 @@ def create_app(
     @app.post("/api/albums/save-from-filter", dependencies=[Depends(require_access)])
     def save_to_album_from_filter(req: AlbumSaveFromFilterReq) -> dict[str, Any]:
         """Create a new album or append to an existing album using either explicit media_ids or all photos matching a filter."""
-        now = utcnow_iso()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         with state.db.write() as conn:
             if req.mode == "create":
                 clean_name = (req.name or "").strip()
                 if not clean_name:
                     raise HTTPException(status_code=400, detail="새 앨범 이름을 입력해 주세요.")
-                cur = conn.execute(
-                    "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                    (clean_name, req.description.strip(), now, now),
-                )
-                aid = int(cur.lastrowid)
+                existing_id = _find_recent_duplicate_album(conn, clean_name, now_dt)
+                if existing_id is not None:
+                    aid = existing_id
+                    conn.execute("UPDATE albums SET updated_at = ? WHERE id = ?", (now, aid))
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                        (clean_name, req.description.strip(), now, now),
+                    )
+                    aid = int(cur.lastrowid)
                 album_name = clean_name
             else:
                 if req.album_id is None:

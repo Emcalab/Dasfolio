@@ -907,7 +907,7 @@ export function DetailModal({
                 <input
                   value={newTag}
                   onChange={(e) => setNewTag(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && addTag()}
+                  onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === 'Enter' && addTag()}
                   placeholder="태그 추가..."
                   className="flex-1 rounded-lg bg-[#111113] border border-white/[0.1] px-2.5 py-1.5 text-xs text-white placeholder:text-[#636366]"
                 />

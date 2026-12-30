@@ -1143,14 +1143,14 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
             <input
               value={newRuleKeyword}
               onChange={(e) => setNewRuleKeyword(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleAddFolderRule()}
+              onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === 'Enter' && handleAddFolderRule()}
               placeholder="폴더명 키워드 (예: 스냅사진)"
               className="sm:col-span-4 rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-[#F5F5F7] placeholder:text-[#636366]"
             />
             <input
               value={newRuleTagName}
               onChange={(e) => setNewRuleTagName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleAddFolderRule()}
+              onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === 'Enter' && handleAddFolderRule()}
               placeholder="부여할 태그명 (비우면 키워드와 동일)"
               className="sm:col-span-4 rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-[#F5F5F7] placeholder:text-[#636366]"
             />
