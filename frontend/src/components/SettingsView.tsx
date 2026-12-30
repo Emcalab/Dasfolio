@@ -7,6 +7,7 @@ import { useConfirmDialog } from './ConfirmDialog'
 import { DirPickerModal } from './DirPickerModal'
 import { MobileConnectSettings } from './MobileConnectSettings'
 import { PublicShareSettings } from './PublicShareSettings'
+import { SelfDiagnosticSettings } from './SelfDiagnosticSettings'
 
 type RuntimeSettings = SettingsPayload['runtime']
 
@@ -1521,6 +1522,12 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
       <PublicShareSettings
         isLocalClient={settings.is_local_client}
         onNotify={onNotify}
+      />
+
+      <SelfDiagnosticSettings
+        isLocalClient={settings.is_local_client}
+        onNotify={onNotify}
+        onAutoHealChanged={() => onReloadAll()}
       />
 
       {hasUnsavedRuntimeChanges && (

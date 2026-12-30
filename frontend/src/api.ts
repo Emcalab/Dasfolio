@@ -26,6 +26,7 @@ import type {
   SettingsPayload,
   SmartCategory,
   StorageItem,
+  SystemDiagnosticsReport,
 } from './types'
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -119,6 +120,29 @@ export function formatEta(sec: number | null | undefined): string {
 }
 
 export const api = {
+  getHealth: () =>
+    apiFetch<{
+      status: string
+      version: string
+      pid?: number
+      instance_id?: string
+      degraded?: boolean
+      issues_count?: number
+      auth_mode: 'none' | 'owner_token'
+      indexer_state: string
+    }>('/api/health'),
+  getSystemDiagnostics: () => apiFetch<SystemDiagnosticsReport>('/api/system/diagnostics'),
+  runSystemSelfHeal: (action = 'all', enableAutoHeal?: boolean) => {
+    const params = new URLSearchParams({ action })
+    if (enableAutoHeal !== undefined) params.set('enable_auto_heal', String(enableAutoHeal))
+    return apiFetch<{
+      ok: boolean
+      healed_actions: string[]
+      summary: string
+      auto_self_heal: boolean
+      diagnostics: SystemDiagnosticsReport
+    }>(`/api/system/self-heal?${params.toString()}`, { method: 'POST' })
+  },
   getAuthStatus: () =>
     apiFetch<{ auth_mode: 'none' | 'owner_token'; authenticated: boolean; password_configured: boolean }>(
       '/api/auth/status',

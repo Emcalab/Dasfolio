@@ -198,6 +198,8 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         return nil
     }
 
+    private var backendInstanceId: String = UUID().uuidString
+
     private var managedRuntimeDir: URL {
         appSupportDir.appendingPathComponent("runtime", isDirectory: true)
     }
@@ -710,6 +712,8 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
         env["DASFOLIO_FRONTEND_DIST"] = frontendDist
+        backendInstanceId = UUID().uuidString
+        env["DASFOLIO_INSTANCE_ID"] = backendInstanceId
         if let pyPath = extraPythonPath {
             if let existing = env["PYTHONPATH"], !existing.isEmpty {
                 env["PYTHONPATH"] = "\(pyPath):\(existing)"
@@ -752,6 +756,7 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if let url = URL(string: "\(baseURLString())/api/system/prepare-shutdown") {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
+            req.setValue(backendInstanceId, forHTTPHeaderField: "X-Dasfolio-Instance-Id")
             req.timeoutInterval = 12.0
             URLSession.shared.dataTask(with: req) { data, response, _ in
                 if let http = response as? HTTPURLResponse, http.statusCode == 200,

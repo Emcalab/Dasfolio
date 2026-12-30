@@ -110,6 +110,16 @@ class StorageOperationCoordinator:
                 return True
             return False
 
+    def snapshot(self) -> dict[str, object]:
+        """Return a thread-safe diagnostic snapshot of quiesce locks and active operations."""
+        with self._lock:
+            return {
+                "quiesce_all": self._quiesce_all,
+                "quiesced_storages": sorted(self._quiesced_storages),
+                "quiesced_volumes": sorted(self._quiesced_volumes),
+                "active_ops": len(self._active),
+            }
+
     @contextmanager
     def track_operation(
         self,

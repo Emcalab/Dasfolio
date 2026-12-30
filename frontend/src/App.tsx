@@ -41,6 +41,7 @@ import { AIInstallProgressModal } from './components/AIInstallProgressModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
 import { FolderTreeView, type PickedFolderMap } from './components/FolderTreeView'
 import { PublicShareModal } from './components/PublicShareModal'
+import { SelfDiagnosticModal } from './components/SelfDiagnosticModal'
 import { TimelineDateScrubber } from './components/TimelineDateScrubber'
 import { buildJumpCursor, type ScrubberStop, type TimelineBucket } from './utils/timelineScrubber'
 import type { PeopleSnapshot } from './components/PeopleAIView'
@@ -127,6 +128,7 @@ import type {
   SettingsPayload,
   SmartCategory,
   StorageItem,
+  SystemDiagnosticsReport,
 } from './types'
 
 const INITIAL_STATUS: IndexerStatus = {
@@ -233,6 +235,10 @@ export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [settings, setSettings] = useState<SettingsPayload | null>(null)
+  const [diagModalReport, setDiagModalReport] = useState<SystemDiagnosticsReport | null>(null)
+  const [diagHealing, setDiagHealing] = useState(false)
+  const dismissedDiagKeyRef = useRef<string | null>(null)
+  const autoHealingRef = useRef(false)
   const peopleSnapshot = useMemo<{ current?: PeopleSnapshot }>(() => ({}), [settings?.bootstrap?.db_path, settings?.catalog_epoch])
   const [storages, setStorages] = useState<StorageItem[]>([])
   const [indexerStatus, setIndexerStatus] = useState<IndexerStatus>(INITIAL_STATUS)
@@ -499,6 +505,57 @@ export default function App() {
     },
     [authPassword, loadMetaState],
   )
+
+  // Periodic self-diagnostic health monitor (prompts user before healing unless auto_self_heal is enabled)
+  useEffect(() => {
+    if (authRequired || !settings?.is_local_client) return
+    if (typeof api.getHealth !== 'function' || typeof api.getSystemDiagnostics !== 'function') return
+    let cancelled = false
+
+    const pollDiagnostics = async () => {
+      try {
+        const health = await api.getHealth()
+        if (cancelled || !health?.degraded || !health.issues_count) return
+        const report = await api.getSystemDiagnostics()
+        if (cancelled || !report?.issues?.length) return
+        const healable = report.issues.filter((i) => i.heal_action && i.heal_action !== 'none')
+        if (!healable.length) return
+        const fp = healable
+          .map((i) => `${i.code}:${i.target}`)
+          .sort()
+          .join('|')
+
+        if (report.auto_self_heal) {
+          if (autoHealingRef.current) return
+          autoHealingRef.current = true
+          try {
+            const first = healable[0]
+            const res = await api.runSystemSelfHeal('all')
+            if (!cancelled) {
+              notify(`자가진단 자동 복구 완료 (${first.feature} — ${first.target}): ${res.summary}`)
+              void loadMetaState()
+            }
+          } finally {
+            autoHealingRef.current = false
+          }
+          return
+        }
+
+        if (dismissedDiagKeyRef.current === fp) return
+        setDiagModalReport({ ...report, issues: healable })
+      } catch {
+        // ignore transient network errors
+      }
+    }
+
+    const firstTimer = window.setTimeout(() => void pollDiagnostics(), 2500)
+    const interval = window.setInterval(() => void pollDiagnostics(), 15000)
+    return () => {
+      cancelled = true
+      window.clearTimeout(firstTimer)
+      window.clearInterval(interval)
+    }
+  }, [authRequired, settings?.is_local_client, loadMetaState, notify])
 
   useEffect(() => {
     if (authRequired) return
@@ -4749,6 +4806,35 @@ export default function App() {
             notify('외부 공유 링크를 생성했습니다.')
           }}
           onNotify={notify}
+        />
+      )}
+
+      {diagModalReport && diagModalReport.issues.length > 0 && (
+        <SelfDiagnosticModal
+          report={diagModalReport}
+          healing={diagHealing}
+          onDismiss={() => {
+            const fp = diagModalReport.issues
+              .map((i) => `${i.code}:${i.target}`)
+              .sort()
+              .join('|')
+            dismissedDiagKeyRef.current = fp
+            setDiagModalReport(null)
+          }}
+          onConfirmHeal={async (enableAutoHeal) => {
+            setDiagHealing(true)
+            try {
+              const res = await api.runSystemSelfHeal('all', enableAutoHeal)
+              dismissedDiagKeyRef.current = null
+              setDiagModalReport(null)
+              notify(`자동 복구 완료: ${res.summary}`)
+              void loadMetaState()
+            } catch (e) {
+              notify(e instanceof Error ? e.message : '자동 복구 실패')
+            } finally {
+              setDiagHealing(false)
+            }
+          }}
         />
       )}
     </div>

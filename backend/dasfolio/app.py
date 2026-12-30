@@ -145,6 +145,13 @@ class AppState:
             emit_cb=lambda payload: self.broadcaster.publish("ai_readiness", payload)
         )
         self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
+        self.instance_id: str = os.environ.get("DASFOLIO_INSTANCE_ID", "").strip() or secrets.token_hex(8)
+        self._instance_id_enforced: bool = bool(os.environ.get("DASFOLIO_INSTANCE_ID", "").strip())
+        self._background_started: bool = False
+        self._shutdown_watchdog_lock = threading.Lock()
+        self._shutdown_watchdog: threading.Timer | None = None
+        from .self_diagnostics import SelfDiagnosticMonitor
+        self.diagnostics: SelfDiagnosticMonitor = SelfDiagnosticMonitor()
         self.mobile_security: MobileSecurityStore = MobileSecurityStore()
         self.public_share_csrf_token: str = secrets.token_urlsafe(32)
         self.public_share: PublicShareManager = PublicShareManager()
@@ -159,6 +166,33 @@ class AppState:
             storage_coord=self.storage_coord,
             mobile_backup=self.mobile_backup,
         )
+
+    def schedule_shutdown_watchdog(self, delay_sec: float = 20.0) -> None:
+        """Auto-resume storage & background workers if SIGTERM never arrived after prepare-shutdown."""
+        with self._shutdown_watchdog_lock:
+            if self._shutdown_watchdog is not None:
+                self._shutdown_watchdog.cancel()
+
+            def _recover() -> None:
+                logger.warning(
+                    "prepare-shutdown watchdog fired after %.1fs without SIGTERM — resuming storage & workers",
+                    delay_sec,
+                )
+                self.storage_coord.resume()
+                self.db.start_background(self)
+                self.diagnostics.clear_incidents({"preview_quiesce_fallback", "video_quiesce_blocked"})
+
+            t = threading.Timer(delay_sec, _recover)
+            t.daemon = True
+            t.name = "shutdown-watchdog"
+            self._shutdown_watchdog = t
+            t.start()
+
+    def cancel_shutdown_watchdog(self) -> None:
+        with self._shutdown_watchdog_lock:
+            if self._shutdown_watchdog is not None:
+                self._shutdown_watchdog.cancel()
+                self._shutdown_watchdog = None
 
     def switch_database(self, new_db_path: str, mode: Literal["create", "connect", "migrate"]) -> None:
         if not self.ai_worker.stop_and_wait(timeout=10.0):
@@ -487,8 +521,11 @@ def create_app(
                 name="aesthetic-backfill",
             ).start()
         try:
+            state._background_started = True
             yield
         finally:
+            state.cancel_shutdown_watchdog()
+            state._background_started = False
             state.mobile_backup.stop()
             state.db.stop_background()
             state.storage_coord.quiesce_and_wait(timeout=3.0)
@@ -672,11 +709,41 @@ def create_app(
     # -------------------- HEALTH & SYSTEM --------------------
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        issues, _ = state.diagnostics.collect_issues(state)
         return {
             "status": "ok",
             "version": __version__,
+            "pid": os.getpid(),
+            "instance_id": state.instance_id,
+            "degraded": len(issues) > 0,
+            "issues_count": len(issues),
             "auth_mode": state.bootstrap.auth_mode,
             "indexer_state": state.indexer.get_status()["state"],
+        }
+
+    @app.get("/api/system/diagnostics", dependencies=[Depends(require_access)])
+    def get_system_diagnostics() -> dict[str, Any]:
+        _, report = state.diagnostics.collect_issues(state)
+        rt = state.db.get_runtime_settings()
+        return {
+            **report,
+            "auto_self_heal": bool(rt.auto_self_heal),
+        }
+
+    @app.post("/api/system/self-heal", dependencies=[Depends(require_access)])
+    def run_system_self_heal(
+        request: Request,
+        action: str = Query(default="all"),
+        enable_auto_heal: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        _require_local_admin(request)
+        if enable_auto_heal is not None:
+            state.db.save_runtime_settings({"auto_self_heal": bool(enable_auto_heal)})
+        res = state.diagnostics.run_self_heal(state, action=action)
+        rt_after = state.db.get_runtime_settings()
+        return {
+            **res,
+            "auto_self_heal": bool(rt_after.auto_self_heal),
         }
 
     @app.get("/api/auth/status")
@@ -1636,15 +1703,24 @@ def create_app(
         return state.indexer.cancel()
 
     @app.post("/api/system/prepare-shutdown", dependencies=[Depends(require_access), Depends(state.face_admission.change)])
-    def prepare_shutdown(request: Request) -> dict[str, Any]:
+    def prepare_shutdown(request: Request, force: bool = Query(default=False)) -> dict[str, Any]:
         """Gracefully quiesce workers, mobile reads, close SSE streams, and checkpoint SQLite WAL before SIGTERM."""
         _require_local_admin(request)
+        if state._instance_id_enforced and not force:
+            req_iid = (request.headers.get("X-Dasfolio-Instance-Id") or "").strip()
+            if req_iid != state.instance_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="다른 앱 인스턴스의 종료 요청이므로 이 서버는 종료 대기 상태로 전환하지 않습니다.",
+                )
         mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0)
         state.mobile_backup.stop()
         stacks_stopped = state.db.stop_background()
         closed_streams = state.broadcaster.close_all()
         ai_stopped = state.ai_worker.stop_and_wait(timeout=5.0)
         idx_res = state.indexer.request_safe_eject(wait_timeout=6.0)
+        # Safety watchdog: if SIGTERM never arrives within 20s, auto-resume so this server can never stay wedged.
+        state.schedule_shutdown_watchdog(delay_sec=20.0)
         return {
             "ok": bool(stacks_stopped and mobile_drained and ai_stopped and idx_res.get("quiesced", False)),
             "closed_sse_streams": closed_streams,
@@ -4398,6 +4474,14 @@ def create_app(
         try:
             with state.storage_coord.track_read(int(m["storage_id"]), volume_uuid=vol_uuid) as cancel_ev:
                 if cancel_ev.is_set():
+                    state.diagnostics.record_incident(
+                        "preview_quiesce_fallback",
+                        feature="사진 프리뷰",
+                        target=str(m["filename"] or f"media#{media_id}"),
+                        detail="온라인 저장소 읽기 취소로 고해상도 프리뷰 대신 저해상도 썸네일이 표시되었습니다.",
+                        severity="warning",
+                        heal_action="resume_storage",
+                    )
                     return _serve_thumb_response(media_id, fallback=True)
                 src_path = Path(root_abs) / m["rel_path"]
                 if not src_path.exists():
@@ -4415,6 +4499,14 @@ def create_app(
                         )
                         evict_lru_cache(cache_base, settings.preview_cache_max_gb)
         except StorageQuiescingError:
+            state.diagnostics.record_incident(
+                "preview_quiesce_fallback",
+                feature="사진 프리뷰",
+                target=str(m["filename"] or f"media#{media_id}"),
+                detail="저장소 읽기 잠김(quiesce)으로 인해 고해상도 프리뷰 대신 400px 썸네일이 반환되었습니다.",
+                severity="critical",
+                heal_action="resume_storage",
+            )
             return _serve_thumb_response(media_id, fallback=True)
 
         with state.db.write() as conn:
@@ -4458,6 +4550,14 @@ def create_app(
             raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
 
         if state.storage_coord.is_quiescing(storage_id_val, vol_uuid):
+            state.diagnostics.record_incident(
+                "video_quiesce_blocked",
+                feature="원본 · 동영상 재생",
+                target=str(m["filename"] or f"media#{media_id}"),
+                detail="저장소 읽기 잠김(quiesce) 상태로 원본 파일/동영상 스트리밍이 차단되었습니다.",
+                severity="critical",
+                heal_action="resume_storage",
+            )
             raise HTTPException(status_code=503, detail="DAS 안전 분리가 진행 중입니다.")
 
         file_size = file_path.stat().st_size
