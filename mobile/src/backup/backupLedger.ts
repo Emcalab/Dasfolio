@@ -6,6 +6,7 @@ import type {
   MobileMediaItem,
 } from '@contracts/types'
 import { type BackupScopeKey, serializeBackupScope } from './backupPrefs'
+import { AsyncSerialQueue, ReaderDrainGate, retryOnSqliteBusy } from './ledgerConcurrency'
 
 export type LedgerResourceType = 'primary' | 'live_video' | 'raw_companion'
 
@@ -80,7 +81,10 @@ function stableDbName(scope: BackupScopeKey): string {
   return `dasfolio_backup_${p1}${p2}.db`
 }
 
+const SQLITE_BUSY_TIMEOUT_MS = 5000
+
 const SCHEMA_SQL = `
+PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 
@@ -140,44 +144,73 @@ export class BackupLedger {
   private db: SQLite.SQLiteDatabase | null = null
   private dbName: string | null = null
   private scopeStr: string | null = null
+  private openGeneration = 0
+  private readonly writeQueue = new AsyncSerialQueue()
+  private readonly readGate = new ReaderDrainGate()
 
   async openForScope(scope: BackupScopeKey): Promise<void> {
-    const nextScope = serializeBackupScope(scope)
-    if (this.db && this.scopeStr === nextScope) return
-    await this.close()
-    const name = stableDbName(scope)
-    const db = await SQLite.openDatabaseAsync(name)
-    await db.execAsync(SCHEMA_SQL)
-    // Safe migration if upgrading an earlier local dev DB lacking media_type
-    try {
-      await db.execAsync(
-        "ALTER TABLE ledger_resources ADD COLUMN media_type TEXT NOT NULL DEFAULT 'photo'",
-      )
-    } catch {
-      // column already exists
-    }
-    this.db = db
-    this.dbName = name
-    this.scopeStr = nextScope
-    // Seed local_content_presence once on upgrade if ledger_resources already has hashed rows
-    const presenceCount = await db.getFirstAsync<{ cnt: number }>(
-      'SELECT COUNT(*) AS cnt FROM local_content_presence',
-    )
-    if (!presenceCount || presenceCount.cnt === 0) {
-      const hasHashed = await db.getFirstAsync<{ one: number }>(
-        'SELECT 1 AS one FROM ledger_resources WHERE present_in_library = 1 AND sha256 IS NOT NULL AND file_size > 0 LIMIT 1',
-      )
-      if (hasHashed) {
-        await this.rebuildLocalContentPresence()
+    return this.writeQueue.run(async () => {
+      const nextScope = serializeBackupScope(scope)
+      if (this.db && this.scopeStr === nextScope) return
+      await this.closeUnlocked()
+      const name = stableDbName(scope)
+      const db = await SQLite.openDatabaseAsync(name)
+      try {
+        await retryOnSqliteBusy(() => db.execAsync(SCHEMA_SQL))
+        // Safe migration: verify table_info before ALTER TABLE so real SQLITE_BUSY/IO errors propagate
+        const cols = await retryOnSqliteBusy(() =>
+          db.getAllAsync<{ name: string }>('PRAGMA table_info(ledger_resources)'),
+        )
+        const hasMediaType = cols.some((c) => c.name === 'media_type')
+        if (!hasMediaType) {
+          await retryOnSqliteBusy(() =>
+            db.execAsync(
+              "ALTER TABLE ledger_resources ADD COLUMN media_type TEXT NOT NULL DEFAULT 'photo'",
+            ),
+          )
+        }
+        this.openGeneration += 1
+        this.db = db
+        this.dbName = name
+        this.scopeStr = nextScope
+        this.readGate.reopen()
+        // Seed local_content_presence once on upgrade if ledger_resources already has hashed rows
+        const presenceCount = await db.getFirstAsync<{ cnt: number }>(
+          'SELECT COUNT(*) AS cnt FROM local_content_presence',
+        )
+        if (!presenceCount || presenceCount.cnt === 0) {
+          const hasHashed = await db.getFirstAsync<{ one: number }>(
+            'SELECT 1 AS one FROM ledger_resources WHERE present_in_library = 1 AND sha256 IS NOT NULL AND file_size > 0 LIMIT 1',
+          )
+          if (hasHashed) {
+            await this.runExclusiveWriteUnlocked(this.openGeneration, nextScope, async (txn) => {
+              await this.rebuildLocalContentPresenceInTx(txn)
+            })
+          }
+        }
+      } catch (err) {
+        this.openGeneration += 1
+        this.db = null
+        this.dbName = null
+        this.scopeStr = null
+        await this.readGate.closeAndDrain()
+        try {
+          await db.closeAsync()
+        } catch {
+          // ignore close errors on failed open
+        }
+        throw err
       }
-    }
+    })
   }
 
   isOpenForScope(scope: BackupScopeKey): boolean {
     return this.db !== null && this.scopeStr === serializeBackupScope(scope)
   }
 
-  async close(): Promise<void> {
+  private async closeUnlocked(): Promise<void> {
+    this.openGeneration += 1
+    await this.readGate.closeAndDrain()
     if (this.db) {
       const target = this.db
       this.db = null
@@ -190,42 +223,104 @@ export class BackupLedger {
     }
   }
 
-  async wipeCurrent(): Promise<void> {
-    const name = this.dbName
-    await this.close()
-    if (name) {
-      try {
-        await SQLite.deleteDatabaseAsync(name)
-      } catch {
-        // ignore if already gone
-      }
-    }
-    this.dbName = null
+  async close(): Promise<void> {
+    return this.writeQueue.run(() => this.closeUnlocked())
   }
 
-  private requireDb(): SQLite.SQLiteDatabase {
-    if (!this.db) {
+  async wipeCurrent(): Promise<void> {
+    return this.writeQueue.run(async () => {
+      const name = this.dbName
+      await this.closeUnlocked()
+      if (name) {
+        try {
+          await SQLite.deleteDatabaseAsync(name)
+        } catch {
+          // ignore if already gone
+        }
+      }
+      this.dbName = null
+    })
+  }
+
+  private captureWriteFence(): { generation: number; scopeStr: string } {
+    if (!this.db || !this.scopeStr) {
       throw new Error('BackupLedger is not open')
+    }
+    return { generation: this.openGeneration, scopeStr: this.scopeStr }
+  }
+
+  private requireDbForFence(expectedGen: number, expectedScope: string): SQLite.SQLiteDatabase {
+    if (!this.db || this.openGeneration !== expectedGen || this.scopeStr !== expectedScope) {
+      throw new Error('BackupLedger scope changed or closed before queued write executed')
     }
     return this.db
   }
 
-  async getKv(key: string): Promise<string | null> {
-    const db = this.requireDb()
-    const row = await db.getFirstAsync<{ value: string }>(
-      'SELECT value FROM backup_kv WHERE key = ?',
-      key,
+  private async withReadGuard<T>(
+    fn: (db: SQLite.SQLiteDatabase) => Promise<T>,
+    fallbackOnClosed?: T,
+  ): Promise<T> {
+    if (!this.readGate.enter()) {
+      if (fallbackOnClosed !== undefined) return fallbackOnClosed
+      throw new Error('BackupLedger is closing or not open')
+    }
+    try {
+      const db = this.db
+      if (!db) {
+        if (fallbackOnClosed !== undefined) return fallbackOnClosed
+        throw new Error('BackupLedger is not open')
+      }
+      return await retryOnSqliteBusy(() => fn(db))
+    } finally {
+      this.readGate.leave()
+    }
+  }
+
+  private async runExclusiveWriteUnlocked(
+    expectedGen: number,
+    expectedScope: string,
+    task: (txn: SQLite.SQLiteDatabase) => Promise<void>,
+  ): Promise<void> {
+    await retryOnSqliteBusy(async () => {
+      const db = this.requireDbForFence(expectedGen, expectedScope)
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        await txn.execAsync(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`)
+        await task(txn)
+      })
+    })
+  }
+
+  private runExclusiveWrite(
+    task: (txn: SQLite.SQLiteDatabase) => Promise<void>,
+  ): Promise<void> {
+    const { generation, scopeStr } = this.captureWriteFence()
+    return this.writeQueue.run(() =>
+      this.runExclusiveWriteUnlocked(generation, scopeStr, task),
     )
-    return row ? row.value : null
+  }
+
+  async getKv(key: string): Promise<string | null> {
+    return this.withReadGuard(async (db) => {
+      const row = await db.getFirstAsync<{ value: string }>(
+        'SELECT value FROM backup_kv WHERE key = ?',
+        key,
+      )
+      return row ? row.value : null
+    })
   }
 
   async setKv(key: string, value: string): Promise<void> {
-    const db = this.requireDb()
-    await db.runAsync(
-      'INSERT INTO backup_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      key,
-      value,
-    )
+    const { generation, scopeStr } = this.captureWriteFence()
+    await this.writeQueue.run(async () => {
+      await retryOnSqliteBusy(async () => {
+        const db = this.requireDbForFence(generation, scopeStr)
+        await db.runAsync(
+          'INSERT INTO backup_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+          key,
+          value,
+        )
+      })
+    })
   }
 
   async getResourcesForAssetIds(
@@ -233,21 +328,22 @@ export class BackupLedger {
   ): Promise<Map<string, LedgerResourceRow[]>> {
     const map = new Map<string, LedgerResourceRow[]>()
     if (assetIds.length === 0) return map
-    const db = this.requireDb()
-    for (let i = 0; i < assetIds.length; i += 200) {
-      const chunk = assetIds.slice(i, i + 200)
-      const ph = chunk.map(() => '?').join(',')
-      const rows = await db.getAllAsync<LedgerResourceRow>(
-        `SELECT * FROM ledger_resources WHERE asset_id IN (${ph})`,
-        ...chunk,
-      )
-      for (const r of rows) {
-        const list = map.get(r.asset_id) || []
-        list.push(r)
-        map.set(r.asset_id, list)
+    return this.withReadGuard(async (db) => {
+      for (let i = 0; i < assetIds.length; i += 200) {
+        const chunk = assetIds.slice(i, i + 200)
+        const ph = chunk.map(() => '?').join(',')
+        const rows = await db.getAllAsync<LedgerResourceRow>(
+          `SELECT * FROM ledger_resources WHERE asset_id IN (${ph})`,
+          ...chunk,
+        )
+        for (const r of rows) {
+          const list = map.get(r.asset_id) || []
+          list.push(r)
+          map.set(r.asset_id, list)
+        }
       }
-    }
-    return map
+      return map
+    })
   }
 
   private async adjustLocalPresenceDeltaInTx(
@@ -297,9 +393,8 @@ export class BackupLedger {
   }
 
   async markAssetPresent(assetId: string): Promise<void> {
-    const db = this.requireDb()
     const now = Date.now()
-    await db.withExclusiveTransactionAsync(async (txn) => {
+    await this.runExclusiveWrite(async (txn) => {
       const prevRows = await txn.getAllAsync<{
         present_in_library: number
         sha256: string | null
@@ -341,11 +436,10 @@ export class BackupLedger {
     errorMessage?: string | null
     presentInLibrary?: boolean
   }): Promise<void> {
-    const db = this.requireDb()
     const now = Date.now()
     const matchedJson = JSON.stringify(params.matchedMediaIds ?? [])
     const nextPresent = params.presentInLibrary === false ? 0 : 1
-    await db.withExclusiveTransactionAsync(async (txn) => {
+    await this.runExclusiveWrite(async (txn) => {
       const prev = await txn.getFirstAsync<{
         present_in_library: number
         fingerprint: string
@@ -418,9 +512,8 @@ export class BackupLedger {
     scannedMediaTypes: Array<'photo' | 'video'>,
   ): Promise<void> {
     if (scannedMediaTypes.length === 0) return
-    const db = this.requireDb()
     const mtPh = scannedMediaTypes.map(() => '?').join(',')
-    await db.withExclusiveTransactionAsync(async (txn) => {
+    await this.runExclusiveWrite(async (txn) => {
       const existing = await txn.getAllAsync<{ asset_id: string }>(
         `SELECT DISTINCT asset_id FROM ledger_resources
          WHERE present_in_library = 1 AND media_type IN (${mtPh})`,
@@ -444,8 +537,7 @@ export class BackupLedger {
   }
 
   async rebuildLocalContentPresence(): Promise<void> {
-    const db = this.requireDb()
-    await db.withExclusiveTransactionAsync(async (txn) => {
+    await this.runExclusiveWrite(async (txn) => {
       await this.rebuildLocalContentPresenceInTx(txn)
     })
   }
@@ -468,9 +560,8 @@ export class BackupLedger {
     isOnline = true,
   ): Promise<void> {
     if (matches.length === 0) return
-    const db = this.requireDb()
     const now = Date.now()
-    await db.withExclusiveTransactionAsync(async (txn) => {
+    await this.runExclusiveWrite(async (txn) => {
       for (const m of matches) {
         await txn.runAsync(
           `INSERT INTO das_media_presence (media_id, storage_id, file_size, full_sha256, is_online, updated_at)
@@ -497,9 +588,8 @@ export class BackupLedger {
     events: MobileBackupPresenceEvent[],
     cursorRevisionToSave: number,
   ): Promise<void> {
-    const db = this.requireDb()
     const now = Date.now()
-    await db.withExclusiveTransactionAsync(async (txn) => {
+    await this.runExclusiveWrite(async (txn) => {
       for (const st of storages) {
         await txn.runAsync(
           'UPDATE das_media_presence SET is_online = ?, updated_at = ? WHERE storage_id = ?',
@@ -549,28 +639,29 @@ export class BackupLedger {
   }
 
   async getSummaryCounts(): Promise<LedgerSummaryCounts> {
-    const db = this.requireDb()
     // Aggregate per asset_id using worst-state priority across primary + live_video + raw_companion
     // so an asset with a failed/pending/iCloud companion is never falsely counted as fully up to date.
-    const rows = await db.getAllAsync<{ effective_state: LedgerResourceState; cnt: number }>(
-      `WITH per_asset AS (
-         SELECT
-           asset_id,
-           CASE
-             WHEN MAX(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) = 1 THEN 'failed'
-             WHEN MAX(CASE WHEN state = 'verification_pending' THEN 1 ELSE 0 END) = 1 THEN 'verification_pending'
-             WHEN MAX(CASE WHEN state = 'icloud_only' THEN 1 ELSE 0 END) = 1 THEN 'icloud_only'
-             WHEN MAX(CASE WHEN state IN ('discovered', 'hashed', 'uploading') THEN 1 ELSE 0 END) = 1 THEN 'uploading'
-             WHEN MAX(CASE WHEN state = 'uploaded' THEN 1 ELSE 0 END) = 1 THEN 'uploaded'
-             ELSE 'verified_existing'
-           END AS effective_state
-         FROM ledger_resources
-         WHERE present_in_library = 1
-         GROUP BY asset_id
-       )
-       SELECT effective_state, COUNT(*) AS cnt
-       FROM per_asset
-       GROUP BY effective_state`,
+    const rows = await this.withReadGuard((db) =>
+      db.getAllAsync<{ effective_state: LedgerResourceState; cnt: number }>(
+        `WITH per_asset AS (
+           SELECT
+             asset_id,
+             CASE
+               WHEN MAX(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) = 1 THEN 'failed'
+               WHEN MAX(CASE WHEN state = 'verification_pending' THEN 1 ELSE 0 END) = 1 THEN 'verification_pending'
+               WHEN MAX(CASE WHEN state = 'icloud_only' THEN 1 ELSE 0 END) = 1 THEN 'icloud_only'
+               WHEN MAX(CASE WHEN state IN ('discovered', 'hashed', 'uploading') THEN 1 ELSE 0 END) = 1 THEN 'uploading'
+               WHEN MAX(CASE WHEN state = 'uploaded' THEN 1 ELSE 0 END) = 1 THEN 'uploaded'
+               ELSE 'verified_existing'
+             END AS effective_state
+           FROM ledger_resources
+           WHERE present_in_library = 1
+           GROUP BY asset_id
+         )
+         SELECT effective_state, COUNT(*) AS cnt
+         FROM per_asset
+         GROUP BY effective_state`,
+      ),
     )
     const counts: LedgerSummaryCounts = {
       totalLocal: 0,
@@ -605,30 +696,36 @@ export class BackupLedger {
   }
 
   async listAttentionItems(limit = 100): Promise<LedgerResourceRow[]> {
-    const db = this.requireDb()
-    return db.getAllAsync<LedgerResourceRow>(
-      `SELECT * FROM ledger_resources
-       WHERE present_in_library = 1 AND state IN ('failed', 'verification_pending', 'icloud_only')
-       ORDER BY updated_at DESC
-       LIMIT ?`,
-      limit,
+    return this.withReadGuard((db) =>
+      db.getAllAsync<LedgerResourceRow>(
+        `SELECT * FROM ledger_resources
+         WHERE present_in_library = 1 AND state IN ('failed', 'verification_pending', 'icloud_only')
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+        limit,
+      ),
     )
   }
 
   async resetRetryableStates(states: LedgerResourceState[]): Promise<void> {
     if (states.length === 0) return
-    const db = this.requireDb()
     const ph = states.map(() => '?').join(',')
-    await db.runAsync(
-      `UPDATE ledger_resources
-       SET state = CASE WHEN sha256 IS NOT NULL THEN 'hashed' ELSE 'discovered' END,
-           pending_reason = NULL,
-           error_message = NULL,
-           updated_at = ?
-       WHERE present_in_library = 1 AND state IN (${ph})`,
-      Date.now(),
-      ...states,
-    )
+    const { generation, scopeStr } = this.captureWriteFence()
+    await this.writeQueue.run(async () => {
+      await retryOnSqliteBusy(async () => {
+        const db = this.requireDbForFence(generation, scopeStr)
+        await db.runAsync(
+          `UPDATE ledger_resources
+           SET state = CASE WHEN sha256 IS NOT NULL THEN 'hashed' ELSE 'discovered' END,
+               pending_reason = NULL,
+               error_message = NULL,
+               updated_at = ?
+           WHERE present_in_library = 1 AND state IN (${ph})`,
+          Date.now(),
+          ...states,
+        )
+      })
+    })
   }
 
   /**
@@ -640,113 +737,115 @@ export class BackupLedger {
     items: MobileMediaItem[],
   ): Promise<Record<number, TileBackupBadge>> {
     const result: Record<number, TileBackupBadge> = {}
-    if (!this.db || items.length === 0) return result
+    if (items.length === 0) return result
 
-    const allMemberIds = new Set<number>()
-    const membersByItem = new Map<number, MobileBackupMember[]>()
-    for (const it of items) {
-      const members: MobileBackupMember[] =
-        it.backup_members && it.backup_members.length > 0
-          ? it.backup_members
-          : [{ id: it.id, kind: it.media_type, storage_id: it.storage_id }]
-      membersByItem.set(it.id, members)
-      for (const m of members) allMemberIds.add(m.id)
-    }
+    return this.withReadGuard(async (db) => {
+      const allMemberIds = new Set<number>()
+      const membersByItem = new Map<number, MobileBackupMember[]>()
+      for (const it of items) {
+        const members: MobileBackupMember[] =
+          it.backup_members && it.backup_members.length > 0
+            ? it.backup_members
+            : [{ id: it.id, kind: it.media_type, storage_id: it.storage_id }]
+        membersByItem.set(it.id, members)
+        for (const m of members) allMemberIds.add(m.id)
+      }
 
-    const idList = Array.from(allMemberIds)
-    const matchedOnline = new Set<number>()
-    const matchedOffline = new Set<number>()
-    const partialLiveMediaIds = new Set<number>()
+      const idList = Array.from(allMemberIds)
+      const matchedOnline = new Set<number>()
+      const matchedOffline = new Set<number>()
+      const partialLiveMediaIds = new Set<number>()
 
-    for (let i = 0; i < idList.length; i += 200) {
-      const chunk = idList.slice(i, i + 200)
-      const ph = chunk.map(() => '?').join(',')
-      const rows = await this.db.getAllAsync<{
-        media_id: number
-        is_online: number
-        has_incomplete_sibling: number
-      }>(
-        `SELECT
-           d.media_id,
-           d.is_online,
-           EXISTS(
-             SELECT 1
-             FROM ledger_resources lr_p
-             JOIN ledger_resources lr_s
-               ON lr_s.asset_id = lr_p.asset_id
-              AND lr_s.resource_type = 'live_video'
-              AND lr_s.present_in_library = 1
-              AND lr_s.state NOT IN ('uploaded', 'verified_existing')
-             WHERE lr_p.present_in_library = 1
-               AND lr_p.sha256 = d.full_sha256
-               AND lr_p.file_size = d.file_size
-           ) AS has_incomplete_sibling
-         FROM das_media_presence d
-         JOIN local_content_presence l
-           ON l.sha256 = d.full_sha256 AND l.file_size = d.file_size
-         WHERE d.media_id IN (${ph}) AND l.local_ref_count > 0`,
-        ...chunk,
-      )
-      for (const r of rows) {
-        const mid = Number(r.media_id)
-        if (r.is_online) {
-          matchedOnline.add(mid)
-          if (r.has_incomplete_sibling) partialLiveMediaIds.add(mid)
-        } else {
-          matchedOffline.add(mid)
+      for (let i = 0; i < idList.length; i += 200) {
+        const chunk = idList.slice(i, i + 200)
+        const ph = chunk.map(() => '?').join(',')
+        const rows = await db.getAllAsync<{
+          media_id: number
+          is_online: number
+          has_incomplete_sibling: number
+        }>(
+          `SELECT
+             d.media_id,
+             d.is_online,
+             EXISTS(
+               SELECT 1
+               FROM ledger_resources lr_p
+               JOIN ledger_resources lr_s
+                 ON lr_s.asset_id = lr_p.asset_id
+                AND lr_s.resource_type = 'live_video'
+                AND lr_s.present_in_library = 1
+                AND lr_s.state NOT IN ('uploaded', 'verified_existing')
+               WHERE lr_p.present_in_library = 1
+                 AND lr_p.sha256 = d.full_sha256
+                 AND lr_p.file_size = d.file_size
+             ) AS has_incomplete_sibling
+           FROM das_media_presence d
+           JOIN local_content_presence l
+             ON l.sha256 = d.full_sha256 AND l.file_size = d.file_size
+           WHERE d.media_id IN (${ph}) AND l.local_ref_count > 0`,
+          ...chunk,
+        )
+        for (const r of rows) {
+          const mid = Number(r.media_id)
+          if (r.is_online) {
+            matchedOnline.add(mid)
+            if (r.has_incomplete_sibling) partialLiveMediaIds.add(mid)
+          } else {
+            matchedOffline.add(mid)
+          }
         }
       }
-    }
 
-    for (const it of items) {
-      const members = membersByItem.get(it.id) || []
-      const total = members.length
-      if (total === 0) {
-        result[it.id] = { kind: 'none', matchedCount: 0, totalCount: 0 }
-        continue
-      }
+      for (const it of items) {
+        const members = membersByItem.get(it.id) || []
+        const total = members.length
+        if (total === 0) {
+          result[it.id] = { kind: 'none', matchedCount: 0, totalCount: 0 }
+          continue
+        }
 
-      const onlineHits = members.filter((m) => matchedOnline.has(m.id))
-      const offlineHits = members.filter((m) => !matchedOnline.has(m.id) && matchedOffline.has(m.id))
+        const onlineHits = members.filter((m) => matchedOnline.has(m.id))
+        const offlineHits = members.filter((m) => !matchedOnline.has(m.id) && matchedOffline.has(m.id))
 
-      if (onlineHits.length === total) {
-        const anyPartialLive = members.some((m) => partialLiveMediaIds.has(m.id))
-        if (anyPartialLive) {
+        if (onlineHits.length === total) {
+          const anyPartialLive = members.some((m) => partialLiveMediaIds.has(m.id))
+          if (anyPartialLive) {
+            result[it.id] = {
+              kind: 'partial',
+              label: '부분 백업',
+              matchedCount: total,
+              totalCount: total,
+            }
+          } else {
+            result[it.id] = { kind: 'backed_up', matchedCount: total, totalCount: total }
+          }
+        } else if (onlineHits.length > 0) {
+          const hasRaw = members.some((m) => m.kind === 'raw')
+          const hasPhoto = members.some((m) => m.kind === 'photo')
+          let label = `${onlineHits.length}/${total}`
+          if (total === 2 && hasRaw && hasPhoto) {
+            const hitKind = onlineHits[0].kind
+            label = hitKind === 'raw' ? 'RAW만 일치' : 'JPG만 일치'
+          }
           result[it.id] = {
             kind: 'partial',
-            label: '부분 백업',
-            matchedCount: total,
+            label,
+            matchedCount: onlineHits.length,
+            totalCount: total,
+          }
+        } else if (offlineHits.length > 0) {
+          result[it.id] = {
+            kind: 'offline_unverified',
+            label: '오프라인 미확인',
+            matchedCount: 0,
             totalCount: total,
           }
         } else {
-          result[it.id] = { kind: 'backed_up', matchedCount: total, totalCount: total }
+          result[it.id] = { kind: 'none', matchedCount: 0, totalCount: total }
         }
-      } else if (onlineHits.length > 0) {
-        const hasRaw = members.some((m) => m.kind === 'raw')
-        const hasPhoto = members.some((m) => m.kind === 'photo')
-        let label = `${onlineHits.length}/${total}`
-        if (total === 2 && hasRaw && hasPhoto) {
-          const hitKind = onlineHits[0].kind
-          label = hitKind === 'raw' ? 'RAW만 일치' : 'JPG만 일치'
-        }
-        result[it.id] = {
-          kind: 'partial',
-          label,
-          matchedCount: onlineHits.length,
-          totalCount: total,
-        }
-      } else if (offlineHits.length > 0) {
-        result[it.id] = {
-          kind: 'offline_unverified',
-          label: '오프라인 미확인',
-          matchedCount: 0,
-          totalCount: total,
-        }
-      } else {
-        result[it.id] = { kind: 'none', matchedCount: 0, totalCount: total }
       }
-    }
 
-    return result
+      return result
+    }, result)
   }
 }
