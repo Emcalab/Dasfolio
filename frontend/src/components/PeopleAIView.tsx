@@ -21,6 +21,7 @@ import { ReIDProgress } from './ReIDProgress'
 import { useConfirmDialog } from './ConfirmDialog'
 import { api, formatEta } from '../api'
 import { compareKoreanNames } from '../utils/koSort'
+import { isImeComposing } from '../utils/keyboard'
 import type {
   AIReadiness,
   AIWorkerStatus,
@@ -112,11 +113,25 @@ export function PeopleAIView({
   onOpenPhoto,
   onNotify,
 }: Props) {
-  const [subTab, setSubTab] = useState<SubTab>(snapshot?.current?.subTab ?? 'people')
+  const [subTab, setSubTab] = useState<SubTab>(() => {
+    if (snapshot?.current?.subTab) return snapshot.current.subTab
+    try {
+      const saved = window.sessionStorage.getItem('dasfolio_people_subtab_v1')
+      if (saved === 'people' || saved === 'proposals' || saved === 'review' || saved === 'history' || saved === 'engine') {
+        return saved
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'people'
+  })
   const [people, setPeople] = useState<PersonItem[]>(snapshot?.current?.people ?? [])
   const [proposals, setProposals] = useState<FaceProposal[]>(snapshot?.current?.proposals ?? [])
   const [reviewItems, setReviewItems] = useState<FaceReviewItem[]>(snapshot?.current?.reviewItems ?? [])
   const [loading, setLoading] = useState(false)
+  const [proposalsStale, setProposalsStale] = useState(false)
+  const proposalsLoadedRef = useRef(false)
+  const lastPageKeyRef = useRef<string | null>(null)
   const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
   const [size, setSize] = useState(snapshot?.current?.size ?? 100)
   const [page, setPage] = useState(snapshot?.current?.page ?? 0)
@@ -127,6 +142,7 @@ export function PeopleAIView({
     loadVersion.current++
     setLoading(true)
     setProposals([])
+    setProposalsStale(false)
     setPage(nextPage)
     setSize(nextSize)
   }
@@ -152,6 +168,8 @@ export function PeopleAIView({
   }
   const [nameInputs, setNameInputs] = useState<Record<number, string>>({})
   const [linkPersonIds, setLinkPersonIds] = useState<Record<number, string>>({})
+  const [focusedProposalFaceId, setFocusedProposalFaceId] = useState<number | null>(null)
+  const [acHighlightIdx, setAcHighlightIdx] = useState<number>(-1)
   const [editingPersonId, setEditingPersonId] = useState<number | null>(null)
   const [originalName, setOriginalName] = useState('')
   const [editingPersonName, setEditingPersonName] = useState('')
@@ -200,6 +218,11 @@ export function PeopleAIView({
 
   useEffect(() => {
     if (snapshot) snapshot.current = { people, proposals, reviewItems, subTab, size, page, total }
+    try {
+      window.sessionStorage.setItem('dasfolio_people_subtab_v1', subTab)
+    } catch {
+      // ignore storage errors
+    }
   }, [snapshot, people, proposals, reviewItems, subTab, size, page, total])
 
   useEffect(() => () => {
@@ -207,15 +230,18 @@ export function PeopleAIView({
     clearTimeout(retry.current)
   }, [])
 
-  async function loadAll() {
+  async function loadAll(opts?: { includeProposals?: boolean }) {
+    const includeProposals = opts?.includeProposals ?? true
     clearTimeout(retry.current)
     const version = ++loadVersion.current
     const current = () => version === loadVersion.current && !faceQueue.getSnapshot().length
-    setLoading(true)
+    if (includeProposals) setLoading(true)
     let retries = 0
     async function loadProposals() {
       const result = await api.getFaceProposals(0.56, size, page * size)
       if (!current()) return
+      proposalsLoadedRef.current = true
+      setProposalsStale(false)
       const count = result.total ?? result.proposals.length
       setTotal(count)
       const last = proposalPages(count, size) - 1
@@ -247,7 +273,7 @@ export function PeopleAIView({
           if (current()) setPeople(result.people)
           return result
         }),
-        loadProposals(),
+        includeProposals ? loadProposals() : Promise.resolve(undefined),
         api.getFaceReviewQueue().then(({ items }) => {
           if (!current()) return
           setReviewItems(items)
@@ -255,14 +281,14 @@ export function PeopleAIView({
           setSelectedReviewIds((prev) => new Set([...prev].filter((id) => valid.has(id))))
         }),
       ])
-      if (current() && peopleResult.people.length && proposalResult &&
+      if (includeProposals && current() && peopleResult.people.length && proposalResult &&
           !proposalResult.refreshing && !proposalResult.paused && !proposalResult.proposals.length) {
         setSubTab((tab) => tab === 'proposals' ? 'people' : tab)
       }
     } catch {
       if (current()) onNotify('인물 목록을 새로 불러오지 못했습니다.')
     } finally {
-      if (version === loadVersion.current) setLoading(false)
+      if (includeProposals && version === loadVersion.current) setLoading(false)
     }
   }
 
@@ -303,7 +329,17 @@ export function PeopleAIView({
   }
 
   useEffect(() => {
-    if (!queued && !labelLock.current) void loadAll()
+    if (queued || labelLock.current) return
+    const pageKey = `${size}:${page}`
+    const pageOrInitial = !proposalsLoadedRef.current || lastPageKeyRef.current !== pageKey
+    lastPageKeyRef.current = pageKey
+    if (pageOrInitial) {
+      void loadAll({ includeProposals: true })
+    } else {
+      // Keep the proposals list stable in-place while the user is labeling; only refresh people/review silently.
+      setProposalsStale(true)
+      void loadAll({ includeProposals: false })
+    }
   }, [queued, size, page, aiStatus.state, aiStatus.named_people_count,
     aiStatus.reid?.state === 'completed' ? aiStatus.reid.revision : 0])
   const matching = aiStatus.reid?.state === 'queued' || aiStatus.reid?.state === 'running'
@@ -327,7 +363,14 @@ export function PeopleAIView({
       id, action,
       run: async () => {
         await work()
-        setProposals((prev) => prev.filter((p) => p.representative_face_id !== id))
+        setProposals((prev) => {
+          const next = prev.filter((p) => p.representative_face_id !== id)
+          if (next.length !== prev.length) {
+            setTotal((t) => Math.max(0, t - 1))
+          }
+          return next
+        })
+        setProposalsStale(true)
         setReviewItems((prev) => prev.filter((r) => r.face_id !== id))
         setSelectedReviewIds((prev) => {
           const next = new Set(prev)
@@ -511,24 +554,165 @@ export function PeopleAIView({
         </div>
 
         <div className="space-y-2">
-          <input
-            disabled={pending}
-            value={nameInputs[fid] || ''}
-            onChange={(e) => {
-              setNameInputs((m) => ({ ...m, [fid]: e.target.value }))
-              if (e.target.value) setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
-            }}
-            onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && handleLabelProposal(prop)}
-            placeholder="인물 이름 입력"
-            className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366]"
-          />
+          {(() => {
+            const rawInput = nameInputs[fid] || ''
+            const trimmedQuery = rawInput.trim().toLowerCase()
+            const linkedPerson = linkPersonIds[fid]
+              ? people.find((p) => String(p.id) === linkPersonIds[fid])
+              : undefined
+            const suggestions =
+              focusedProposalFaceId === fid && trimmedQuery.length > 0 && !linkedPerson
+                ? [
+                    ...peopleSortedByName.filter((p) =>
+                      p.name.toLowerCase().startsWith(trimmedQuery),
+                    ),
+                    ...peopleSortedByName.filter(
+                      (p) =>
+                        !p.name.toLowerCase().startsWith(trimmedQuery) &&
+                        p.name.toLowerCase().includes(trimmedQuery),
+                    ),
+                  ].slice(0, 8)
+                : []
+            const selectSuggestion = (person: PersonItem) => {
+              setNameInputs((m) => ({ ...m, [fid]: person.name }))
+              setLinkPersonIds((m) => ({ ...m, [fid]: String(person.id) }))
+              setFocusedProposalFaceId(null)
+              setAcHighlightIdx(-1)
+            }
+            return (
+              <div className="relative">
+                <input
+                  disabled={pending}
+                  value={rawInput}
+                  onFocus={() => {
+                    setFocusedProposalFaceId(fid)
+                    setAcHighlightIdx(-1)
+                  }}
+                  onBlur={() => {
+                    setFocusedProposalFaceId((cur) => (cur === fid ? null : cur))
+                    setAcHighlightIdx(-1)
+                  }}
+                  onChange={(e) => {
+                    const nextVal = e.target.value
+                    setNameInputs((m) => ({ ...m, [fid]: nextVal }))
+                    setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
+                    setFocusedProposalFaceId(fid)
+                    setAcHighlightIdx(-1)
+                  }}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return
+                    if (suggestions.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault()
+                        setAcHighlightIdx((i) => (i + 1) % suggestions.length)
+                        return
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault()
+                        setAcHighlightIdx((i) => (i <= 0 ? suggestions.length - 1 : i - 1))
+                        return
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setFocusedProposalFaceId(null)
+                        setAcHighlightIdx(-1)
+                        return
+                      }
+                      if (e.key === 'Enter' && acHighlightIdx >= 0 && suggestions[acHighlightIdx]) {
+                        e.preventDefault()
+                        selectSuggestion(suggestions[acHighlightIdx])
+                        return
+                      }
+                    }
+                    if (e.key === 'Enter') handleLabelProposal(prop)
+                  }}
+                  placeholder="인물 이름 입력"
+                  autoComplete="off"
+                  className={`w-full rounded-lg bg-[#111113] border px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none ${
+                    linkedPerson
+                      ? 'border-[#30D158]/60 pr-7'
+                      : 'border-white/[0.09] focus:border-[#0A84FF]'
+                  }`}
+                />
+                {linkedPerson && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
+                      setNameInputs((m) => ({ ...m, [fid]: '' }))
+                    }}
+                    title="연결된 기존 인물 해제"
+                    aria-label="연결된 인물 해제"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[#30D158] hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {suggestions.length > 0 && (
+                  <div
+                    role="listbox"
+                    aria-label="인물 자동완성"
+                    className="absolute left-0 right-0 top-full mt-1 z-30 max-h-52 overflow-y-auto rounded-lg border border-white/[0.14] bg-[#16161A] shadow-2xl divide-y divide-white/[0.05]"
+                  >
+                    {suggestions.map((person, idx) => {
+                      const highlighted = idx === acHighlightIdx
+                      return (
+                        <button
+                          key={person.id}
+                          type="button"
+                          role="option"
+                          aria-selected={highlighted}
+                          onMouseDown={(e) => {
+                            e.preventDefault()
+                            selectSuggestion(person)
+                          }}
+                          className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left text-xs transition ${
+                            highlighted
+                              ? 'bg-[#0A84FF]/25 text-white'
+                              : 'text-[#E5E5EA] hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            {person.crop_url ? (
+                              <img
+                                src={person.crop_url}
+                                alt=""
+                                className="w-5 h-5 rounded-full object-cover bg-[#111113] shrink-0"
+                              />
+                            ) : (
+                              <span className="w-5 h-5 rounded-full bg-white/[0.08] flex items-center justify-center shrink-0">
+                                <Users className="w-3 h-3 text-[#636366]" />
+                              </span>
+                            )}
+                            <span className="font-medium truncate">{person.name}</span>
+                            {person.is_group && (
+                              <span className="px-1 py-0.2 rounded bg-[#BF5AF2]/20 text-[#DA8FFF] text-[9px] shrink-0">
+                                그룹
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[10px] text-[#98989D] tabular-nums shrink-0">
+                            대표 {person.prototype_count} · {person.photo_count.toLocaleString()}장
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
           {people.length > 0 && (
             <select
               disabled={pending}
               value={linkPersonIds[fid] || ''}
               onChange={(e) => {
-                setLinkPersonIds((m) => ({ ...m, [fid]: e.target.value }))
-                if (e.target.value) setNameInputs((m) => ({ ...m, [fid]: '' }))
+                const nextId = e.target.value
+                setLinkPersonIds((m) => ({ ...m, [fid]: nextId }))
+                if (nextId) {
+                  const found = people.find((p) => String(p.id) === nextId)
+                  setNameInputs((m) => ({ ...m, [fid]: found ? found.name : '' }))
+                }
               }}
               className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
             >
@@ -729,7 +913,12 @@ export function PeopleAIView({
         ).map(([k, lbl]) => (
           <button
             key={k}
-            onClick={() => setSubTab(k)}
+            onClick={() => {
+              setSubTab(k)
+              if (k === 'proposals' && proposalsStale && !queued && !labelLock.current) {
+                void loadAll({ includeProposals: true })
+              }
+            }}
             className={`px-3 py-1.5 rounded-[6px] transition ${
               subTab === k
                 ? 'bg-white/[0.14] text-white font-medium shadow-sm'
@@ -752,6 +941,20 @@ export function PeopleAIView({
               </select>
             </label>
             <span>현재 제안 {total.toLocaleString()}개</span>
+            <button
+              type="button"
+              disabled={loading || operation !== null || queued}
+              onClick={() => void loadAll({ includeProposals: true })}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition disabled:opacity-40 ${
+                proposalsStale
+                  ? 'bg-[#0A84FF]/20 border-[#0A84FF]/45 text-[#64B5FF] hover:bg-[#0A84FF]/30 font-medium'
+                  : 'bg-white/[0.06] border-white/[0.09] text-[#E5E5EA] hover:bg-white/[0.12]'
+              }`}
+              title="최신 Re-ID 결과를 반영해 제안 목록을 새로 정렬합니다"
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+              {proposalsStale ? '새 제안 반영 · 새로고침' : '목록 새로고침'}
+            </button>
             <button className="ml-auto disabled:opacity-40" disabled={operation !== null || !page}
               onClick={() => changePage(page - 1)}>이전</button>
             <span className="tabular-nums">{page + 1} / {pages}</span>
@@ -760,7 +963,7 @@ export function PeopleAIView({
           </div>
           {loading && !proposals.length && <div role="status" className="text-xs">제안 불러오는 중…</div>}
           {refreshing && <div role="status" className="mb-2 text-xs text-[#98989D]">대표 얼굴 제안 갱신 중…</div>}
-          {paused && <button className="text-xs text-[#0A84FF]" onClick={loadAll}>제안 갱신 대기 중 · 다시 확인</button>}
+          {paused && <button className="text-xs text-[#0A84FF]" onClick={() => void loadAll({ includeProposals: true })}>제안 갱신 대기 중 · 다시 확인</button>}
           {proposals.length === 0 && (loading || refreshing || paused) ? null : proposals.length === 0 ? (
             <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-xs text-[#636366]">
               제안할 미분류 대표 얼굴이 없습니다. 상단의 「AI 분석 시작」으로 얼굴 임베딩을 먼저 추출해 주세요.
