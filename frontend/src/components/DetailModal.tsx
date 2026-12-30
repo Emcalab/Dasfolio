@@ -23,8 +23,6 @@ import { faceQueue } from '../../../packages/shared/faceQueue'
 import { api, formatBytes, formatDuration } from '../api'
 import type { FaceDetection, MediaItem } from '../types'
 
-import { ReIDProgress } from './ReIDProgress'
-
 interface Props {
   reid?: import('../../../packages/shared/faceQueue').ReIDStatus
   mediaId: number
@@ -781,7 +779,48 @@ export function DetailModal({
               </div>
             </div>
 
-            <ReIDProgress status={reid} />
+            {reid && (reid.state === 'queued' || reid.state === 'running' || reid.state === 'error') && (
+              <div
+                role="status"
+                className={`rounded-xl border px-3 py-2 space-y-1.5 text-[11px] ${
+                  reid.state === 'error'
+                    ? 'border-[#FF453A]/30 bg-[#FF453A]/10 text-[#FF6961]'
+                    : 'border-[#0A84FF]/25 bg-[#0A84FF]/10 text-[#D1D1D6]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium inline-flex items-center gap-1.5">
+                    {reid.state !== 'error' && (
+                      <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF] shrink-0" />
+                    )}
+                    {reid.state === 'queued'
+                      ? '전체 라이브러리 Re-ID 대기 중'
+                      : reid.state === 'running'
+                        ? reid.percent === 99
+                          ? '전체 라이브러리 Re-ID 결과 저장 중 · 99%'
+                          : `전체 라이브러리 Re-ID 진행 중 · ${reid.percent}%`
+                        : '등록은 저장됐지만 전체 Re-ID에 실패했습니다.'}
+                  </span>
+                </div>
+                {reid.state !== 'error' && (
+                  <>
+                    <div className="h-1 rounded-full bg-white/[0.1] overflow-hidden">
+                      <div
+                        className={`h-full bg-[#0A84FF] transition-all duration-300 ${
+                          reid.state === 'queued' ? 'animate-pulse' : ''
+                        }`}
+                        style={{
+                          width: reid.state === 'queued' ? '100%' : `${Math.max(4, reid.percent)}%`,
+                        }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-[#98989D]">
+                      이 사진 개별 상태가 아니라 전체 인물 자동 매칭 진행률입니다.
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
             {/* Faces Inspector */}
             {item.faces && item.faces.length > 0 && (
               <div className="space-y-2 pb-3 border-b border-white/[0.07]">

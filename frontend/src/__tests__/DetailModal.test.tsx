@@ -170,3 +170,40 @@ it('keeps the stack selectable and locks face saving until a rejected request se
   expect(notify).toHaveBeenCalledWith('retry')
   vi.restoreAllMocks()
 })
+
+it('clarifies global Re-ID progress banner when active and hides it once completed', async () => {
+  vi.spyOn(api, 'getPhotoStack').mockResolvedValue([])
+  vi.spyOn(api, 'getMediaDetail').mockResolvedValue({ ...AI_GEO_MEDIA, faces: [] })
+
+  const { rerender } = render(
+    <DetailModal
+      mediaId={77}
+      reid={{ state: 'running', percent: 15, revision: 3 }}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={vi.fn()}
+      onNotify={vi.fn()}
+      isLocalClient
+    />,
+  )
+
+  expect(await screen.findByText('전체 라이브러리 Re-ID 진행 중 · 15%')).toBeInTheDocument()
+  expect(screen.getByText(/이 사진 개별 상태가 아니라 전체 인물 자동 매칭 진행률/)).toBeInTheDocument()
+
+  rerender(
+    <DetailModal
+      mediaId={77}
+      reid={{ state: 'completed', percent: 100, revision: 3 }}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={vi.fn()}
+      onNotify={vi.fn()}
+      isLocalClient
+    />,
+  )
+
+  expect(screen.queryByText(/전체 라이브러리 Re-ID/)).not.toBeInTheDocument()
+  vi.restoreAllMocks()
+})

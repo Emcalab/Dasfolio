@@ -106,6 +106,22 @@ export function FooterStatusBar({
   const aiPct = Number.isFinite(aiStatus.percent)
     ? Math.max(0, Math.min(100, aiStatus.percent))
     : 0
+  const reid = aiStatus.reid
+  const reidActive = reid?.state === 'queued' || reid?.state === 'running'
+  const reidError = reid?.state === 'error'
+  const reidPct = Number.isFinite(reid?.percent)
+    ? Math.max(0, Math.min(100, Math.round(reid!.percent)))
+    : 0
+  const reidShortLabel =
+    reid?.state === 'queued'
+      ? 'Re-ID 대기 중'
+      : reid?.state === 'running'
+        ? reidPct === 99
+          ? 'Re-ID 저장 중 99%'
+          : `Re-ID 매칭 중 ${reidPct}%`
+        : reid?.state === 'error'
+          ? 'Re-ID 실패'
+          : ''
   const eligible = Math.max(aiStatus.total_eligible, status.total_library_items > 0 ? aiStatus.total_eligible : 0)
   const facePct = eligible > 0 ? Math.min(100, (aiStatus.face_done_count / eligible) * 100) : 0
   const scenePct = eligible > 0 ? Math.min(100, (aiStatus.scene_done_count / eligible) * 100) : 0
@@ -298,11 +314,15 @@ export function FooterStatusBar({
                   className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
                     aiIsRunning
                       ? 'bg-[#BF5AF2]/20 text-[#DA8FFF]'
-                      : aiIsPaused
-                        ? 'bg-[#FF9F0A]/20 text-[#FF9F0A]'
-                        : aiReadiness.any_ready && eligible > 0 && pendingAI === 0
-                          ? 'bg-[#30D158]/15 text-[#30D158]'
-                          : 'bg-white/[0.07] text-[#98989D]'
+                      : reidActive
+                        ? 'bg-[#0A84FF]/20 text-[#64D2FF]'
+                        : reidError
+                          ? 'bg-[#FF453A]/20 text-[#FF6961]'
+                          : aiIsPaused
+                            ? 'bg-[#FF9F0A]/20 text-[#FF9F0A]'
+                            : aiReadiness.any_ready && eligible > 0 && pendingAI === 0
+                              ? 'bg-[#30D158]/15 text-[#30D158]'
+                              : 'bg-white/[0.07] text-[#98989D]'
                   }`}
                 >
                   {aiReadiness.any_busy
@@ -311,11 +331,15 @@ export function FooterStatusBar({
                       ? '모델 미설치'
                       : aiIsRunning
                         ? `분석 중 ${aiPct.toFixed(1)}%`
-                        : aiIsPaused
-                          ? `일시정지 ${aiPct.toFixed(1)}%`
-                          : eligible > 0 && pendingAI === 0
-                            ? '분석 완료'
-                            : '시작 대기 (수동 실행)'}
+                        : reidActive
+                          ? reidShortLabel
+                          : reidError
+                            ? 'Re-ID 오류'
+                            : aiIsPaused
+                              ? `일시정지 ${aiPct.toFixed(1)}%`
+                              : eligible > 0 && pendingAI === 0
+                                ? '분석 완료'
+                                : '시작 대기 (수동 실행)'}
                 </span>
               </div>
 
@@ -370,6 +394,70 @@ export function FooterStatusBar({
                           : `AI 태그 +${aiStatus.tags_added.toLocaleString()}개`}
                       </div>
                     </div>
+
+                    {(reidActive || reidError || reid?.state === 'completed' || aiStatus.named_people_count > 0) && (
+                      <div className="col-span-2 rounded-lg bg-white/[0.03] border border-white/[0.06] p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between text-[10.5px]">
+                          <span className="text-[#D1D1D6] font-medium inline-flex items-center gap-1.5">
+                            {reidActive && <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF]" />}
+                            전체 인물 Re-ID 매칭
+                          </span>
+                          <span
+                            className={`tabular-nums font-medium ${
+                              reidError
+                                ? 'text-[#FF6961]'
+                                : reidActive
+                                  ? 'text-[#64D2FF]'
+                                  : reid?.state === 'completed'
+                                    ? 'text-[#30D158]'
+                                    : 'text-[#98989D]'
+                            }`}
+                          >
+                            {reid?.state === 'queued'
+                              ? '대기 중'
+                              : reid?.state === 'running'
+                                ? reidPct === 99
+                                  ? '결과 저장 중 99%'
+                                  : `진행 중 ${reidPct}%`
+                                : reid?.state === 'completed'
+                                  ? '완료 100%'
+                                  : reid?.state === 'error'
+                                    ? '매칭 실패'
+                                    : '대기'}
+                          </span>
+                        </div>
+                        <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              reidError
+                                ? 'bg-[#FF453A]'
+                                : reid?.state === 'completed'
+                                  ? 'bg-[#30D158]'
+                                  : reid?.state === 'queued'
+                                    ? 'bg-[#0A84FF]/70 animate-pulse'
+                                    : 'bg-[#0A84FF]'
+                            }`}
+                            style={{
+                              width:
+                                reid?.state === 'completed'
+                                  ? '100%'
+                                  : reid?.state === 'queued'
+                                    ? '100%'
+                                    : reid?.state === 'running'
+                                      ? `${Math.max(4, reidPct)}%`
+                                      : reidError
+                                        ? '100%'
+                                        : '0%',
+                            }}
+                          />
+                        </div>
+                        <div className="text-[10px] text-[#636366] tabular-nums">
+                          {reidError
+                            ? '등록은 저장됐지만 전체 Re-ID 재매칭에 실패했습니다. 인물·AI 탭에서 다시 시도할 수 있습니다.'
+                            : `등록 인물 ${aiStatus.named_people_count}명 기준 · 추출된 전체 얼굴 ${aiStatus.total_faces.toLocaleString()}개 자동 매칭`}
+                        </div>
+                      </div>
+                    )}
 
                     {(geoReady || geoEstimated > 0) && (
                       <div className="col-span-2 rounded-lg bg-white/[0.03] border border-white/[0.06] p-2.5 space-y-1.5">
@@ -786,6 +874,30 @@ export function FooterStatusBar({
             >
               <Cpu className="w-3 h-3" />
               <span className="tabular-nums">AI 대기 {pendingAI.toLocaleString()}건</span>
+            </button>
+          )}
+
+          {reidActive && (
+            <button
+              type="button"
+              onClick={() => setActivityOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 bg-[#0A84FF]/18 hover:bg-[#0A84FF]/28 text-[#64D2FF] transition shrink-0"
+              title="대표 얼굴 기준으로 전체 얼굴을 자동 매칭 중입니다. 클릭하여 상세 모니터 열기"
+            >
+              <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF]" />
+              <span className="tabular-nums font-medium">{reidShortLabel}</span>
+            </button>
+          )}
+
+          {reidError && (
+            <button
+              type="button"
+              onClick={() => setActivityOpen(true)}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 bg-[#FF453A]/18 hover:bg-[#FF453A]/28 text-[#FF6961] transition shrink-0"
+              title="전체 인물 Re-ID 매칭 중 오류가 발생했습니다. 클릭하여 확인"
+            >
+              <AlertTriangle className="w-3 h-3" />
+              <span>Re-ID 실패</span>
             </button>
           )}
 
