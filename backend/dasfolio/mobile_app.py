@@ -1322,7 +1322,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                   AND m3.captured_at IS NOT NULL AND m3.date_source IS NOT 'mtime'
             ) latest_captured_at,
             coalesce(
-                max(m.id) FILTER (WHERE m.id=a.cover_media_id),
+                max(m.id) FILTER (WHERE m.id=a.cover_media_id AND COALESCE(m.exclude_from_cover, 0)=0),
                 (
                     SELECT m2.id
                     FROM album_items ai2

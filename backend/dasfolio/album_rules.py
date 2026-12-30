@@ -133,7 +133,8 @@ def select_dashboard_featured_rows(
         by_id = {
             int(r["id"]): r
             for r in conn.execute(
-                f"SELECT m.* FROM media_items m WHERE m.id IN ({placeholders})",
+                f"SELECT m.* FROM media_items m WHERE m.id IN ({placeholders}) "
+                f"AND {visible_where} AND COALESCE(m.exclude_from_cover, 0) = 0",
                 picked_ids,
             ).fetchall()
         }

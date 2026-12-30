@@ -3215,7 +3215,15 @@ def create_app(
                                  AND m3.date_source IS NOT 'mtime'
                            ) AS latest_captured_at,
                            COALESCE(
-                               a.cover_media_id,
+                               (
+                                   SELECT mc.id
+                                   FROM media_items mc
+                                   WHERE mc.id = a.cover_media_id
+                                     AND mc.is_missing = 0
+                                     AND mc.hidden = 0
+                                     AND COALESCE(mc.exclude_from_cover, 0) = 0
+                                   LIMIT 1
+                               ),
                                (
                                    SELECT m.id
                                    FROM album_items ai2

@@ -1508,6 +1508,11 @@ export default function App() {
         albumId,
         mediaId == null ? { clear_cover: true } : { cover_media_id: mediaId },
       )
+      if (mediaId != null) {
+        setItems((prev) =>
+          prev.map((m) => (m.id === mediaId ? { ...m, exclude_from_cover: 0 } : m)),
+        )
+      }
       const res = await api.listAlbums()
       setAlbums(res.albums)
       const albName = res.albums.find((a) => a.id === albumId)?.name || '앨범'

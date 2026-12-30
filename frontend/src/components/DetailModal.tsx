@@ -132,15 +132,17 @@ export function DetailModal({
     loadDetail(mediaId)
   }, [mediaId])
 
-  async function updateField(patch: Record<string, unknown>) {
-    if (!item || item.id !== mediaId) return
+  async function updateField(patch: Record<string, unknown>): Promise<boolean> {
+    if (!item || item.id !== mediaId) return false
     const targetId = item.id
     try {
       await api.patchMedia(targetId, patch)
       await loadDetail(targetId)
       onUpdated()
+      return true
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '변경 사항을 저장할 수 없습니다.')
+      return false
     }
   }
 
@@ -640,12 +642,14 @@ export function DetailModal({
                 type="button"
                 onClick={async () => {
                   const next = !item.exclude_from_cover
-                  await updateField({ exclude_from_cover: next })
-                  onNotify(
-                    next
-                      ? '이 사진을 대시보드·앨범 대표사진 후보에서 제외했습니다.'
-                      : '이 사진의 대표사진 제외 설정을 해제했습니다.',
-                  )
+                  const ok = await updateField({ exclude_from_cover: next })
+                  if (ok) {
+                    onNotify(
+                      next
+                        ? '이 사진을 대시보드·앨범 대표사진 후보에서 제외했습니다.'
+                        : '이 사진의 대표사진 제외 설정을 해제했습니다.',
+                    )
+                  }
                 }}
                 className={`w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-[11px] font-medium transition border ${
                   item.exclude_from_cover

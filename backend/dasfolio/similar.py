@@ -352,12 +352,20 @@ class PhotoStacks:
                 return skip_json, int(raw_total) - len(skip)
 
             if cache is not None:
-                cache_key = ("photo_stacks_page", where, tuple(args), order)
+                domains = PhotoStacks._page_domains(where)
+                rev_before = cache.revisions.snapshot(domains)
+                stack_row = conn.execute("SELECT revision FROM photo_stack_state LIMIT 1").fetchone()
+                stack_db_rev = int(stack_row[0]) if stack_row is not None else 0
+                cache_key = ("photo_stacks_page", stack_db_rev, where, tuple(args), order)
                 skip_json, total = cache.get_or_compute(
                     cache_key,
-                    PhotoStacks._page_domains(where),
+                    domains,
                     _compute_skip_and_total,
                 )
+                # If a concurrent write occurred while we acquired the snapshot or checked cache,
+                # recompute directly on our consistent read snapshot so skip_json & rows match 100%.
+                if cache.revisions.snapshot(domains) != rev_before:
+                    skip_json, total = _compute_skip_and_total()
             else:
                 skip_json, total = _compute_skip_and_total()
 
