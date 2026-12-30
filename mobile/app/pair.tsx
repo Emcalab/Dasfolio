@@ -294,7 +294,9 @@ export default function PairScreen() {
                 <TextInput
                   value={deviceName}
                   onChangeText={setDeviceName}
-                  placeholder="예: 내 iPhone 16 Pro"
+                  placeholder={
+                    Platform.OS === 'android' ? '예: 내 Galaxy S25' : '예: 내 iPhone 16 Pro'
+                  }
                   placeholderTextColor={colors.textMuted}
                   style={[
                     styles.input,

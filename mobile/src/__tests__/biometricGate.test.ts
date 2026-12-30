@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   AUTH_TYPE_FACIAL,
   AUTH_TYPE_FINGERPRINT,
+  canEnableAppLock,
   resolveBiometricLabel,
 } from '../security/biometricLabel.ts'
 
@@ -64,4 +65,36 @@ test('resolveBiometricLabel returns Face ID / Touch ID on iOS and falls back whe
     }),
     '기기 암호',
   )
+})
+
+test('canEnableAppLock blocks lock on devices without any lock and blocks strict biometric when unenrolled', () => {
+  const noLock = canEnableAppLock({
+    available: false,
+    deviceHasLock: false,
+    strictBiometricOnly: false,
+  })
+  assert.equal(noLock.allowed, false)
+  assert.match(noLock.reason || '', /화면 잠금/)
+
+  const pinOnly = canEnableAppLock({
+    available: false,
+    deviceHasLock: true,
+    strictBiometricOnly: false,
+  })
+  assert.equal(pinOnly.allowed, true)
+
+  const strictWithoutBio = canEnableAppLock({
+    available: false,
+    deviceHasLock: true,
+    strictBiometricOnly: true,
+  })
+  assert.equal(strictWithoutBio.allowed, false)
+  assert.match(strictWithoutBio.reason || '', /생체 인증/)
+
+  const bioReady = canEnableAppLock({
+    available: true,
+    deviceHasLock: true,
+    strictBiometricOnly: true,
+  })
+  assert.equal(bioReady.allowed, true)
 })

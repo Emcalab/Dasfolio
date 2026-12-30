@@ -9,6 +9,7 @@ import { EmptyState, FilterPill, ScreenHeader, SectionCard } from '@/components/
 import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
+import { canEnableAppLock } from '@/security/biometricLabel'
 import { useTheme } from '@/theme/ThemeProvider'
 import { TABULAR_NUMS } from '@/theme/tokens'
 import { formatBytes, type MobileDashboardPayload, type MobileStatusPayload, type MobileAuditSummaryPayload } from '@contracts/types'
@@ -182,8 +183,60 @@ export default function Overview() {
           <Text style={text}>{meta?.displayName} · {meta && ({ owner: '소유자', friend_curate: '편집 가능', friend_readonly: '읽기 전용' })[meta.preset]}</Text>
           <Text style={detail}>카탈로그 세대 {status?.catalog_epoch ?? meta?.catalogEpoch}</Text>
           <View style={[divider, styles.card]}>
-            {toggle('생체 인증 잠금', 'biometricLockEnabled')}
-            {toggle('생체 인증만 허용', 'strictBiometricOnly')}
+            <View style={styles.row}>
+              <Text style={text}>앱 잠금 (생체 인증 · 기기 암호)</Text>
+              <Switch
+                value={prefs.biometricLockEnabled}
+                onValueChange={(nextVal) =>
+                  run(async () => {
+                    if (nextVal) {
+                      const cap = await getBiometricCapability()
+                      const check = canEnableAppLock({
+                        available: cap.available,
+                        deviceHasLock: cap.deviceHasLock,
+                        strictBiometricOnly: false,
+                      })
+                      if (!check.allowed) {
+                        Alert.alert('앱 잠금 설정 불가', check.reason)
+                        return
+                      }
+                      await updatePrefs({ biometricLockEnabled: true })
+                    } else {
+                      await updatePrefs({ biometricLockEnabled: false, strictBiometricOnly: false })
+                    }
+                  })
+                }
+                thumbColor="#FFFFFF"
+                trackColor={{ false: colors.borderStrong, true: colors.accent }}
+              />
+            </View>
+            {prefs.biometricLockEnabled ? (
+              <View style={styles.row}>
+                <Text style={text}>생체 인증만 허용 (기기 암호 제외)</Text>
+                <Switch
+                  value={prefs.strictBiometricOnly}
+                  onValueChange={(nextVal) =>
+                    run(async () => {
+                      if (nextVal) {
+                        const cap = await getBiometricCapability()
+                        const check = canEnableAppLock({
+                          available: cap.available,
+                          deviceHasLock: cap.deviceHasLock,
+                          strictBiometricOnly: true,
+                        })
+                        if (!check.allowed) {
+                          Alert.alert('생체 인증 미등록', check.reason)
+                          return
+                        }
+                      }
+                      await updatePrefs({ strictBiometricOnly: nextVal })
+                    })
+                  }
+                  thumbColor="#FFFFFF"
+                  trackColor={{ false: colors.borderStrong, true: colors.accent }}
+                />
+              </View>
+            ) : null}
           </View>
           <Text style={[detail, divider]}>화면 테마</Text>
           <View style={styles.choices}>
