@@ -1,6 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
+import { api } from '../api'
 import { SelfDiagnosticModal } from './SelfDiagnosticModal'
+import { SelfDiagnosticSettings } from './SelfDiagnosticSettings'
 import type { SystemDiagnosticsReport } from '../types'
 
 const sampleReport: SystemDiagnosticsReport = {
@@ -63,5 +65,36 @@ describe('SelfDiagnosticModal', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '자동 복구 시작' }))
     expect(onConfirmHeal).toHaveBeenCalledWith(true)
+  })
+})
+
+describe('SelfDiagnosticSettings', () => {
+  it('loads diagnostics, runs one-click self-heal, and persists auto_self_heal toggle', async () => {
+    const getSpy = vi.spyOn(api, 'getSystemDiagnostics').mockResolvedValue(sampleReport)
+    const healSpy = vi.spyOn(api, 'runSystemSelfHeal').mockResolvedValue({
+      ok: true,
+      healed_actions: ['저장소 읽기 잠금 해제'],
+      summary: '저장소 읽기 잠금 해제',
+      auto_self_heal: false,
+      diagnostics: { ...sampleReport, status: 'ok', issues: [] },
+    })
+    const patchSpy = vi.spyOn(api, 'patchRuntimeSettings').mockResolvedValue({
+      runtime: {} as never,
+    })
+
+    render(<SelfDiagnosticSettings isLocalClient={true} onNotify={vi.fn()} />)
+    expect(await screen.findByText('sample_photo.jpg')).toBeInTheDocument()
+    expect(getSpy).toHaveBeenCalled()
+
+    // Toggle auto_self_heal setting
+    const toggle = screen.getByRole('checkbox')
+    fireEvent.click(toggle)
+    await waitFor(() => expect(patchSpy).toHaveBeenCalledWith({ auto_self_heal: true }))
+
+    // Trigger manual self-heal
+    fireEvent.click(screen.getByRole('button', { name: '지금 자동 복구 실행' }))
+    await waitFor(() => expect(healSpy).toHaveBeenCalledWith('all'))
+    expect(await screen.findByText('현재 감지된 멈춤·잠김 이상이 없습니다.')).toBeInTheDocument()
+    vi.restoreAllMocks()
   })
 })

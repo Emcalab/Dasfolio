@@ -380,3 +380,41 @@ def test_face_action_history_record_and_undo_lifecycle(
         with state.db.read() as conn:
             f2 = conn.execute("SELECT match_state FROM face_detections WHERE id=?", (fid2,)).fetchone()
             assert f2["match_state"] == "unassigned"
+
+        # 6. Label fid1 again, toggle group mode, rename, review_reject fid2 -> undo each in reverse
+        r_lbl2 = client.post(
+            "/api/ai/faces/label",
+            json={"face_id": fid1, "name": "동호회A", "add_as_prototype": True, "run_reid_now": False},
+        )
+        assert r_lbl2.status_code == 200
+        pid2 = r_lbl2.json()["person_id"]
+
+        assert client.patch(f"/api/ai/people/{pid2}", json={"is_group": True}).status_code == 200
+        assert client.patch(f"/api/ai/people/{pid2}", json={"name": "동호회B", "expected_name": "동호회A"}).status_code == 200
+
+        with state.db.write() as conn:
+            conn.execute(
+                "UPDATE face_detections SET person_id=?, match_state='needs_review', match_score=0.61 WHERE id=?",
+                (pid2, fid2),
+            )
+        assert client.post(f"/api/ai/faces/{fid2}/review", json={"action": "reject", "expected_person_id": pid2}).status_code == 200
+
+        h_latest = client.get("/api/ai/faces/history?include_undone=false").json()["items"]
+        types = [it["action_type"] for it in h_latest[:4]]
+        assert types == ["review_reject", "rename", "group_toggle", "label"]
+
+        # Undo review_reject -> fid2 returns to needs_review for pid2
+        assert client.post(f"/api/ai/faces/history/{h_latest[0]['id']}/undo").status_code == 200
+        with state.db.read() as conn:
+            f2_restored = conn.execute("SELECT person_id, match_state FROM face_detections WHERE id=?", (fid2,)).fetchone()
+            assert (f2_restored["person_id"], f2_restored["match_state"]) == (pid2, "needs_review")
+
+        # Undo rename -> back to '동호회A'
+        assert client.post(f"/api/ai/faces/history/{h_latest[1]['id']}/undo").status_code == 200
+        with state.db.read() as conn:
+            assert conn.execute("SELECT name FROM people WHERE id=?", (pid2,)).fetchone()["name"] == "동호회A"
+
+        # Undo group_toggle -> back to is_group=0
+        assert client.post(f"/api/ai/faces/history/{h_latest[2]['id']}/undo").status_code == 200
+        with state.db.read() as conn:
+            assert conn.execute("SELECT is_group FROM people WHERE id=?", (pid2,)).fetchone()["is_group"] == 0

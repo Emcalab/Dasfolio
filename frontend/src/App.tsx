@@ -3132,6 +3132,8 @@ export default function App() {
                               />
 
                               <button
+                                type="button"
+                                aria-label={`${item.filename} 선택`}
                                 onClick={(e) => toggleSelect(idx, item.id, e)}
                                 className={`absolute top-2 left-2 w-5 h-5 rounded-full border flex items-center justify-center transition ${
                                   selected

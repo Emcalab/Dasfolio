@@ -254,3 +254,95 @@ def test_smart_hierarchical_korean_and_storage_search(
         res_eu = client.get("/api/media", params={"q": "유럽"}).json()
         assert res_eu["total"] == 1
         assert res_eu["items"][0]["filename"] == "EIFFEL_001.jpg"
+
+
+def test_album_save_selection_priority_and_latest_captured_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    cfg_dir = tmp_path / "cfg_album_prio"
+    das_dir = tmp_path / "das_prio"
+    (das_dir / "Trip").mkdir(parents=True)
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+
+    for idx in range(3):
+        Image.new("RGB", (320, 240), (40 + idx * 50, 90, 180)).save(
+            das_dir / "Trip" / f"IMG_{idx + 1:03d}.jpg",
+            format="JPEG",
+        )
+
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        st_res = client.post(
+            "/api/storages",
+            json={"name": "TripDAS", "root_abs_path": str(das_dir), "start_scan_now": False},
+        )
+        assert st_res.status_code == 200
+        sid = st_res.json()["id"]
+
+        client.post("/api/indexer/start", json={"job_type": "incremental"})
+        for _ in range(80):
+            if client.get("/api/indexer/status").json()["state"] in ("completed", "idle"):
+                break
+            time.sleep(0.05)
+
+        items = sorted(client.get("/api/media").json()["items"], key=lambda x: x["filename"])
+        assert len(items) == 3
+        id1, id2, id3 = items[0]["id"], items[1]["id"], items[2]["id"]
+
+        # Assign distinct capture dates: id1=2017 EXIF, id2=2025 EXIF, id3=2026 mtime (should be ignored)
+        with app.state.dasfolio.db.write() as conn:
+            conn.execute(
+                "UPDATE media_items SET captured_at = '2017-08-06T03:09:58+00:00', date_source = 'exif' WHERE id = ?",
+                (id1,),
+            )
+            conn.execute(
+                "UPDATE media_items SET captured_at = '2025-03-10T12:00:00+00:00', date_source = 'exif' WHERE id = ?",
+                (id2,),
+            )
+            conn.execute(
+                "UPDATE media_items SET captured_at = '2026-12-30T00:00:00+00:00', date_source = 'mtime' WHERE id = ?",
+                (id3,),
+            )
+
+        # 1) Explicit media_ids MUST strictly override folders & filter (only 1 selected photo added, never whole folder!)
+        r_sel = client.post(
+            "/api/albums/save-from-filter",
+            json={
+                "mode": "create",
+                "name": "단일 선택 앨범",
+                "media_ids": [id1],
+                "folders": [{"storage_id": sid, "dir_path": "Trip"}],
+                "filter": {"storage_id": sid, "dir_path": "Trip"},
+                "auto_add": False,
+            },
+        )
+        assert r_sel.status_code == 200
+        sel_data = r_sel.json()
+        assert sel_data["added_count"] == 1
+        assert sel_data["total_in_album"] == 1
+
+        # 2) Explicit media_ids + auto_add=True must be rejected with 422
+        r_bad = client.post(
+            "/api/albums/save-from-filter",
+            json={
+                "mode": "append",
+                "album_id": sel_data["album_id"],
+                "media_ids": [id2],
+                "auto_add": True,
+            },
+        )
+        assert r_bad.status_code == 422
+
+        # 3) Create second album with id2 (2025 EXIF) and id3 (2026 mtime) -> latest_captured_at must ignore mtime
+        r_alb2 = client.post(
+            "/api/albums",
+            json={"name": "2025 스냅", "description": "", "media_ids": [id2, id3]},
+        )
+        assert r_alb2.status_code == 200
+        alb2_id = r_alb2.json()["id"]
+
+        albums = {a["id"]: a for a in client.get("/api/albums").json()["albums"]}
+        assert albums[sel_data["album_id"]]["latest_captured_at"] == "2017-08-06T03:09:58+00:00"
+        assert albums[alb2_id]["latest_captured_at"] == "2025-03-10T12:00:00+00:00"

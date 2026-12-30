@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { api } from '../api'
@@ -678,5 +678,241 @@ describe('App Sidebar Actions', () => {
     fireEvent.click(screen.getByText('Tokyo'))
     fireEvent.click(await screen.findByRole('button', { name: /← 폴더 목록으로 돌아가기/ }))
     expect((await screen.findByLabelText('Tokyo 연동 선택') as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('sorts albums by updated, captured, Korean name, and photo count with persistence', async () => {
+    window.localStorage.removeItem('dasfolio_album_sort')
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        {
+          id: 1,
+          name: 'Charlie',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 50,
+          updated_at: '2026-12-28T00:00:00Z',
+          latest_captured_at: '2018-05-01T00:00:00Z',
+        },
+        {
+          id: 2,
+          name: '하늘 여행',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 10,
+          updated_at: '2026-12-30T00:00:00Z',
+          latest_captured_at: '2026-09-10T00:00:00Z',
+        },
+        {
+          id: 3,
+          name: '가람 스냅',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 120,
+          updated_at: '2026-12-29T00:00:00Z',
+          latest_captured_at: '2022-03-15T00:00:00Z',
+        },
+      ],
+    })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    await screen.findByText('하늘 여행')
+
+    const readAlbumTitles = () =>
+      Array.from(document.querySelectorAll('.grid .font-medium')).map((el) => el.textContent)
+
+    // Default: updated_at descending -> 하늘 여행 (12-30), 가람 스냅 (12-29), Charlie (12-28)
+    expect(readAlbumTitles()).toEqual(['하늘 여행', '가람 스냅', 'Charlie'])
+
+    // 최근 촬영일순 -> 하늘 여행 (2026), 가람 스냅 (2022), Charlie (2018)
+    fireEvent.click(screen.getByRole('button', { name: '최근 촬영일순' }))
+    expect(readAlbumTitles()).toEqual(['하늘 여행', '가람 스냅', 'Charlie'])
+
+    // 이름순 (ㄱㄴㄷ) -> 가람 스냅, 하늘 여행, Charlie
+    fireEvent.click(screen.getByRole('button', { name: '이름순 (ㄱㄴㄷ)' }))
+    expect(readAlbumTitles()).toEqual(['가람 스냅', '하늘 여행', 'Charlie'])
+    expect(window.localStorage.getItem('dasfolio_album_sort')).toBe('name')
+
+    // 사진 많은 순 -> 가람 스냅 (120), Charlie (50), 하늘 여행 (10)
+    fireEvent.click(screen.getByRole('button', { name: '사진 많은 순' }))
+    expect(readAlbumTitles()).toEqual(['가람 스냅', 'Charlie', '하늘 여행'])
+  })
+
+  it('sends only selected media_ids when saving a single selected photo inside a folder', async () => {
+    vi.spyOn(api, 'listStorages').mockResolvedValue({
+      storages: [
+        {
+          id: 1,
+          name: 'TestDAS',
+          volume_uuid: 'VOL-1',
+          volume_name: 'TestDAS',
+          root_rel_path: '',
+          root_abs_path: '/tmp/TestDAS',
+          last_mount_path: '/tmp',
+          preview_cache_dir: null,
+          thumb_location: 'local',
+          exclude_patterns: [],
+          status: 'online',
+          auto_sync_enabled: 0,
+          last_seen_at: null,
+          last_synced_at: null,
+          last_backup_at: null,
+          item_count: 2,
+          raw_count: 0,
+          total_bytes: 2048,
+        },
+      ],
+    })
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        {
+          id: 9,
+          name: '가족 베스트',
+          description: '',
+          cover_media_id: null,
+          effective_cover_id: null,
+          item_count: 10,
+        },
+      ],
+    })
+    vi.spyOn(api, 'queryMedia').mockResolvedValue({
+      items: [
+        {
+          id: 501,
+          storage_id: 1,
+          storage_status: 'online',
+          rel_path: '2025/a.jpg',
+          dir_path: '2025',
+          filename: 'a.jpg',
+          stem: 'a',
+          ext: '.jpg',
+          media_type: 'photo',
+          pair_group_id: null,
+          file_size: 1024,
+          captured_at: '2025-05-01T10:00:00Z',
+          date_source: 'exif',
+          capture_year: 2025,
+          capture_month: 5,
+          capture_day: 1,
+          camera_make: null,
+          camera_model: null,
+          lens_model: null,
+          focal_length: null,
+          aperture: null,
+          shutter_speed: null,
+          iso: null,
+          width: 1200,
+          height: 800,
+          duration_sec: null,
+          video_codec: null,
+          gps_lat: null,
+          gps_lon: null,
+          gps_source: null,
+          gps_confidence: null,
+          place_country: null,
+          place_admin1: null,
+          place_admin2: null,
+          place_display: null,
+          favorite: 0,
+          rating: 0,
+          pick_flag: 'none',
+          hidden: 0,
+          thumb_url: '/api/media/501/thumb',
+          preview_url: '/api/media/501/preview',
+          original_url: '/api/media/501/original',
+          is_online: true,
+        },
+        {
+          id: 502,
+          storage_id: 1,
+          storage_status: 'online',
+          rel_path: '2025/b.jpg',
+          dir_path: '2025',
+          filename: 'b.jpg',
+          stem: 'b',
+          ext: '.jpg',
+          media_type: 'photo',
+          pair_group_id: null,
+          file_size: 1024,
+          captured_at: '2025-05-01T10:01:00Z',
+          date_source: 'exif',
+          capture_year: 2025,
+          capture_month: 5,
+          capture_day: 1,
+          camera_make: null,
+          camera_model: null,
+          lens_model: null,
+          focal_length: null,
+          aperture: null,
+          shutter_speed: null,
+          iso: null,
+          width: 1200,
+          height: 800,
+          duration_sec: null,
+          video_codec: null,
+          gps_lat: null,
+          gps_lon: null,
+          gps_source: null,
+          gps_confidence: null,
+          place_country: null,
+          place_admin1: null,
+          place_admin2: null,
+          place_display: null,
+          favorite: 0,
+          rating: 0,
+          pick_flag: 'none',
+          hidden: 0,
+          thumb_url: '/api/media/502/thumb',
+          preview_url: '/api/media/502/preview',
+          original_url: '/api/media/502/original',
+          is_online: true,
+        },
+      ],
+      total: 2,
+      has_more: false,
+      next_cursor: null,
+    })
+    const saveSpy = vi.spyOn(api, 'saveToAlbumFromFilter').mockResolvedValue({
+      ok: true,
+      album_id: 9,
+      album_name: '가족 베스트',
+      added_count: 1,
+      total_in_album: 11,
+    })
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('2025년')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('2025년'))
+    await screen.findByAltText('a.jpg')
+
+    // Click checkbox on first photo only (id 501)
+    fireEvent.click(screen.getByLabelText('a.jpg 선택'))
+
+    // Bottom bar clearly shows '선택 1장 앨범에 저장' while top bar shows '필터 전체 앨범에 저장'
+    expect(screen.getByText('필터 전체 앨범에 저장')).toBeInTheDocument()
+    fireEvent.click(await screen.findByText('선택 1장 앨범에 저장'))
+    expect(await screen.findByText('선택한 1장 앨범에 저장')).toBeInTheDocument()
+
+    const dialog = screen.getByRole('dialog', { name: '앨범에 저장' })
+    fireEvent.click(within(dialog).getByText(/기존 앨범에 추가/))
+    fireEvent.click(within(dialog).getByText('가족 베스트'))
+    fireEvent.click(within(dialog).getByText('선택 1장 추가'))
+
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'append',
+          album_id: 9,
+          media_ids: [501],
+          filter: undefined,
+          folders: [],
+          auto_add: false,
+          recursive: false,
+        }),
+      ),
+    )
   })
 })
