@@ -892,7 +892,9 @@ describe('App Sidebar Actions', () => {
     fireEvent.click(screen.getByLabelText('a.jpg 선택'))
 
     // Bottom bar clearly shows '선택 1장 앨범에 저장' while top bar shows '필터 전체 앨범에 저장'
+    // and no redundant quick-add '넣기' button is shown
     expect(screen.getByText('필터 전체 앨범에 저장')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '넣기' })).not.toBeInTheDocument()
     fireEvent.click(await screen.findByText('선택 1장 앨범에 저장'))
     expect(await screen.findByText('선택한 1장 앨범에 저장')).toBeInTheDocument()
 

@@ -272,7 +272,6 @@ export default function App() {
   const [showAIInstallModal, setShowAIInstallModal] = useState(false)
   const [showAddStorageModal, setShowAddStorageModal] = useState(false)
   const [batchTagInput, setBatchTagInput] = useState('')
-  const [batchAlbumId, setBatchAlbumId] = useState<string>('')
 
   const [rawSummary, setRawSummary] = useState<{
     summary: { total_raw: number; total_bytes: number; paired_count: number; raw_only_count: number }
@@ -4146,34 +4145,6 @@ export default function App() {
               <Link2 className="w-3 h-3" />
               링크 공유
             </button>
-          )}
-
-          {albums.length > 0 && (
-            <div className="flex items-center gap-1">
-              <select
-                value={batchAlbumId}
-                onChange={(e) => setBatchAlbumId(e.target.value)}
-                className="rounded-md bg-[#111113] border border-white/[0.1] px-2 py-1 text-xs"
-              >
-                <option value="">앨범...</option>
-                {albumsSortedByName.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                disabled={!batchAlbumId}
-                onClick={() => {
-                  if (!batchAlbumId) return
-                  runBatch({ add_album_id: Number(batchAlbumId) })
-                  setBatchAlbumId('')
-                }}
-                className="px-2 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 text-[#F5F5F7]"
-              >
-                넣기
-              </button>
-            </div>
           )}
 
           <button
