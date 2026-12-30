@@ -1312,7 +1312,15 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     @app.get(BASE + "/albums")
     def albums(device=library):
-        return {"albums": rows(f"""SELECT a.id,a.name,a.description,count(m.id) media_count,
+        return {"albums": rows(f"""SELECT a.id,a.name,a.description,a.updated_at,count(m.id) media_count,
+            (
+                SELECT MAX(m3.captured_at)
+                FROM album_items ai3
+                JOIN media_items m3 ON m3.id=ai3.media_id
+                WHERE ai3.album_id=a.id AND m3.is_missing=0 AND m3.hidden=0
+                  AND m3.index_stage='geocoded' AND m3.index_error IS NULL
+                  AND m3.captured_at IS NOT NULL AND m3.date_source IS NOT 'mtime'
+            ) latest_captured_at,
             coalesce(
                 max(m.id) FILTER (WHERE m.id=a.cover_media_id),
                 (
@@ -1329,7 +1337,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             ) cover_media_id
             FROM albums a LEFT JOIN album_items i ON i.album_id=a.id
             LEFT JOIN media_items m ON m.id=i.media_id AND {VISIBLE}
-            GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0 ORDER BY a.sort_order,a.id""")}
+            GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0 ORDER BY a.sort_order ASC, a.updated_at DESC, a.id DESC""")}
 
     def save(req, device):
         with state.db.write() as conn:

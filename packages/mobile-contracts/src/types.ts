@@ -233,6 +233,8 @@ export interface MobileAlbumItem {
   description: string
   media_count: number
   cover_media_id: number | null
+  updated_at?: string | null
+  latest_captured_at?: string | null
 }
 
 export interface MobileSmartCategoryItem {

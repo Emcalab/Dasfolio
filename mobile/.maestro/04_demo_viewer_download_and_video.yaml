@@ -1,5 +1,5 @@
 appId: com.emcalab.dasfolio
-name: "Dasfolio E2E: Demo Mode Viewer Download, Video, and All Tabs"
+name: "Dasfolio E2E: Library-First, Album Sort & Size, Viewer Download & Video"
 ---
 - launchApp:
     clearState: true
@@ -7,27 +7,61 @@ name: "Dasfolio E2E: Demo Mode Viewer Download, Video, and All Tabs"
     visible: "서버 없이 데모 모드로 체험하기"
     timeout: 15000
 - tapOn: "서버 없이 데모 모드로 체험하기"
+# 1. Lands directly on 보관함 (Tab 1)
 - extendedWaitUntil:
-    visible: "사진"
+    visible: "2026 여행 하이라이트"
     timeout: 10000
+- assertVisible: "최근 수정순"
+- assertVisible: "2열"
+- takeScreenshot: "e2e_01_library_2col"
+# 2. Test 4-way album sort & 2/3/4 column size toggle
+- tapOn: "촬영일순"
+- tapOn: "이름순"
+- tapOn: "사진 많은순"
+- tapOn: "2열"
+- extendedWaitUntil:
+    visible: "3열"
+    timeout: 5000
+- takeScreenshot: "e2e_02_library_3col_sorted"
+- tapOn: "3열"
+- extendedWaitUntil:
+    visible: "4열"
+    timeout: 5000
+- takeScreenshot: "e2e_03_library_4col"
+- tapOn: "4열"
+- extendedWaitUntil:
+    visible: "2열"
+    timeout: 5000
+# 3. Open album detail & test inner folder view + column toggle
+- tapOn: "2026 여행 하이라이트"
+- extendedWaitUntil:
+    visible: "4개"
+    timeout: 10000
+- tapOn: "폴더별 보기 (3)"
+- extendedWaitUntil:
+    visible: "Seoul"
+    timeout: 8000
+- tapOn: "2열"
+- extendedWaitUntil:
+    visible: "3열"
+    timeout: 5000
+- takeScreenshot: "e2e_04_album_folders_3col"
+- back
+# 4. Switch to 사진 tab -> Viewer -> Info -> Download -> Video
+- tapOn: "사진"
 - extendedWaitUntil:
     visible: "DNG"
     timeout: 10000
-- takeScreenshot: "e2e_01_demo_photos_grid"
-# Open first photo (IMG_1001.DNG)
 - tapOn: "DNG"
 - extendedWaitUntil:
     visible: "IMG_1001.DNG"
     timeout: 10000
-- takeScreenshot: "e2e_02_viewer_photo"
-# Tap Info button (rightmost bottom bar button) and close sheet
 - tapOn:
     point: "86%,94%"
 - extendedWaitUntil:
     visible: "iPhone 16 Pro"
     timeout: 5000
 - back
-# Tap Download button (4th bottom bar button) and grant permission if prompted
 - tapOn:
     point: "68%,94%"
 - tapOn:
@@ -37,11 +71,9 @@ name: "Dasfolio E2E: Demo Mode Viewer Download, Video, and All Tabs"
     visible: "저장 완료"
     timeout: 10000
 - assertNotVisible: "저장 실패"
-- takeScreenshot: "e2e_03_download_success"
 - tapOn:
     text: "확인|OK"
     optional: true
-# Close viewer and test Video item
 - back
 - extendedWaitUntil:
     visible: "동영상"
@@ -57,19 +89,8 @@ name: "Dasfolio E2E: Demo Mode Viewer Download, Video, and All Tabs"
 - extendedWaitUntil:
     visible: "데모 모드 샘플 동영상 · Mac 서버 연결 시 재생"
     timeout: 8000
-- takeScreenshot: "e2e_04_viewer_video"
 - back
-# Test all remaining tabs (보관함 -> 앨범, 검색, 인물, 지도, 개요)
-- tapOn: "보관함"
-- extendedWaitUntil:
-    visible: "2026 여행 하이라이트"
-    timeout: 10000
-- tapOn: "2026 여행 하이라이트"
-- extendedWaitUntil:
-    visible: "4개"
-    timeout: 10000
-- takeScreenshot: "e2e_05_album_detail"
-- back
+# 5. Remaining tabs (검색, 인물, 지도, 개요)
 - tapOn: "검색"
 - extendedWaitUntil:
     visible: "검색"
@@ -83,8 +104,7 @@ name: "Dasfolio E2E: Demo Mode Viewer Download, Video, and All Tabs"
     visible: "지도"
     timeout: 10000
 - tapOn: "개요"
-- scrollUntilVisible:
-    element: "자동 백업"
-    direction: DOWN
+- extendedWaitUntil:
+    visible: "Dasfolio 데모 체험"
     timeout: 10000
-- takeScreenshot: "e2e_06_overview"
+- takeScreenshot: "e2e_05_overview"

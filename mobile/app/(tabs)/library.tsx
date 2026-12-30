@@ -1,15 +1,23 @@
 import React, { useCallback, useMemo, useState } from 'react'
-import { Alert, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { Alert, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native'
 import { Image } from 'expo-image'
 import { router, useFocusEffect } from 'expo-router'
 import { SafeAreaView } from 'react-native-safe-area-context'
-import { ChevronDown, ChevronRight, Folder, FolderOpen, Hash } from 'lucide-react-native'
+import { ChevronDown, ChevronRight, Folder, FolderOpen, Grid2x2, Grid3x3, Hash, LayoutGrid } from 'lucide-react-native'
 import { buildMediaImageSource, mobileApi } from '@/api/client'
 import { EmptyState, FilterPill, ScreenHeader, SectionCard } from '@/components/MinimalPrimitives'
 import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
 import { useTheme } from '@/theme/ThemeProvider'
 import { TABULAR_NUMS } from '@/theme/tokens'
+import {
+  ALBUM_SORT_OPTIONS,
+  getAlbumCardMetrics,
+  nextAlbumColumns,
+  normalizeAlbumColumns,
+  normalizeAlbumSort,
+  sortMobileAlbums,
+} from '@/utils/albumGrid'
 import {
   describeFilterChips,
   formatBytes,
@@ -104,8 +112,14 @@ function load(tab: number) {
 }
 
 export default function Library() {
+  const { width } = useWindowDimensions()
   const writable = useSessionStore((s) => s.hasScope('curate:write'))
   const folders = useSessionStore((s) => s.hasScope('search:folders'))
+  const prefs = useSessionStore((s) => s.prefs)
+  const updatePrefs = useSessionStore((s) => s.updatePrefs)
+  const albumSort = normalizeAlbumSort(prefs.albumSort)
+  const albumColumns = normalizeAlbumColumns(prefs.albumColumns)
+  const cardMetrics = useMemo(() => getAlbumCardMetrics(albumColumns, width, 16), [albumColumns, width])
   const tabs = ['앨범', '태그', '스마트 카테고리', 'RAW 보관함', ...(folders ? ['폴더'] : [])]
   const [creating, setCreating] = useState(false)
   const [name, setName] = useState('')
@@ -182,6 +196,11 @@ export default function Library() {
       </Pressable>
     )
   }
+
+  const sortedAlbums = useMemo(
+    () => (data && 'albums' in data ? sortMobileAlbums(data.albums, albumSort) : []),
+    [data, albumSort],
+  )
 
   const folderRoots = useMemo(
     () => (data && 'directories' in data ? buildMobileFolderTree(data.directories) : []),
@@ -284,14 +303,45 @@ export default function Library() {
       <ScreenHeader
         title="보관함"
         right={
-          writable && tab === 0 ? (
-            <FilterPill
-              label="새 앨범"
-              onPress={() => {
-                setName('')
-                setCreating(true)
-              }}
-            />
+          tab === 0 ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Pressable
+                hitSlop={8}
+                accessibilityLabel={`앨범 보기 크기 ${albumColumns}열`}
+                onPress={() => void updatePrefs({ albumColumns: nextAlbumColumns(albumColumns) })}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 999,
+                  backgroundColor: colors.surfaceElevated,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: colors.borderStrong,
+                }}
+              >
+                {albumColumns === 2 ? (
+                  <Grid2x2 size={14} color={colors.text} />
+                ) : albumColumns === 3 ? (
+                  <Grid3x3 size={14} color={colors.text} />
+                ) : (
+                  <LayoutGrid size={14} color={colors.text} />
+                )}
+                <Text style={[TABULAR_NUMS, { color: colors.text, fontSize: 12, fontWeight: '600' }]}>
+                  {albumColumns}열
+                </Text>
+              </Pressable>
+              {writable ? (
+                <FilterPill
+                  label="새 앨범"
+                  onPress={() => {
+                    setName('')
+                    setCreating(true)
+                  }}
+                />
+              ) : null}
+            </View>
           ) : folders && tab === 4 && folderBranchKeys.length > 0 ? (
             <FilterPill
               label={allFoldersCollapsed ? '모두 펼치기' : '모두 접기'}
@@ -333,32 +383,71 @@ export default function Library() {
         {error && <EmptyState title="불러오지 못했습니다" actionLabel="다시 시도" onAction={reload} />}
         {empty && !loading && !error && <EmptyState title="아직 항목이 없습니다" />}
 
-        {data && 'albums' in data && (
-          <View style={styles.grid}>
-            {data.albums.map((album) => (
-              <View key={album.id} style={{ width: '48%', gap: 6 }}>
-                <Pressable onPress={() => open(album.name, { album_id: album.id })}>
-                  <Image
-                    source={
-                      album.cover_media_id ? buildMediaImageSource('thumb', album.cover_media_id) : null
+        {data && 'albums' in data && sortedAlbums.length > 0 && (
+          <View style={{ gap: 12 }}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 6 }}
+            >
+              {ALBUM_SORT_OPTIONS.map((opt) => (
+                <FilterPill
+                  key={opt.key}
+                  label={opt.label}
+                  active={albumSort === opt.key}
+                  onPress={() => void updatePrefs({ albumSort: opt.key })}
+                />
+              ))}
+            </ScrollView>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: cardMetrics.gap }}>
+              {sortedAlbums.map((album) => (
+                <View key={album.id} style={{ width: cardMetrics.cardWidth, gap: albumColumns === 4 ? 3 : 6 }}>
+                  <Pressable
+                    onPress={() => open(album.name, { album_id: album.id })}
+                    onLongPress={
+                      writable && !cardMetrics.showInlineDelete
+                        ? () =>
+                            Alert.alert('삭제하시겠습니까?', album.name, [
+                              { text: '취소', style: 'cancel' },
+                              { text: '삭제', style: 'destructive', onPress: () => save(() => mobileApi.deleteAlbum(album.id)) },
+                            ])
+                        : undefined
                     }
-                    style={{
-                      width: '100%',
-                      aspectRatio: 1,
-                      borderRadius: 8,
-                      backgroundColor: colors.surfaceElevated,
-                    }}
-                  />
-                  <Text numberOfLines={1} style={[title, { marginTop: 8, fontWeight: '600' }]}>
-                    {album.name}
-                  </Text>
-                </Pressable>
-                <View style={styles.row}>
-                  <Text style={detail}>{album.media_count.toLocaleString()}개</Text>
-                  {remove(album.name, () => mobileApi.deleteAlbum(album.id))}
+                  >
+                    <Image
+                      source={
+                        album.cover_media_id ? buildMediaImageSource('thumb', album.cover_media_id) : null
+                      }
+                      style={{
+                        width: '100%',
+                        aspectRatio: 1,
+                        borderRadius: cardMetrics.borderRadius,
+                        backgroundColor: colors.surfaceElevated,
+                      }}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        title,
+                        {
+                          marginTop: albumColumns === 4 ? 4 : 6,
+                          fontSize: cardMetrics.titleFontSize,
+                          fontWeight: '600',
+                        },
+                      ]}
+                    >
+                      {album.name}
+                    </Text>
+                  </Pressable>
+                  <View style={styles.row}>
+                    <Text style={[detail, { fontSize: cardMetrics.metaFontSize }]}>
+                      {album.media_count.toLocaleString()}개
+                    </Text>
+                    {cardMetrics.showInlineDelete ? remove(album.name, () => mobileApi.deleteAlbum(album.id)) : null}
+                  </View>
                 </View>
-              </View>
-            ))}
+              ))}
+            </View>
           </View>
         )}
 

@@ -1230,3 +1230,54 @@ def test_filtered_timeline_buckets_and_date_jump(env):
     desk_names = [item["filename"] for item in desk_jump["items"]]
     assert "a.jpg" not in desk_names
     assert desk_names[:3] == ["b.jpg", "c.jpg", "d.jpg"]
+
+
+def test_mobile_albums_include_sort_metadata(env):
+    """GET /api/mobile/v1/albums exposes updated_at and non-mtime latest_captured_at."""
+    login(env)
+    with env.state.db.write() as conn:
+        a_exif = conn.execute(
+            "INSERT INTO albums(name, created_at, updated_at) VALUES ('ExifAlbum', '2026-01-01T00:00:00Z', '2026-05-01T00:00:00Z')"
+        ).lastrowid
+        a_mtime = conn.execute(
+            "INSERT INTO albums(name, created_at, updated_at) VALUES ('MtimeAlbum', '2026-01-01T00:00:00Z', '2026-06-01T00:00:00Z')"
+        ).lastrowid
+        m1 = conn.execute(
+            """INSERT INTO media_items(
+                storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                file_size, mtime_ns, captured_at, capture_year, capture_month,
+                date_source, index_stage, created_at, updated_at
+            ) VALUES (
+                1, 'sort/old.jpg', 'sort', 'old.jpg', 'old', '.jpg', 'photo',
+                1000, 1, '2023-07-01T10:00:00Z', 2023, 7, 'exif', 'geocoded', 'now', 'now'
+            )"""
+        ).lastrowid
+        m2 = conn.execute(
+            """INSERT INTO media_items(
+                storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                file_size, mtime_ns, captured_at, capture_year, capture_month,
+                date_source, index_stage, created_at, updated_at
+            ) VALUES (
+                1, 'sort/new.jpg', 'sort', 'new.jpg', 'new', '.jpg', 'photo',
+                1000, 1, '2025-11-20T09:00:00Z', 2025, 11, 'exif', 'geocoded', 'now', 'now'
+            )"""
+        ).lastrowid
+        m_mtime = conn.execute(
+            """INSERT INTO media_items(
+                storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                file_size, mtime_ns, captured_at, capture_year, capture_month,
+                date_source, index_stage, created_at, updated_at
+            ) VALUES (
+                1, 'sort/mtime.jpg', 'sort', 'mtime.jpg', 'mtime', '.jpg', 'photo',
+                1000, 1, '2099-01-01T00:00:00Z', 2099, 1, 'mtime', 'geocoded', 'now', 'now'
+            )"""
+        ).lastrowid
+        for mid in (m1, m2):
+            conn.execute("INSERT INTO album_items(album_id, media_id, added_at) VALUES (?, ?, 'now')", (a_exif, mid))
+        conn.execute("INSERT INTO album_items(album_id, media_id, added_at) VALUES (?, ?, 'now')", (a_mtime, m_mtime))
+
+    albums = {a["name"]: a for a in env.client.get(API + "/albums").json()["albums"]}
+    assert albums["ExifAlbum"]["updated_at"] == "2026-05-01T00:00:00Z"
+    assert albums["ExifAlbum"]["latest_captured_at"] == "2025-11-20T09:00:00Z"
+    assert albums["MtimeAlbum"]["updated_at"] == "2026-06-01T00:00:00Z"
+    assert albums["MtimeAlbum"]["latest_captured_at"] is None
