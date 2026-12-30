@@ -31,3 +31,24 @@ export function resolveBiometricLabel(params: {
   if (hasFace) return '얼굴 인증'
   return '생체 인증'
 }
+
+export function canEnableAppLock(params: {
+  available: boolean
+  deviceHasLock: boolean
+  strictBiometricOnly: boolean
+}): { allowed: boolean; reason?: string } {
+  const { available, deviceHasLock, strictBiometricOnly } = params
+  if (strictBiometricOnly && !available) {
+    return {
+      allowed: false,
+      reason: '기기에 등록된 생체 인증이 없습니다. 기기 설정에서 지문 또는 얼굴 인증을 먼저 등록해 주세요.',
+    }
+  }
+  if (!available && !deviceHasLock) {
+    return {
+      allowed: false,
+      reason: '기기에 화면 잠금(PIN·패턴·비밀번호 또는 생체 인증)이 설정되어 있지 않습니다. 기기 설정에서 잠금을 먼저 등록해 주세요.',
+    }
+  }
+  return { allowed: true }
+}
