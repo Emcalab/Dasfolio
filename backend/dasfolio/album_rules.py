@@ -49,7 +49,8 @@ VALID_MEDIA_TYPES = ("photo", "raw", "video")
 # with sharp faces, place context, and standard aspect ratios over screenshots,
 # rejects, tiny images, or videos.
 BEST_SHOT_SCORE_SQL = """(
-    (CASE WHEN m.favorite = 1 THEN 100 ELSE 0 END)
+    (CASE WHEN COALESCE(m.exclude_from_cover, 0) = 1 THEN -10000 ELSE 0 END)
+    + (CASE WHEN m.favorite = 1 THEN 100 ELSE 0 END)
     + (CASE WHEN m.pick_flag = 'pick' THEN 60 WHEN m.pick_flag = 'reject' THEN -150 ELSE 0 END)
     + (COALESCE(m.rating, 0) * 15)
     + (COALESCE(m.aesthetic_score, 0.0) * 1.5)
@@ -89,43 +90,42 @@ def select_dashboard_featured_rows(
     visible_where: str,
     order_fallback_sql: str,
 ) -> list[Any]:
-    """Select featured dashboard photos: album best-shot covers first, then overall best shots."""
-    album_cover_ids = [
-        int(r[0])
-        for r in conn.execute(
-            f"""
-            SELECT COALESCE(
-                (
-                    SELECT m.id FROM media_items m
-                    WHERE m.id = a.cover_media_id AND {visible_where}
-                    LIMIT 1
-                ),
-                (
-                    SELECT m.id
-                    FROM album_items ai
-                    JOIN media_items m ON m.id = ai.media_id
-                    WHERE ai.album_id = a.id AND {visible_where}
-                    ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
-                             {order_fallback_sql},
-                             m.id DESC
-                    LIMIT 1
-                )
-            ) AS cover_id
-            FROM albums a
-            ORDER BY a.sort_order ASC, a.updated_at DESC, a.id DESC
-            """
-        ).fetchall()
-        if r[0] is not None
-    ]
+    """Select featured dashboard photos: album best-shot covers first, then overall best shots.
 
+    Iterates albums lazily with CROSS JOIN (driving from album_items PK index) and stops
+    as soon as `limit` unique covers are found instead of evaluating every album in the DB.
+    """
     picked_ids: list[int] = []
     seen: set[int] = set()
-    for mid in album_cover_ids:
-        if mid not in seen:
-            seen.add(mid)
-            picked_ids.append(mid)
-            if len(picked_ids) >= limit:
-                break
+
+    if limit > 0:
+        albums = conn.execute(
+            "SELECT id, cover_media_id FROM albums ORDER BY sort_order ASC, updated_at DESC, id DESC"
+        ).fetchall()
+        explicit_sql = (
+            f"SELECT m.id FROM media_items m WHERE m.id = ? AND {visible_where} "
+            "AND COALESCE(m.exclude_from_cover, 0) = 0 LIMIT 1"
+        )
+        auto_sql = (
+            f"SELECT m.id FROM album_items ai CROSS JOIN media_items m ON m.id = ai.media_id "
+            f"WHERE ai.album_id = ? AND {visible_where} AND COALESCE(m.exclude_from_cover, 0) = 0 "
+            f"ORDER BY {BEST_SHOT_SCORE_SQL} DESC, {order_fallback_sql}, m.id DESC LIMIT 1"
+        )
+        for alb in albums:
+            cover_id: int | None = None
+            if alb["cover_media_id"] is not None:
+                r = conn.execute(explicit_sql, (alb["cover_media_id"],)).fetchone()
+                if r is not None:
+                    cover_id = int(r[0])
+            if cover_id is None:
+                r = conn.execute(auto_sql, (alb["id"],)).fetchone()
+                if r is not None:
+                    cover_id = int(r[0])
+            if cover_id is not None and cover_id not in seen:
+                seen.add(cover_id)
+                picked_ids.append(cover_id)
+                if len(picked_ids) >= limit:
+                    break
 
     rows: list[Any] = []
     if picked_ids:
@@ -133,7 +133,8 @@ def select_dashboard_featured_rows(
         by_id = {
             int(r["id"]): r
             for r in conn.execute(
-                f"SELECT m.* FROM media_items m WHERE m.id IN ({placeholders})",
+                f"SELECT m.* FROM media_items m WHERE m.id IN ({placeholders}) "
+                f"AND {visible_where} AND COALESCE(m.exclude_from_cover, 0) = 0",
                 picked_ids,
             ).fetchall()
         }
@@ -153,6 +154,7 @@ def select_dashboard_featured_rows(
             SELECT m.*
             FROM media_items m
             WHERE {visible_where}
+              AND COALESCE(m.exclude_from_cover, 0) = 0
               AND NOT (m.media_type = 'raw' AND m.pair_group_id IS NOT NULL)
               {exclude_sql}
             ORDER BY {BEST_SHOT_SCORE_SQL} DESC,

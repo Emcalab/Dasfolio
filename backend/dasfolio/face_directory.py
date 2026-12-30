@@ -117,7 +117,7 @@ class FaceDirectory:
         with self.db.read() as conn:
             if not self._dirty(conn):
                 return
-        with self.db.write() as conn:
+        with self.db.write(domains=("faces",)) as conn:
             conn.execute("UPDATE face_directory_state SET dirty=2")
         # Let a burst of face writes settle before reading embeddings.
         if self._stop.wait(settle):
@@ -134,7 +134,7 @@ class FaceDirectory:
                 self.db, max_proposals=CANDIDATE_LIMIT, mobile=mobile
             )
             snapshots.append((mobile, json.dumps(people), json.dumps(proposals)))
-        with self.db.write() as conn:
+        with self.db.write(domains=("faces",)) as conn:
             if self._stop.is_set() or not conn.execute(
                 "UPDATE face_directory_state SET dirty=0 WHERE dirty=2"
             ).rowcount:
@@ -150,20 +150,24 @@ class FaceDirectory:
     def proposals(self, limit, mobile=False):
         with self.db.read() as conn:
             conn.execute("BEGIN")
-            pending = bool(self._dirty(conn))
-            row = conn.execute("SELECT proposals FROM face_directory WHERE mobile=?", (mobile,)).fetchone()
-            groups = json.loads(row[0]) if row else []
-            if pending and groups:
-                # While rebuilding, never return a stale assignment or a hidden photo.
-                visible = MOBILE_VISIBLE if mobile else "m.hidden=0 AND m.is_missing=0"
-                ids = [fid for group in groups for fid in group["face_ids"]]
-                valid = {r[0] for r in conn.execute(f"""
-                    SELECT f.id FROM face_detections f JOIN media_items m ON m.id=f.media_id
-                    WHERE f.id IN (SELECT value FROM json_each(?)) AND {visible}
-                      AND f.match_state='unassigned' AND f.person_id IS NULL
-                      AND f.embedding_blob IS NOT NULL""", (json.dumps(ids),))}
-                groups = [g for g in groups if valid.issuperset(g["face_ids"])]
-            return groups[:limit], pending
+            try:
+                pending = bool(self._dirty(conn))
+                row = conn.execute("SELECT proposals FROM face_directory WHERE mobile=?", (mobile,)).fetchone()
+                groups = json.loads(row[0]) if row else []
+                if pending and groups:
+                    # While rebuilding, never return a stale assignment or a hidden photo.
+                    visible = MOBILE_VISIBLE if mobile else "m.hidden=0 AND m.is_missing=0"
+                    ids = [fid for group in groups for fid in group["face_ids"]]
+                    valid = {r[0] for r in conn.execute(f"""
+                        SELECT f.id FROM face_detections f JOIN media_items m ON m.id=f.media_id
+                        WHERE f.id IN (SELECT value FROM json_each(?)) AND {visible}
+                          AND f.match_state='unassigned' AND f.person_id IS NULL
+                          AND f.embedding_blob IS NOT NULL""", (json.dumps(ids),))}
+                    groups = [g for g in groups if valid.issuperset(g["face_ids"])]
+                return groups[:limit], pending
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
 
     def cached_response(self, limit, mobile=False, offset=0):
         groups, pending = self.proposals(CANDIDATE_LIMIT, mobile)

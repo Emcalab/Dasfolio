@@ -245,7 +245,7 @@ class PhotoStacks:
             if initialized and not self.pending(conn):
                 return 0
         if not initialized:
-            with self.db.write() as conn:
+            with self.db.write(domains=("stacks",)) as conn:
                 if conn.execute("INSERT OR IGNORE INTO photo_stack_state(id) VALUES (1)").rowcount:
                     conn.execute(f"""INSERT OR IGNORE INTO photo_stack_pending(media_id)
                                      SELECT m.id FROM media_items m WHERE {_VISIBLE}""")
@@ -268,7 +268,7 @@ class PhotoStacks:
                 break
             # Compare tickets under the write lock. If a photo changed or another
             # worker committed, discard this batch and reload on the next pass.
-            with self.db.write() as conn:
+            with self.db.write(domains=("stacks",)) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if revision != conn.execute("SELECT revision FROM photo_stack_state").fetchone()[0]:
                     break
@@ -311,50 +311,110 @@ class PhotoStacks:
                      "exact" if digest and r["full_sha256"] == digest else "similar") for r in rows]
 
     @staticmethod
-    def page(conn, where, args, order, limit, offset=0, cursor=None):
+    def _page_domains(where: str) -> tuple[str, ...]:
+        domains = ["media", "stacks"]
+        if "album_items" in where:
+            domains.append("albums")
+        if "media_tags" in where or "tags" in where:
+            domains.append("tags")
+        if "face_detections" in where:
+            domains.append("faces")
+        return tuple(domains)
+
+    @staticmethod
+    def _page_impl(conn, where, args, order, limit, offset=0, cursor=None, cache=None):
+        started_tx = False
         if not conn.in_transaction:
             conn.execute("BEGIN")
-        key = timeline_key(order)
-        # Select one matching tile per stack before pagination. Only duplicate
-        # members take part in ranking; pending photos remain individually visible.
-        # Unary + keeps SQLite from probing (leader_id, media_id) for every
-        # combination of a stack leader and a filtered photo ID (e.g. person).
-        # Both IDs are integer primary keys. Probe by leader, then filter.
-        duplicate_sql = f"""SELECT id FROM (
-            SELECT m.id, row_number() OVER (
-                PARTITION BY s.leader_id ORDER BY {key} {order},m.id {order}
-            ) AS pos
-            FROM photo_stack_members s INDEXED BY idx_stack_leader CROSS JOIN media_items m ON m.id=+s.media_id
-            WHERE s.leader_id IN (SELECT leader_id FROM photo_stack_members
-                                   WHERE media_id!=leader_id) AND {where}
-        ) WHERE pos>1"""
-        skip = [r[0] for r in conn.execute(duplicate_sql, args)]
-        total = conn.execute(f"SELECT count(*) FROM media_items m WHERE {where}", args).fetchone()[0] - len(skip)
-        params = list(args)
-        if skip:
-            where += " AND m.id NOT IN (SELECT value FROM json_each(?))"
-            params.append(json.dumps(skip))
-        if cursor:
-            cmp = ">" if order == "ASC" else "<"
-            where += f" AND ({key},m.id) {cmp} (?,?)"
-            params.extend(cursor)
-        # Deferred join: sort/paginate only lightweight (timeline_key, id) pairs,
-        # then fetch full media_items rows + pair/stack counts for the final page only.
-        rows = conn.execute(f"""
-            WITH page_ids AS (
-                SELECT m.id, {key} AS timeline_key
-                FROM media_items m
-                WHERE {where}
-                ORDER BY {key} {order}, m.id {order}
-                LIMIT ? OFFSET ?
+            started_tx = True
+        try:
+            key = timeline_key(order)
+            # Select one matching tile per stack before pagination. Only duplicate
+            # members take part in ranking; pending photos remain individually visible.
+            # Unary + keeps SQLite from probing (leader_id, media_id) for every
+            # combination of a stack leader and a filtered photo ID (e.g. person).
+            # Both IDs are integer primary keys. Probe by leader, then filter.
+            duplicate_sql = f"""SELECT id FROM (
+                SELECT m.id, row_number() OVER (
+                    PARTITION BY s.leader_id ORDER BY {key} {order},m.id {order}
+                ) AS pos
+                FROM photo_stack_members s INDEXED BY idx_stack_leader CROSS JOIN media_items m ON m.id=+s.media_id
+                WHERE s.leader_id IN (SELECT leader_id FROM photo_stack_members
+                                       WHERE media_id!=leader_id) AND {where}
+            ) WHERE pos>1"""
+
+            def _compute_skip_and_total() -> tuple[str | None, int]:
+                skip = [r[0] for r in conn.execute(duplicate_sql, args)]
+                raw_total = conn.execute(
+                    f"SELECT count(*) FROM media_items m WHERE {where}", args
+                ).fetchone()[0]
+                skip_json = json.dumps(skip) if skip else None
+                return skip_json, int(raw_total) - len(skip)
+
+            if cache is not None:
+                domains = PhotoStacks._page_domains(where)
+                rev_before = cache.revisions.snapshot(domains)
+                stack_row = conn.execute("SELECT revision FROM photo_stack_state LIMIT 1").fetchone()
+                stack_db_rev = int(stack_row[0]) if stack_row is not None else 0
+                cache_key = ("photo_stacks_page", stack_db_rev, where, tuple(args), order)
+                skip_json, total = cache.get_or_compute(
+                    cache_key,
+                    domains,
+                    _compute_skip_and_total,
+                )
+                # If a concurrent write occurred while we acquired the snapshot or checked cache,
+                # recompute directly on our consistent read snapshot so skip_json & rows match 100%.
+                if cache.revisions.snapshot(domains) != rev_before:
+                    skip_json, total = _compute_skip_and_total()
+            else:
+                skip_json, total = _compute_skip_and_total()
+
+            params = list(args)
+            page_where = where
+            if skip_json:
+                page_where += " AND m.id NOT IN (SELECT value FROM json_each(?))"
+                params.append(skip_json)
+            if cursor:
+                cmp = ">" if order == "ASC" else "<"
+                page_where += f" AND ({key},m.id) {cmp} (?,?)"
+                params.extend(cursor)
+            # Deferred join: sort/paginate only lightweight (timeline_key, id) pairs,
+            # then fetch full media_items rows + pair/stack counts for the final page only.
+            rows = conn.execute(f"""
+                WITH page_ids AS (
+                    SELECT m.id, {key} AS timeline_key
+                    FROM media_items m
+                    WHERE {page_where}
+                    ORDER BY {key} {order}, m.id {order}
+                    LIMIT ? OFFSET ?
+                )
+                SELECT m.*, p.timeline_key,
+                    (SELECT COUNT(*) FROM media_items pm WHERE pm.pair_group_id=m.pair_group_id
+                     AND pm.is_missing=0) AS pair_count,
+                    MAX(1,(SELECT COUNT(*) FROM photo_stack_members s WHERE s.leader_id=
+                           (SELECT leader_id FROM photo_stack_members WHERE media_id=m.id))) AS stack_count
+                FROM page_ids p
+                JOIN media_items m ON m.id = p.id
+                ORDER BY p.timeline_key {order}, p.id {order}""",
+                (*params, limit, offset))
+            return [dict(row) for row in rows], total
+        finally:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+
+    class _PageDescriptor:
+        def __get__(self, obj, objtype=None):
+            cache = (
+                obj.db.query_cache
+                if obj is not None and getattr(obj, "db", None) is not None
+                else None
             )
-            SELECT m.*, p.timeline_key,
-                (SELECT COUNT(*) FROM media_items pm WHERE pm.pair_group_id=m.pair_group_id
-                 AND pm.is_missing=0) AS pair_count,
-                MAX(1,(SELECT COUNT(*) FROM photo_stack_members s WHERE s.leader_id=
-                       (SELECT leader_id FROM photo_stack_members WHERE media_id=m.id))) AS stack_count
-            FROM page_ids p
-            JOIN media_items m ON m.id = p.id
-            ORDER BY p.timeline_key {order}, p.id {order}""",
-            (*params, limit, offset))
-        return [dict(row) for row in rows], total
+
+            def _call(conn, where, args, order, limit, offset=0, cursor=None):
+                return PhotoStacks._page_impl(
+                    conn, where, args, order, limit, offset=offset, cursor=cursor, cache=cache
+                )
+
+            return _call
+
+    page = _PageDescriptor()

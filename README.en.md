@@ -70,7 +70,7 @@ Purpose-built archival workflows rarely found in standard photo managers or NAS 
    - Shares a **single SSE connection across all browser tabs** via Web Locks + BroadcastChannel to prevent HTTP/1.1 6-socket exhaustion.
    - Export a verified online `.db` snapshot to any folder and restore your entire archive (albums, tags, people, settings) directly from a `.db` file even on a fresh Mac install.
 7. **4-Way Album Sorting, Manual Best-Shot Cover, Regex Album Search & 100%–500% Lightbox**
-   - Sort albums 4 ways (Name, Most Photos, Recently Updated, Newest Photo), rename inline, **pin/clear manual album cover (Dashboard Best Shot)**, and filter large album lists in a wide 2-column picker with live **Regex (`.*`) search**.
+   - Sort albums 4 ways (Name, Most Photos, Recently Updated, Newest Photo), rename inline, **pin/clear manual album cover (Dashboard Best Shot) or mark any photo `Exclude from Cover`**, and filter large album lists in a wide 2-column picker with live **Regex (`.*`) search**.
    - Inspect focus on high-res RAWs and photos with wheel/pinch/double-click/`Z` zoom and drag panning, jump across decades via the right-edge **Year/Month Timeline Scrubber**, and cull rapidly with keyboard shortcuts (`F`, `1–5`, `P`/`X`, `O` for Finder).
 
 ---

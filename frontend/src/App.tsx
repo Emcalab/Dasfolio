@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Compass,
   Download,
+  EyeOff,
   Film,
   Flag,
   Folder,
@@ -539,6 +540,47 @@ export default function App() {
   const metaInFlightRef = useRef(false)
   const metaPendingRef = useRef(false)
 
+  const refreshAlbumsMeta = useCallback(async () => {
+    try {
+      const [albRes, smartRes] = await Promise.all([
+        api.listAlbums(),
+        api.listSmartCategories(),
+      ])
+      setAlbums(albRes.albums)
+      setSmartCategories(smartRes.smart_categories)
+    } catch {
+      // ignore transient error
+    }
+  }, [])
+
+  const refreshAIStatus = useCallback(async () => {
+    const reidAtStart = reidEvent.current
+    try {
+      const aiRes = await api.getAIStatus()
+      setAiStatus((prev) => (reidAtStart === reidEvent.current ? aiRes : { ...aiRes, reid: prev.reid }))
+      if (aiRes.readiness) setAiReadiness(aiRes.readiness)
+    } catch {
+      // ignore transient error
+    }
+  }, [])
+
+  const refreshLiveStatus = useCallback(async () => {
+    const reidAtStart = reidEvent.current
+    try {
+      const [idxRes, aiRes, albRes] = await Promise.all([
+        api.getIndexerStatus(),
+        api.getAIStatus(),
+        api.listAlbums(),
+      ])
+      setIndexerStatus(idxRes)
+      setAiStatus((prev) => (reidAtStart === reidEvent.current ? aiRes : { ...aiRes, reid: prev.reid }))
+      if (aiRes.readiness) setAiReadiness(aiRes.readiness)
+      setAlbums(albRes.albums)
+    } catch {
+      // ignore transient error
+    }
+  }, [])
+
   const loadMetaState = useCallback(async () => {
     if (metaInFlightRef.current) {
       metaPendingRef.current = true
@@ -758,7 +800,7 @@ export default function App() {
           } else if (parsed.type === 'reid_status' && parsed.data) {
             reidEvent.current++
             setAiStatus((prev) => ({ ...prev, reid: parsed.data }))
-            if (parsed.data.state === 'completed') loadMetaState()
+            if (parsed.data.state === 'completed') void refreshAIStatus()
           } else if (parsed.type === 'ai_status' && parsed.data) {
             const nextAi = parsed.data as AIWorkerStatus
             setAiStatus((prev) => ({ ...prev, ...nextAi }))
@@ -794,7 +836,7 @@ export default function App() {
       sub.close()
       if (sharedEventsRef.current === sub) sharedEventsRef.current = null
     }
-  }, [loadMetaState, notify, authRequired, authSessionVersion])
+  }, [loadMetaState, refreshAIStatus, notify, authRequired, authSessionVersion])
 
   const effectiveFilter = useMemo<MediaFilter>(() => {
     if (tab === 'raw') return { ...filter, media_type: 'raw', stack_pairs: false }
@@ -802,6 +844,7 @@ export default function App() {
   }, [tab, filter])
 
   const mediaReqSeqRef = useRef(0)
+  const mediaAbortRef = useRef<AbortController | null>(null)
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
   const loadingMediaRef = useRef(false)
   const [scrubberBuckets, setScrubberBuckets] = useState<TimelineBucket[]>([])
@@ -816,6 +859,11 @@ export default function App() {
     ) => {
       if (!reset && loadingMediaRef.current) return
       const seq = ++mediaReqSeqRef.current
+      if (reset) {
+        mediaAbortRef.current?.abort()
+        mediaAbortRef.current = new AbortController()
+      }
+      const signal = mediaAbortRef.current?.signal
       if (reset && clearBeforeLoad) {
         setItems([])
         setTotal(0)
@@ -839,6 +887,7 @@ export default function App() {
             reset ? (cursorArg ?? null) : cursorArg,
             120,
             stackSimilar,
+            signal,
           )
           if (seq !== mediaReqSeqRef.current) return
           setItems((prev) => {
@@ -853,6 +902,7 @@ export default function App() {
         }
       } catch (e) {
         if (seq !== mediaReqSeqRef.current) return
+        if (e instanceof DOMException && e.name === 'AbortError') return
         notify(e instanceof Error ? e.message : '사진 목록을 불러올 수 없습니다.')
       } finally {
         if (seq === mediaReqSeqRef.current) {
@@ -1015,16 +1065,16 @@ export default function App() {
     prevStateRef.current = indexerStatus.state
   }, [indexerStatus.state, storages.length, tab, loadMedia, loadMetaState])
 
-  // Also keep another open window/tab synced on focus/visibility regain
+  // Keep another open window/tab synced on focus/visibility regain with lightweight status/albums refresh
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        loadMetaState()
+        void refreshLiveStatus()
       }
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [loadMetaState])
+  }, [refreshLiveStatus])
 
   const groupedItems = useMemo(() => {
     const groups: Array<{ dateKey: string; items: Array<{ item: MediaItem; idx: number }> }> = []
@@ -1319,9 +1369,7 @@ export default function App() {
             ? `'${res.album_name}' 앨범을 만들고 ${res.total_in_album.toLocaleString()}장을 저장했습니다.`
             : `'${res.album_name}' 앨범에 ${res.added_count.toLocaleString()}장을 누적 추가했습니다. (총 ${res.total_in_album.toLocaleString()}장)`,
       )
-      const alb = await api.listAlbums()
-      setAlbums(alb.albums)
-      loadMetaState()
+      await refreshAlbumsMeta()
     } catch (e) {
       const msg = e instanceof Error ? e.message : '앨범 저장 실패'
       setSaveAlbumError(msg)
@@ -1358,9 +1406,7 @@ export default function App() {
       notify(
         `'${res.album_name}'에 누적 추가 완료 (+${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장 · 누적 조건 ${res.total_rules ?? 1}개)`,
       )
-      const alb = await api.listAlbums()
-      setAlbums(alb.albums)
-      loadMetaState()
+      await refreshAlbumsMeta()
     } catch (e) {
       notify(e instanceof Error ? e.message : '앨범 누적 추가 실패')
     } finally {
@@ -1384,12 +1430,10 @@ export default function App() {
           ? `'${editingAlbumRule.albumName}' 중복 조건을 정리했습니다. (총 ${res.total_in_album.toLocaleString()}장)`
           : `'${editingAlbumRule.albumName}' 연동 조건을 수정했습니다. (+${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장)`,
       )
-      const alb = await api.listAlbums()
-      setAlbums(alb.albums)
       if (tab === 'timeline' && filter.album_id === editingAlbumRule.albumId) {
         void loadMedia(true)
       }
-      loadMetaState()
+      await refreshAlbumsMeta()
     } catch (e) {
       const msg = e instanceof Error ? e.message : '연동 조건 수정 실패'
       setEditRuleError(msg)
@@ -1464,9 +1508,13 @@ export default function App() {
         albumId,
         mediaId == null ? { clear_cover: true } : { cover_media_id: mediaId },
       )
+      if (mediaId != null) {
+        setItems((prev) =>
+          prev.map((m) => (m.id === mediaId ? { ...m, exclude_from_cover: 0 } : m)),
+        )
+      }
       const res = await api.listAlbums()
       setAlbums(res.albums)
-      loadMetaState()
       const albName = res.albums.find((a) => a.id === albumId)?.name || '앨범'
       notify(
         mediaId == null
@@ -1475,6 +1523,25 @@ export default function App() {
       )
     } catch (e) {
       notify(e instanceof Error ? e.message : '앨범 대표 사진 지정에 실패했습니다.')
+    }
+  }
+
+  async function handleToggleExcludeFromCover(mediaId: number, currentlyExcluded: boolean) {
+    try {
+      const next = !currentlyExcluded
+      await api.patchMedia(mediaId, { exclude_from_cover: next })
+      setItems((prev) =>
+        prev.map((m) => (m.id === mediaId ? { ...m, exclude_from_cover: next ? 1 : 0 } : m)),
+      )
+      const res = await api.listAlbums()
+      setAlbums(res.albums)
+      notify(
+        next
+          ? '이 사진을 대시보드·앨범 대표사진 후보에서 제외했습니다.'
+          : '이 사진의 대표사진 제외 설정을 해제했습니다.',
+      )
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '대표사진 제외 설정 변경에 실패했습니다.')
     }
   }
 
@@ -3528,41 +3595,71 @@ export default function App() {
                                     {item.pick_flag === 'reject' && (
                                       <span className="text-[#FF6961] font-semibold">제외</span>
                                     )}
+                                    {Boolean(item.exclude_from_cover) && (
+                                      <span className="text-[#FF9F0A] font-semibold">대표제외</span>
+                                    )}
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-1 shrink-0">
                                   {filter.album_id != null && (() => {
                                     const currentAlb = albums.find((a) => a.id === filter.album_id)
                                     const isPinnedCover = currentAlb?.cover_media_id === item.id
+                                    const isExcludedCover = Boolean(item.exclude_from_cover)
                                     return (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          void handleSetAlbumCover(
-                                            filter.album_id!,
-                                            isPinnedCover ? null : item.id,
-                                          )
-                                        }}
-                                        aria-label={
-                                          isPinnedCover
-                                            ? `${item.filename} 앨범 대표 사진 해제`
-                                            : `${item.filename} 앨범 대표 사진 지정`
-                                        }
-                                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
-                                          isPinnedCover
-                                            ? 'bg-[#FFD60A] hover:bg-[#FFE047] text-black'
-                                            : 'bg-black/65 hover:bg-[#FFD60A]/90 text-white hover:text-black'
-                                        }`}
-                                        title={
-                                          isPinnedCover
-                                            ? '클릭하여 대표 사진 지정 해제 (자동 베스트샷으로 복원)'
-                                            : '이 사진을 앨범 대표 사진(대시보드 베스트샷)으로 지정'
-                                        }
-                                      >
-                                        <Star className={`w-2.5 h-2.5 ${isPinnedCover ? 'fill-black' : ''}`} />
-                                        대표
-                                      </button>
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            void handleSetAlbumCover(
+                                              filter.album_id!,
+                                              isPinnedCover ? null : item.id,
+                                            )
+                                          }}
+                                          aria-label={
+                                            isPinnedCover
+                                              ? `${item.filename} 앨범 대표 사진 해제`
+                                              : `${item.filename} 앨범 대표 사진 지정`
+                                          }
+                                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
+                                            isPinnedCover
+                                              ? 'bg-[#FFD60A] hover:bg-[#FFE047] text-black'
+                                              : 'bg-black/65 hover:bg-[#FFD60A]/90 text-white hover:text-black'
+                                          }`}
+                                          title={
+                                            isPinnedCover
+                                              ? '클릭하여 대표 사진 지정 해제 (자동 베스트샷으로 복원)'
+                                              : '이 사진을 앨범 대표 사진(대시보드 베스트샷)으로 지정'
+                                          }
+                                        >
+                                          <Star className={`w-2.5 h-2.5 ${isPinnedCover ? 'fill-black' : ''}`} />
+                                          대표
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            void handleToggleExcludeFromCover(item.id, isExcludedCover)
+                                          }}
+                                          aria-label={
+                                            isExcludedCover
+                                              ? `${item.filename} 대표사진 제외 해제`
+                                              : `${item.filename} 대표사진 제외`
+                                          }
+                                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
+                                            isExcludedCover
+                                              ? 'bg-[#FF9F0A] hover:bg-[#FFB340] text-black'
+                                              : 'bg-black/65 hover:bg-[#FF9F0A]/90 text-white hover:text-black'
+                                          }`}
+                                          title={
+                                            isExcludedCover
+                                              ? '대표사진 제외됨 — 클릭하여 해제'
+                                              : '이 사진을 대시보드·앨범 대표사진으로 사용하지 않기'
+                                          }
+                                        >
+                                          <EyeOff className="w-2.5 h-2.5" />
+                                        </button>
+                                      </>
                                     )
                                   })()}
                                   {filter.album_id != null && (
@@ -3579,7 +3676,7 @@ export default function App() {
                                           .then(async () => {
                                             notify('이 앨범에서 사진을 뺐습니다. (원본 유지)')
                                             await loadMedia(true)
-                                            loadMetaState()
+                                            void refreshAlbumsMeta()
                                           })
                                           .catch((err) => notify(err.message))
                                       }}
@@ -4272,7 +4369,7 @@ export default function App() {
                                     destructive: true,
                                   })
                                   if (!ok) return
-                                  try { await api.unlinkAlbum(a.id, rule.id); void loadMetaState() }
+                                  try { await api.unlinkAlbum(a.id, rule.id); void refreshAlbumsMeta() }
                                   catch { notify('연동을 해제하지 못했습니다.') }
                                 }}>연동 해제</button>
                               </div>
@@ -4304,7 +4401,7 @@ export default function App() {
                             })
                             if (!ok) return
                             await api.deleteAlbum(a.id)
-                            loadMetaState()
+                            void refreshAlbumsMeta()
                           }}
                           aria-label={`${a.name} 삭제`}
                           title="앨범 삭제"
@@ -4379,7 +4476,7 @@ export default function App() {
                         <button
                           onClick={async () => {
                             await api.deleteSmartCategory(sc.id)
-                            loadMetaState()
+                            void refreshAlbumsMeta()
                           }}
                           className="p-1.5 rounded hover:bg-white/[0.08] text-[#636366] hover:text-[#FF453A] shrink-0"
                           title="스마트 카테고리 삭제"
@@ -4459,6 +4556,15 @@ export default function App() {
             title="선별/제외 표시 해제"
           >
             표시 해제
+          </button>
+          <button
+            type="button"
+            onClick={() => runBatch({ exclude_from_cover: true })}
+            className="px-2 py-1 rounded-md bg-[#FF9F0A]/15 hover:bg-[#FF9F0A]/25 text-[#FF9F0A] inline-flex items-center gap-1"
+            title="선택한 사진을 대시보드·앨범 대표사진 자동 선정에서 제외합니다 (사진은 그대로 유지)"
+          >
+            <EyeOff className="w-3 h-3" />
+            대표 제외
           </button>
 
           <div className="flex items-center gap-0.5">

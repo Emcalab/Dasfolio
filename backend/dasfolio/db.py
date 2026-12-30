@@ -13,6 +13,7 @@ from typing import Any, Iterator
 from .album_rules import AlbumSync, SCHEMA as ALBUM_SCHEMA
 from .face_directory import CANDIDATE_LIMIT, FaceDirectory, SCHEMA as DIRECTORY_SCHEMA
 from .face_history import FACE_HISTORY_SCHEMA, backfill_existing_prototypes
+from .query_cache import ALL_DOMAINS, DomainQueryCache, DomainRevisionTracker
 from .similar import PhotoStacks, SCHEMA as STACK_SCHEMA
 from .config import RuntimeSettings, merge_settings_dict
 from .search_expand import dasfolio_contains_any
@@ -109,6 +110,7 @@ CREATE TABLE IF NOT EXISTS media_items (
     pick_flag TEXT NOT NULL DEFAULT 'none',
     aesthetic_score REAL,
     hidden INTEGER NOT NULL DEFAULT 0,
+    exclude_from_cover INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(storage_id, rel_path)
@@ -388,10 +390,19 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
         self.reid_lock = threading.Lock()
+        self.revisions = DomainRevisionTracker()
+        self.query_cache = DomainQueryCache(self.revisions, maxsize=64)
         self.album_sync = AlbumSync(self)
         self.photo_stacks = PhotoStacks(self)
         self.face_directory = FaceDirectory(self)
         self._init_schema()
+
+    def invalidate_caches(self, *domains: str) -> None:
+        if domains:
+            self.revisions.bump(*domains)
+        else:
+            self.revisions.reset_all()
+            self.query_cache.clear()
 
     def start_background(self, state):
         self.face_directory.start()
@@ -434,6 +445,10 @@ class Database:
                 media_cols = {r["name"] for r in conn.execute("PRAGMA table_info(media_items)")}
                 if "aesthetic_score" not in media_cols:
                     conn.execute("ALTER TABLE media_items ADD COLUMN aesthetic_score REAL")
+                if "exclude_from_cover" not in media_cols:
+                    conn.execute(
+                        "ALTER TABLE media_items ADD COLUMN exclude_from_cover INTEGER NOT NULL DEFAULT 0"
+                    )
                 people_cols = {r["name"] for r in conn.execute("PRAGMA table_info(people)")}
                 if "is_group" not in people_cols:
                     conn.execute("ALTER TABLE people ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0")
@@ -520,12 +535,18 @@ class Database:
             conn.close()
 
     @contextmanager
-    def write(self) -> Iterator[sqlite3.Connection]:
+    def write(self, domains: tuple[str, ...] | None = None) -> Iterator[sqlite3.Connection]:
         with self._write_lock:
             conn = self._connect(readonly=False)
             try:
                 yield conn
+                changes = conn.total_changes
                 conn.commit()
+                if changes > 0:
+                    if domains is None:
+                        self.revisions.bump(*ALL_DOMAINS)
+                    elif domains:
+                        self.revisions.bump(*domains)
             except Exception:
                 conn.rollback()
                 raise

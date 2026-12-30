@@ -68,6 +68,21 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     await page.getByAltText('sample.jpg').click()
     await expect(page.getByText('sample.jpg').first()).toBeVisible({ timeout: 10_000 })
 
+    // TC-3b: v0.2.1 exclude_from_cover toggle in DetailModal hides photo from dashboard featured
+    const excludeBtn = page.getByRole('button', { name: '대표사진에 사용 안 함' })
+    await expect(excludeBtn).toBeVisible()
+    await excludeBtn.click()
+    await expect(page.getByRole('button', { name: '대표사진 제외됨 (해제하려면 클릭)' })).toBeVisible({
+      timeout: 5_000,
+    })
+    const dashAfterExcl = await (await page.request.get('/api/dashboard')).json()
+    expect(dashAfterExcl.featured.map((f: { filename: string }) => f.filename)).not.toContain('sample.jpg')
+    // Toggle back off cleanly
+    await page.getByRole('button', { name: '대표사진 제외됨 (해제하려면 클릭)' }).click()
+    await expect(page.getByRole('button', { name: '대표사진에 사용 안 함' })).toBeVisible({
+      timeout: 5_000,
+    })
+
     // Press Z to zoom in, then Escape to close DetailModal
     await page.keyboard.press('z')
     await page.keyboard.press('Escape')

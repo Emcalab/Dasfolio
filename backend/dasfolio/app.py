@@ -337,6 +337,7 @@ class MediaUpdateReq(BaseModel):
     rating: int | None = Field(default=None, ge=0, le=5)
     pick_flag: Literal["none", "pick", "reject"] | None = None
     hidden: bool | None = None
+    exclude_from_cover: bool | None = None
 
 
 class BatchMediaReq(BaseModel):
@@ -345,6 +346,7 @@ class BatchMediaReq(BaseModel):
     rating: int | None = Field(default=None, ge=0, le=5)
     pick_flag: Literal["none", "pick", "reject"] | None = None
     hidden: bool | None = None
+    exclude_from_cover: bool | None = None
     add_tags: list[str] = Field(default_factory=list)
     remove_tag_ids: list[int] = Field(default_factory=list)
     add_album_id: int | None = None
@@ -2549,6 +2551,9 @@ def create_app(
         if req.hidden is not None:
             updates.append("hidden = ?")
             params.append(1 if req.hidden else 0)
+        if req.exclude_from_cover is not None:
+            updates.append("exclude_from_cover = ?")
+            params.append(1 if req.exclude_from_cover else 0)
         if not updates:
             return {"ok": True}
         updates.append("updated_at = ?")
@@ -2556,6 +2561,11 @@ def create_app(
         params.append(media_id)
         with state.db.write() as conn:
             conn.execute(f"UPDATE media_items SET {', '.join(updates)} WHERE id = ?", params)
+            if req.exclude_from_cover is True:
+                conn.execute(
+                    "UPDATE albums SET cover_media_id = NULL WHERE cover_media_id = ?",
+                    (media_id,),
+                )
         return {"ok": True}
 
     @app.post("/api/media/batch", dependencies=[Depends(require_access)])
@@ -2579,6 +2589,9 @@ def create_app(
             if req.hidden is not None:
                 updates.append("hidden = ?")
                 params.append(1 if req.hidden else 0)
+            if req.exclude_from_cover is not None:
+                updates.append("exclude_from_cover = ?")
+                params.append(1 if req.exclude_from_cover else 0)
             if updates:
                 updates.append("updated_at = ?")
                 params.append(now)
@@ -2586,6 +2599,11 @@ def create_app(
                     f"UPDATE media_items SET {', '.join(updates)} WHERE id IN ({ph})",
                     (*params, *req.media_ids),
                 )
+                if req.exclude_from_cover is True:
+                    conn.execute(
+                        f"UPDATE albums SET cover_media_id = NULL WHERE cover_media_id IN ({ph})",
+                        (*req.media_ids,),
+                    )
 
             for tag_name in req.add_tags:
                 if not tag_name.strip():
@@ -2710,161 +2728,248 @@ def create_app(
             )
         return {"ok": True, "cleared": len(mids)}
 
-    # -------------------- DASHBOARD ANALYTICS --------------------
+    # -------------------- SHARED LIBRARY AGGREGATES & DASHBOARD --------------------
+    def _get_library_aggregates() -> dict[str, Any]:
+        """Single-scan aggregation of core library stats shared by /api/dashboard and /api/facets."""
+        def _compute() -> dict[str, Any]:
+            from collections import Counter
+
+            total = total_bytes = photo_c = photo_b = raw_c = raw_b = video_c = video_b = 0
+            indexed_ok = place_tagged = gps_exif = gps_inf = gps_fold = gps_ai = 0
+            fav_c = rated_c = pick_c = reject_c = raw_paired = 0
+            by_year_map: dict[int, list[int]] = {}
+            by_raw_ext_map: dict[str, list[int]] = {}
+            places_counter: Counter[tuple[Any, Any, Any]] = Counter()
+            cameras_counter: Counter[str] = Counter()
+            lenses_counter: Counter[str] = Counter()
+
+            with state.db.read() as conn:
+                cur = conn.execute(
+                    """
+                    SELECT media_type, file_size, index_stage, index_error,
+                           place_country, place_admin1, place_admin2, gps_source,
+                           favorite, rating, pick_flag, pair_group_id,
+                           capture_year, date_source, ext, camera_model, lens_model
+                    FROM media_items
+                    WHERE is_missing = 0 AND hidden = 0
+                    """
+                )
+                for (
+                    mt, fsz, stage, err, pc, pa1, pa2, gsrc,
+                    fav, rat, pflag, pg, cy, dsrc, ext, cam, lens,
+                ) in cur:
+                    total += 1
+                    fsz_i = int(fsz or 0)
+                    total_bytes += fsz_i
+                    if mt == "photo":
+                        photo_c += 1
+                        photo_b += fsz_i
+                    elif mt == "raw":
+                        raw_c += 1
+                        raw_b += fsz_i
+                        if pg is not None:
+                            raw_paired += 1
+                        if ext is not None:
+                            entry = by_raw_ext_map.get(ext)
+                            if entry is None:
+                                by_raw_ext_map[ext] = [1, fsz_i]
+                            else:
+                                entry[0] += 1
+                                entry[1] += fsz_i
+                    elif mt == "video":
+                        video_c += 1
+                        video_b += fsz_i
+
+                    if stage == "geocoded" and err is None:
+                        indexed_ok += 1
+                    if pc is not None:
+                        place_tagged += 1
+                        places_counter[(pc, pa1, pa2)] += 1
+                    if gsrc == "exif":
+                        gps_exif += 1
+                    elif gsrc == "inferred_time":
+                        gps_inf += 1
+                    elif gsrc == "inferred_folder":
+                        gps_fold += 1
+                    elif gsrc == "ai_estimated":
+                        gps_ai += 1
+                    if fav == 1:
+                        fav_c += 1
+                    if rat and rat > 0:
+                        rated_c += 1
+                    if pflag == "pick":
+                        pick_c += 1
+                    elif pflag == "reject":
+                        reject_c += 1
+                    if cy is not None and dsrc != "mtime":
+                        cy_i = int(cy)
+                        y = by_year_map.get(cy_i)
+                        if y is None:
+                            by_year_map[cy_i] = [
+                                1,
+                                1 if mt == "photo" else 0,
+                                1 if mt == "raw" else 0,
+                                1 if mt == "video" else 0,
+                                fsz_i,
+                            ]
+                        else:
+                            y[0] += 1
+                            if mt == "photo":
+                                y[1] += 1
+                            elif mt == "raw":
+                                y[2] += 1
+                            elif mt == "video":
+                                y[3] += 1
+                            y[4] += fsz_i
+                    if cam and cam.strip():
+                        cameras_counter[cam] += 1
+                    if lens and lens.strip():
+                        lenses_counter[lens] += 1
+
+            by_year_asc = [
+                {
+                    "year": yr,
+                    "total": vals[0],
+                    "photo_count": vals[1],
+                    "raw_count": vals[2],
+                    "video_count": vals[3],
+                    "total_bytes": vals[4],
+                }
+                for yr, vals in sorted(by_year_map.items())
+            ]
+            years_desc = [
+                {"year": yr, "count": vals[0]}
+                for yr, vals in sorted(by_year_map.items(), reverse=True)
+            ]
+            by_raw_ext = [
+                {"ext": ext, "count": vals[0], "total_bytes": vals[1]}
+                for ext, vals in sorted(by_raw_ext_map.items(), key=lambda kv: (-kv[1][0], kv[0]))[:8]
+            ]
+            all_places = [
+                {"country": k[0], "admin1": k[1], "admin2": k[2], "count": cnt}
+                for k, cnt in sorted(places_counter.items(), key=lambda kv: -kv[1])
+            ]
+            all_cameras = [
+                {"camera_model": k, "count": cnt}
+                for k, cnt in sorted(cameras_counter.items(), key=lambda kv: -kv[1])
+            ]
+            all_lenses = [
+                {"lens_model": k, "count": cnt}
+                for k, cnt in sorted(lenses_counter.items(), key=lambda kv: -kv[1])
+            ]
+
+            return {
+                "overview_base": {
+                    "total_items": total,
+                    "total_bytes": total_bytes,
+                    "photo_count": photo_c,
+                    "photo_bytes": photo_b,
+                    "raw_count": raw_c,
+                    "raw_bytes": raw_b,
+                    "video_count": video_c,
+                    "video_bytes": video_b,
+                    "indexed_ok": indexed_ok,
+                    "place_tagged": place_tagged,
+                    "gps_exif_count": gps_exif,
+                    "gps_inferred_count": gps_inf,
+                    "gps_folder_count": gps_fold,
+                    "gps_ai_estimated_count": gps_ai,
+                    "favorite_count": fav_c,
+                    "rated_count": rated_c,
+                    "pick_count": pick_c,
+                    "reject_count": reject_c,
+                    "raw_paired_count": raw_paired,
+                },
+                "by_year": by_year_asc,
+                "years_desc": years_desc,
+                "by_raw_ext": by_raw_ext,
+                "places": all_places,
+                "cameras": all_cameras,
+                "lenses": all_lenses,
+            }
+
+        return state.db.query_cache.get_or_compute(
+            ("library_aggregates",),
+            ("media",),
+            _compute,
+        )
+
     @app.get("/api/dashboard", dependencies=[Depends(require_access)])
     def get_dashboard() -> dict[str, Any]:
+        agg = _get_library_aggregates()
+
+        def _compute_dynamic() -> dict[str, Any]:
+            with state.db.read() as conn:
+                curated_count = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM (
+                            SELECT id FROM media_items
+                            WHERE is_missing = 0 AND hidden = 0
+                              AND (favorite = 1 OR rating > 0 OR pick_flag != 'none')
+                            UNION
+                            SELECT ai.media_id FROM album_items ai
+                            CROSS JOIN media_items m ON m.id = ai.media_id
+                            WHERE m.is_missing = 0 AND m.hidden = 0
+                            UNION
+                            SELECT mt.media_id FROM media_tags mt
+                            JOIN tags t ON t.id = mt.tag_id
+                            CROSS JOIN media_items m ON m.id = mt.media_id
+                            WHERE t.category = 'user' AND m.is_missing = 0 AND m.hidden = 0
+                        )
+                        """
+                    ).fetchone()[0]
+                )
+                top_user_tags = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT t.id, t.name, COUNT(mt.media_id) AS count
+                        FROM tags t
+                        JOIN media_tags mt ON mt.tag_id = t.id
+                        JOIN media_items m ON m.id = mt.media_id
+                        WHERE m.is_missing = 0 AND m.hidden = 0 AND t.category = 'user'
+                        GROUP BY t.id
+                        ORDER BY count DESC
+                        LIMIT 10
+                        """
+                    ).fetchall()
+                ]
+                featured_rows = [
+                    dict(r)
+                    for r in select_dashboard_featured_rows(
+                        conn,
+                        limit=9,
+                        visible_where=(
+                            "m.is_missing = 0 AND m.hidden = 0 AND m.index_stage = 'geocoded' "
+                            "AND m.index_error IS NULL AND m.thumb_rel_path IS NOT NULL"
+                        ),
+                        order_fallback_sql=f"{timeline_key('DESC')} DESC",
+                    )
+                ]
+                album_count = int(conn.execute("SELECT COUNT(*) FROM albums").fetchone()[0])
+                smart_cat_count = int(
+                    conn.execute("SELECT COUNT(*) FROM smart_categories").fetchone()[0]
+                )
+            return {
+                "curated_count": curated_count,
+                "top_user_tags": top_user_tags,
+                "featured_rows": featured_rows,
+                "album_count": album_count,
+                "smart_cat_count": smart_cat_count,
+            }
+
+        dyn = state.db.query_cache.get_or_compute(
+            ("dashboard_dynamic",),
+            ("media", "albums", "tags", "faces"),
+            _compute_dynamic,
+        )
+
+        # Always read current storage online status live so mount transitions reflect immediately
         with state.db.read() as conn:
-            st_rows = conn.execute("SELECT id, status FROM storages").fetchall()
-            st_map = {int(r["id"]): r["status"] for r in st_rows}
+            st_map = {int(r["id"]): r["status"] for r in conn.execute("SELECT id, status FROM storages").fetchall()}
 
-            overview = conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_items,
-                    COALESCE(SUM(file_size), 0) AS total_bytes,
-                    COUNT(*) FILTER (WHERE media_type = 'photo') AS photo_count,
-                    COALESCE(SUM(file_size) FILTER (WHERE media_type = 'photo'), 0) AS photo_bytes,
-                    COUNT(*) FILTER (WHERE media_type = 'raw') AS raw_count,
-                    COALESCE(SUM(file_size) FILTER (WHERE media_type = 'raw'), 0) AS raw_bytes,
-                    COUNT(*) FILTER (WHERE media_type = 'video') AS video_count,
-                    COALESCE(SUM(file_size) FILTER (WHERE media_type = 'video'), 0) AS video_bytes,
-                    COUNT(*) FILTER (WHERE index_stage = 'geocoded' AND index_error IS NULL) AS indexed_ok,
-                    COUNT(*) FILTER (WHERE place_country IS NOT NULL) AS place_tagged,
-                    COUNT(*) FILTER (WHERE gps_source = 'exif') AS gps_exif_count,
-                    COUNT(*) FILTER (WHERE gps_source = 'inferred_time') AS gps_inferred_count,
-                    COUNT(*) FILTER (WHERE gps_source = 'inferred_folder') AS gps_folder_count,
-                    COUNT(*) FILTER (WHERE gps_source = 'ai_estimated') AS gps_ai_estimated_count,
-                    COUNT(*) FILTER (WHERE favorite = 1) AS favorite_count,
-                    COUNT(*) FILTER (WHERE rating > 0) AS rated_count,
-                    COUNT(*) FILTER (WHERE pick_flag = 'pick') AS pick_count,
-                    COUNT(*) FILTER (WHERE pick_flag = 'reject') AS reject_count,
-                    COUNT(*) FILTER (
-                        WHERE favorite = 1 OR rating > 0 OR pick_flag != 'none'
-                           OR EXISTS (SELECT 1 FROM album_items ai WHERE ai.media_id = media_items.id)
-                           OR EXISTS (
-                               SELECT 1 FROM media_tags mt
-                               JOIN tags t ON t.id = mt.tag_id
-                               WHERE mt.media_id = media_items.id AND t.category = 'user'
-                           )
-                    ) AS curated_count,
-                    COUNT(*) FILTER (WHERE pair_group_id IS NOT NULL AND media_type = 'raw') AS raw_paired_count
-                FROM media_items
-                WHERE is_missing = 0 AND hidden = 0
-                """
-            ).fetchone()
-
-            by_year = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT
-                        capture_year AS year,
-                        COUNT(*) AS total,
-                        COUNT(*) FILTER (WHERE media_type = 'photo') AS photo_count,
-                        COUNT(*) FILTER (WHERE media_type = 'raw') AS raw_count,
-                        COUNT(*) FILTER (WHERE media_type = 'video') AS video_count,
-                        COALESCE(SUM(file_size), 0) AS total_bytes
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
-                    GROUP BY capture_year
-                    ORDER BY capture_year ASC
-                    """
-                ).fetchall()
-            ]
-
-            by_raw_ext = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT ext, COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS total_bytes
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND media_type = 'raw'
-                    GROUP BY ext
-                    ORDER BY count DESC
-                    LIMIT 8
-                    """
-                ).fetchall()
-            ]
-
-            top_places = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT
-                        place_country AS country,
-                        place_admin1 AS admin1,
-                        place_admin2 AS admin2,
-                        COUNT(*) AS count
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND place_country IS NOT NULL
-                    GROUP BY place_country, place_admin1, place_admin2
-                    ORDER BY count DESC
-                    LIMIT 8
-                    """
-                ).fetchall()
-            ]
-
-            top_cameras = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT camera_model, COUNT(*) AS count
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND camera_model IS NOT NULL AND TRIM(camera_model) != ''
-                    GROUP BY camera_model
-                    ORDER BY count DESC
-                    LIMIT 6
-                    """
-                ).fetchall()
-            ]
-
-            top_lenses = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT lens_model, COUNT(*) AS count
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND lens_model IS NOT NULL AND TRIM(lens_model) != ''
-                    GROUP BY lens_model
-                    ORDER BY count DESC
-                    LIMIT 6
-                    """
-                ).fetchall()
-            ]
-
-            top_user_tags = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT t.id, t.name, COUNT(mt.media_id) AS count
-                    FROM tags t
-                    JOIN media_tags mt ON mt.tag_id = t.id
-                    JOIN media_items m ON m.id = mt.media_id
-                    WHERE m.is_missing = 0 AND m.hidden = 0 AND t.category = 'user'
-                    GROUP BY t.id
-                    ORDER BY count DESC
-                    LIMIT 10
-                    """
-                ).fetchall()
-            ]
-
-            # Representative / Featured photos: album best-shot covers first, then overall best shots
-            featured_rows = select_dashboard_featured_rows(
-                conn,
-                limit=9,
-                visible_where=(
-                    "m.is_missing = 0 AND m.hidden = 0 AND m.index_stage = 'geocoded' "
-                    "AND m.index_error IS NULL AND m.thumb_rel_path IS NOT NULL"
-                ),
-                order_fallback_sql=f"{timeline_key('DESC')} DESC",
-            )
-
-            album_count = int(conn.execute("SELECT COUNT(*) FROM albums").fetchone()[0])
-            smart_cat_count = int(
-                conn.execute("SELECT COUNT(*) FROM smart_categories").fetchone()[0]
-            )
-
-        ov = dict(overview) if overview else {}
+        ov = {**agg["overview_base"], "curated_count": dyn["curated_count"]}
         total_items = int(ov.get("total_items") or 0)
         denom = max(1, total_items)
 
@@ -2875,21 +2980,21 @@ def create_app(
             "raw_ratio": round((int(ov.get("raw_count") or 0) / denom) * 100.0, 1) if total_items else 0.0,
         }
 
-        featured = [_enrich_media_row(dict(r), st_map) for r in featured_rows]
+        featured = [_enrich_media_row(dict(r), st_map) for r in dyn["featured_rows"]]
 
         return {
             "overview": {
                 **ov,
-                "album_count": album_count,
-                "smart_category_count": smart_cat_count,
+                "album_count": dyn["album_count"],
+                "smart_category_count": dyn["smart_cat_count"],
             },
             "rates": rates,
-            "by_year": by_year,
-            "by_raw_ext": by_raw_ext,
-            "top_places": top_places,
-            "top_cameras": top_cameras,
-            "top_lenses": top_lenses,
-            "top_user_tags": top_user_tags,
+            "by_year": agg["by_year"],
+            "by_raw_ext": agg["by_raw_ext"],
+            "top_places": agg["places"][:8],
+            "top_cameras": agg["cameras"][:6],
+            "top_lenses": agg["lenses"][:6],
+            "top_user_tags": dyn["top_user_tags"],
             "featured": featured,
         }
 
@@ -2926,44 +3031,67 @@ def create_app(
         storage_id: int | None = None,
         album_id: int | None = None,
     ) -> dict[str, Any]:
-        with state.db.read() as conn:
-            where = "m.is_missing = 0 AND m.hidden = 0"
-            params: list[Any] = []
-            if storage_id is not None:
-                where += " AND m.storage_id = ?"
-                params.append(storage_id)
-            if album_id is not None:
-                where += " AND m.id IN (SELECT ai.media_id FROM album_items ai WHERE ai.album_id = ?)"
-                params.append(album_id)
-            rows = conn.execute(
-                f"""
-                WITH filtered AS (
-                    SELECT m.id, m.storage_id, m.dir_path, m.media_type, m.file_size,
-                           s.name AS storage_name, s.status AS storage_status,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY m.storage_id, m.dir_path
-                               ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
-                                        COALESCE(m.captured_at, m.created_at) DESC,
-                                        m.id DESC
-                           ) AS best_rn
-                    FROM media_items m
-                    JOIN storages s ON s.id = m.storage_id
-                    WHERE {where}
-                )
-                SELECT storage_id, storage_name, storage_status,
-                       dir_path,
-                       COUNT(*) AS item_count,
-                       COUNT(*) FILTER (WHERE media_type = 'raw') AS raw_count,
-                       COUNT(*) FILTER (WHERE media_type = 'video') AS video_count,
-                       COALESCE(SUM(file_size), 0) AS total_bytes,
-                       MAX(CASE WHEN best_rn = 1 THEN id END) AS cover_media_id
-                FROM filtered
-                GROUP BY storage_id, dir_path
-                ORDER BY storage_id ASC, dir_path ASC
-                """,
-                params,
-            ).fetchall()
-        return {"directories": [dict(r) for r in rows]}
+        domains = (
+            ("media", "storages", "faces", "albums")
+            if album_id is not None
+            else ("media", "storages", "faces")
+        )
+
+        def _compute() -> list[dict[str, Any]]:
+            with state.db.read() as conn:
+                where = "m.is_missing = 0 AND m.hidden = 0"
+                params: list[Any] = []
+                if album_id is not None:
+                    from_clause = (
+                        "FROM album_items ai "
+                        "CROSS JOIN media_items m ON m.id = ai.media_id "
+                        "JOIN storages s ON s.id = m.storage_id"
+                    )
+                    where = "ai.album_id = ? AND " + where
+                    params.append(album_id)
+                else:
+                    from_clause = (
+                        "FROM media_items m "
+                        "JOIN storages s ON s.id = m.storage_id"
+                    )
+                if storage_id is not None:
+                    where += " AND m.storage_id = ?"
+                    params.append(storage_id)
+                rows = conn.execute(
+                    f"""
+                    WITH filtered AS (
+                        SELECT m.id, m.storage_id, m.dir_path, m.media_type, m.file_size,
+                               s.name AS storage_name, s.status AS storage_status,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY m.storage_id, m.dir_path
+                                   ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
+                                            COALESCE(m.captured_at, m.created_at) DESC,
+                                            m.id DESC
+                               ) AS best_rn
+                        {from_clause}
+                        WHERE {where}
+                    )
+                    SELECT storage_id, storage_name, storage_status,
+                           dir_path,
+                           COUNT(*) AS item_count,
+                           COUNT(*) FILTER (WHERE media_type = 'raw') AS raw_count,
+                           COUNT(*) FILTER (WHERE media_type = 'video') AS video_count,
+                           COALESCE(SUM(file_size), 0) AS total_bytes,
+                           MAX(CASE WHEN best_rn = 1 THEN id END) AS cover_media_id
+                    FROM filtered
+                    GROUP BY storage_id, dir_path
+                    ORDER BY storage_id ASC, dir_path ASC
+                    """,
+                    params,
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        dirs = state.db.query_cache.get_or_compute(
+            ("directories", storage_id, album_id),
+            domains,
+            _compute,
+        )
+        return {"directories": dirs}
 
     @app.post("/api/tags/apply-folder-rules", dependencies=[Depends(require_access)])
     def apply_folder_tag_rules_now() -> dict[str, Any]:
@@ -3035,127 +3163,108 @@ def create_app(
 
     @app.get("/api/facets", dependencies=[Depends(require_access)])
     def get_facets() -> dict[str, Any]:
-        with state.db.read() as conn:
-            tags = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT t.id, t.name, t.category, COUNT(mt.media_id) AS count
-                    FROM tags t
-                    JOIN media_tags mt ON mt.tag_id = t.id
-                    JOIN media_items m ON m.id = mt.media_id
-                    WHERE m.is_missing = 0 AND m.hidden = 0
-                    GROUP BY t.id
-                    ORDER BY t.category, count DESC, t.name
-                    """
-                ).fetchall()
-            ]
-            places = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT
-                        place_country AS country,
-                        place_admin1 AS admin1,
-                        place_admin2 AS admin2,
-                        COUNT(*) AS count
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND place_country IS NOT NULL
-                    GROUP BY place_country, place_admin1, place_admin2
-                    ORDER BY count DESC
-                    """
-                ).fetchall()
-            ]
-            cameras = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT camera_model, COUNT(*) AS count
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND camera_model IS NOT NULL AND TRIM(camera_model) != ''
-                    GROUP BY camera_model
-                    ORDER BY count DESC
-                    """
-                ).fetchall()
-            ]
-            lenses = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT lens_model, COUNT(*) AS count
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND lens_model IS NOT NULL AND TRIM(lens_model) != ''
-                    GROUP BY lens_model
-                    ORDER BY count DESC
-                    """
-                ).fetchall()
-            ]
-            years = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT capture_year AS year, COUNT(*) AS count
-                    FROM media_items
-                    WHERE is_missing = 0 AND hidden = 0 AND capture_year IS NOT NULL AND date_source IS NOT 'mtime'
-                    GROUP BY capture_year
-                    ORDER BY capture_year DESC
-                    """
-                ).fetchall()
-            ]
-        return {"tags": tags, "places": places, "cameras": cameras, "lenses": lenses, "years": years}
+        agg = _get_library_aggregates()
+
+        def _compute_tags() -> list[dict[str, Any]]:
+            with state.db.read() as conn:
+                return [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT t.id, t.name, t.category, COUNT(mt.media_id) AS count
+                        FROM tags t
+                        JOIN media_tags mt ON mt.tag_id = t.id
+                        JOIN media_items m ON m.id = mt.media_id
+                        WHERE m.is_missing = 0 AND m.hidden = 0
+                        GROUP BY t.id
+                        ORDER BY t.category, count DESC, t.name
+                        """
+                    ).fetchall()
+                ]
+
+        tags = state.db.query_cache.get_or_compute(
+            ("facets_tags",),
+            ("media", "tags"),
+            _compute_tags,
+        )
+        return {
+            "tags": tags,
+            "places": agg["places"],
+            "cameras": agg["cameras"],
+            "lenses": agg["lenses"],
+            "years": agg["years_desc"],
+        }
 
     # -------------------- ALBUMS & SMART CATEGORIES --------------------
     @app.get("/api/albums", dependencies=[Depends(require_access)])
     def list_albums() -> dict[str, Any]:
-        with state.db.read() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT a.*,
-                       COUNT(ai.media_id) AS item_count,
-                       (
-                           SELECT MAX(m3.captured_at)
-                           FROM album_items ai3
-                           JOIN media_items m3 ON m3.id = ai3.media_id
-                           WHERE ai3.album_id = a.id
-                             AND m3.is_missing = 0
-                             AND m3.hidden = 0
-                             AND m3.captured_at IS NOT NULL
-                             AND m3.date_source IS NOT 'mtime'
-                       ) AS latest_captured_at,
-                       COALESCE(
-                           a.cover_media_id,
+        def _compute() -> list[dict[str, Any]]:
+            with state.db.read() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT a.*,
+                           COUNT(ai.media_id) AS item_count,
                            (
-                               SELECT m.id
-                               FROM album_items ai2
-                               JOIN media_items m ON m.id = ai2.media_id
-                               WHERE ai2.album_id = a.id
-                                 AND m.is_missing = 0
-                                 AND m.hidden = 0
-                               ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
-                                        COALESCE(m.captured_at, m.created_at) DESC,
-                                        m.id DESC
-                               LIMIT 1
-                           )
-                       ) AS effective_cover_id
-                FROM albums a
-                LEFT JOIN album_items ai ON ai.album_id = a.id
-                GROUP BY a.id
-                ORDER BY a.sort_order ASC, a.updated_at DESC
-                """
-            ).fetchall()
-            albums = {r["id"]: dict(r, rules=[]) for r in rows}
-            for rule in conn.execute("SELECT * FROM album_rules ORDER BY id"):
-                if rule["album_id"] in albums:
-                    albums[rule["album_id"]]["rules"].append({
-                        "id": rule["id"], "filter": json.loads(rule["filter_json"]),
-                        "recursive": bool(rule["recursive"]),
-                    })
-        return {"albums": list(albums.values())}
+                               SELECT MAX(m3.captured_at)
+                               FROM album_items ai3
+                               CROSS JOIN media_items m3 ON m3.id = ai3.media_id
+                               WHERE ai3.album_id = a.id
+                                 AND m3.is_missing = 0
+                                 AND m3.hidden = 0
+                                 AND m3.captured_at IS NOT NULL
+                                 AND m3.date_source IS NOT 'mtime'
+                           ) AS latest_captured_at,
+                           COALESCE(
+                               (
+                                   SELECT mc.id
+                                   FROM media_items mc
+                                   WHERE mc.id = a.cover_media_id
+                                     AND mc.is_missing = 0
+                                     AND mc.hidden = 0
+                                     AND COALESCE(mc.exclude_from_cover, 0) = 0
+                                   LIMIT 1
+                               ),
+                               (
+                                   SELECT m.id
+                                   FROM album_items ai2
+                                   CROSS JOIN media_items m ON m.id = ai2.media_id
+                                   WHERE ai2.album_id = a.id
+                                     AND m.is_missing = 0
+                                     AND m.hidden = 0
+                                     AND COALESCE(m.exclude_from_cover, 0) = 0
+                                   ORDER BY {BEST_SHOT_SCORE_SQL} DESC,
+                                            COALESCE(m.captured_at, m.created_at) DESC,
+                                            m.id DESC
+                                   LIMIT 1
+                               )
+                           ) AS effective_cover_id
+                    FROM albums a
+                    LEFT JOIN album_items ai ON ai.album_id = a.id
+                    GROUP BY a.id
+                    ORDER BY a.sort_order ASC, a.updated_at DESC
+                    """
+                ).fetchall()
+                albums = {r["id"]: dict(r, rules=[]) for r in rows}
+                for rule in conn.execute("SELECT * FROM album_rules ORDER BY id"):
+                    if rule["album_id"] in albums:
+                        albums[rule["album_id"]]["rules"].append({
+                            "id": rule["id"], "filter": json.loads(rule["filter_json"]),
+                            "recursive": bool(rule["recursive"]),
+                        })
+            return list(albums.values())
+
+        return {
+            "albums": state.db.query_cache.get_or_compute(
+                ("albums_list",),
+                ("media", "albums", "faces"),
+                _compute,
+            )
+        }
 
     @app.patch("/api/albums/{album_id}/rules/{rule_id}", dependencies=[Depends(require_access)])
     def edit_album_rule(album_id: int, rule_id: int, req: AlbumRuleUpdateReq) -> dict[str, Any]:
         now = utcnow_iso()
-        with state.db.write() as conn:
+        with state.db.write(domains=("albums",)) as conn:
             result = update_rule(conn, album_id, rule_id, req.filter, req.recursive, now)
             total_in_album = int(
                 conn.execute("SELECT COUNT(*) FROM album_items WHERE album_id = ?", (album_id,)).fetchone()[0]
@@ -3172,7 +3281,7 @@ def create_app(
 
     @app.delete("/api/albums/{album_id}/rules/{rule_id}", dependencies=[Depends(require_access)])
     def unlink_album(album_id: int, rule_id: int):
-        with state.db.write() as conn:
+        with state.db.write(domains=("albums",)) as conn:
             if not conn.execute("DELETE FROM album_rules WHERE id=? AND album_id=?", (rule_id, album_id)).rowcount:
                 raise HTTPException(404, "연동 조건을 찾을 수 없습니다.")
         return {"ok": True}
@@ -3201,7 +3310,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="새 앨범 이름을 입력해 주세요.")
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
-        with state.db.write() as conn:
+        with state.db.write(domains=("albums",)) as conn:
             existing_id = _find_recent_duplicate_album(conn, clean_name, now_dt)
             if existing_id is not None:
                 aid = existing_id
@@ -3224,7 +3333,7 @@ def create_app(
         """Create a new album or append to an existing album using either explicit media_ids or all photos matching a filter."""
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
-        with state.db.write() as conn:
+        with state.db.write(domains=("albums",)) as conn:
             if req.mode == "create":
                 clean_name = (req.name or "").strip()
                 if not clean_name:
@@ -3352,11 +3461,16 @@ def create_app(
                 cur = conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
                 if cur.rowcount == 0:
                     raise HTTPException(status_code=404, detail="앨범을 찾을 수 없습니다.")
+                if not req.clear_cover and req.cover_media_id is not None:
+                    conn.execute(
+                        "UPDATE media_items SET exclude_from_cover = 0 WHERE id = ? AND exclude_from_cover = 1",
+                        (req.cover_media_id,),
+                    )
         return {"ok": True}
 
     @app.delete("/api/albums/{album_id}", dependencies=[Depends(require_access)])
     def delete_album(album_id: int) -> dict[str, Any]:
-        with state.db.write() as conn:
+        with state.db.write(domains=("albums",)) as conn:
             conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
         return {"ok": True}
 

@@ -466,3 +466,22 @@ def test_album_manual_cover_pin_dashboard_best_shot_and_clear(
         alb_removed = client.get("/api/albums").json()["albums"][0]
         assert alb_removed["cover_media_id"] is None
         assert alb_removed["effective_cover_id"] == id2
+
+        # Re-add id1, pin id2, then mark id2 as exclude_from_cover -> auto-clears cover & excludes from dashboard!
+        assert client.post("/api/media/batch", json={"media_ids": [id1], "add_album_id": aid}).status_code == 200
+        assert client.patch(f"/api/media/{id2}", json={"favorite": True, "rating": 5}).status_code == 200
+        assert client.patch(f"/api/albums/{aid}", json={"cover_media_id": id2}).status_code == 200
+        assert client.patch(f"/api/media/{id2}", json={"exclude_from_cover": True}).status_code == 200
+
+        alb_excl = client.get("/api/albums").json()["albums"][0]
+        assert alb_excl["cover_media_id"] is None
+        assert alb_excl["effective_cover_id"] == id1
+
+        dash_excl = client.get("/api/dashboard").json()
+        featured_ids = [f["id"] for f in dash_excl["featured"]]
+        assert id2 not in featured_ids
+        assert id1 in featured_ids
+
+        # Explicitly pinning an excluded photo un-excludes it so manual override works
+        assert client.patch(f"/api/albums/{aid}", json={"cover_media_id": id2}).status_code == 200
+        assert client.get(f"/api/media/{id2}").json()["exclude_from_cover"] == 0

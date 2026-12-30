@@ -417,6 +417,7 @@ export const api = {
     rating?: number
     pick_flag?: 'none' | 'pick' | 'reject'
     hidden?: boolean
+    exclude_from_cover?: boolean
     add_tags?: string[]
     remove_tag_ids?: number[]
     add_album_id?: number
