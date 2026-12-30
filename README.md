@@ -17,6 +17,18 @@
   <img src="https://img.shields.io/badge/License-MIT-636366?style=flat-square" alt="MIT License" />
 </p>
 
+<p>
+  <a href="https://apps.apple.com/app/dasfolio/id6852638968">
+    <img src="https://img.shields.io/badge/App%20Store-iOS%20%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download on the App Store (iOS)" />
+  </a>
+  <a href="https://m.onestore.co.kr/v2/ko-kr/app/0001016430">
+    <img src="https://img.shields.io/badge/ONE%20store-Android%20%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C-FF2E55?style=for-the-badge&logo=android&logoColor=white" alt="Download on ONE store (Android)" />
+  </a>
+  <a href="https://github.com/Emcalab/Dasfolio/releases/latest">
+    <img src="https://img.shields.io/badge/GitHub%20Releases-macOS%20DMG%20%2F%20APK-24292F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Releases (macOS DMG / Android APK)" />
+  </a>
+</p>
+
 </div>
 
 ---
@@ -122,6 +134,7 @@ EXIF GPS · 시간 보간 · 폴더 기반 위치 추정으로 국내외 출사 
   <img src="docs/screenshots/showcase/mobile_05_map_privacy.jpg" width="19%" alt="모바일 여행 지도 및 보안 직결" />
 </p>
 
+- **스토어 다운로드**: [iOS — Apple App Store](https://apps.apple.com/app/dasfolio/id6852638968) · [Android — ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [Android APK — GitHub Releases](https://github.com/Emcalab/Dasfolio/releases/latest) *(macOS 데스크톱 서버 연동 전용, 서버 없이 체험 가능한 데모 모드 포함)*
 - **전체 DAS 중복 방지 자동 백업**: 외장하드 전체 SHA-256 해시를 대조해 이미 백업된 사진은 건너뛰고 새 사진만 Wi-Fi 전용으로 안전 미러링하며, 타임라인에 **초록색 백업 완료 배지**를 표시합니다.
 - **3-슬롯 물리 스와이프 뷰어 & Tailscale 3-Factor QR 연결**: 외부 클라우드 구독료 없이 개인 Mac DAS에 E2E 암호화로 직결됩니다.
 

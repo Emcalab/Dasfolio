@@ -17,6 +17,18 @@
   <img src="https://img.shields.io/badge/License-MIT-636366?style=flat-square" alt="MIT License" />
 </p>
 
+<p>
+  <a href="https://apps.apple.com/app/dasfolio/id6852638968">
+    <img src="https://img.shields.io/badge/App%20Store-iOS-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download on the App Store (iOS)" />
+  </a>
+  <a href="https://m.onestore.co.kr/v2/ko-kr/app/0001016430">
+    <img src="https://img.shields.io/badge/ONE%20store-Android%20(KR)-FF2E55?style=for-the-badge&logo=android&logoColor=white" alt="Download on ONE store (Android)" />
+  </a>
+  <a href="https://github.com/Emcalab/Dasfolio/releases/latest">
+    <img src="https://img.shields.io/badge/GitHub%20Releases-macOS%20DMG%20%2F%20APK-24292F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Releases (macOS DMG / Android APK)" />
+  </a>
+</p>
+
 </div>
 
 ---
@@ -129,7 +141,7 @@ Detect storage locks, preview fallbacks, and stalled workers with exact feature/
 | **Local Face Re-ID (CoreML/ANE)** | Background Re-ID with progress · **Group (Multi-Person) Mode** · Photo-count / Name sort · **Action History & One-Click Undo** |
 | **Expiring Public Share (BYOC)** | Zero-port Cloudflare private R2 + SQLite DO expiring web links · Original quality & EXIF preserved · PIN protection · 15-min Cron GC & instant revoke |
 | **Self-Diagnostic & Recovery** | Real-time storage lock, preview fallback, DB & worker diagnostics · Feature/file alert with user-confirmed zero-downtime recovery & optional auto-heal |
-| **[Mobile app](docs/MOBILE_CLIENT.md)** | Browse your Mac library on iOS and Android, tap for full-screen photos and videos, and edit dates and places in batches. |
+| **[Mobile app](docs/MOBILE_CLIENT.md)** | Browse your Mac library on iOS ([App Store](https://apps.apple.com/app/dasfolio/id6852638968)) and Android ([ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [APK](https://github.com/Emcalab/Dasfolio/releases/latest)), tap for full-screen photos and videos, and edit dates and places in batches. |
 | **Similar photo stacks** | See one cover and a count for each stack. Open the viewer to compare shots and choose a favorite. |
 | **Maps, folders & timeline** | Explore by map, Tri-state hierarchical folder tree, or **Year/Month Timeline Scrubber**. Missing dates are estimated from filenames or the immediate folder. |
 | **Scene Search & Tagging (MPS)** | Multilingual SigLIP 2 natural-language search and strict confidence-threshold auto-tagging (default ≥78%) |
