@@ -469,19 +469,27 @@ export function FolderTreeView({
                     false,
                   )
                 }
-                className={`px-2 py-1 rounded-lg text-[11px] inline-flex items-center gap-1 transition disabled:opacity-45 ${
+                className={`px-2 py-1 rounded-lg text-[11px] inline-flex items-center gap-1 max-w-[180px] transition disabled:opacity-45 ${
                   alreadyInTarget
                     ? 'bg-[#30D158]/12 text-[#30D158] hover:bg-[#30D158]/20'
                     : 'bg-[#0A84FF]/15 text-[#64B5FF] hover:bg-[#0A84FF]/25'
                 }`}
                 title={
                   alreadyInTarget
-                    ? `이미 '${targetAlbum.name}'에 연동됨 (클릭 시 새 사진 동기화)`
-                    : `'${targetAlbum.name}' 앨범에 이 폴더(하위 포함) 바로 누적 추가`
+                    ? `이미 '${targetAlbum.name}'에 자동 추가 연동됨 (클릭 시 새 사진 동기화)`
+                    : `'${targetAlbum.name}' 앨범에 이 폴더(하위 포함) 바로 자동 추가 연동`
                 }
               >
-                {alreadyInTarget ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
-                {alreadyInTarget ? '연동됨' : '담기'}
+                {alreadyInTarget ? (
+                  <Check className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Plus className="w-3 h-3 shrink-0" />
+                )}
+                <span className="truncate">
+                  {alreadyInTarget
+                    ? `'${targetAlbum.name}' 연동됨`
+                    : `'${targetAlbum.name}'에 담기`}
+                </span>
               </button>
             )}
 
