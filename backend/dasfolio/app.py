@@ -4313,9 +4313,7 @@ def create_app(
             state.indexer.start_scan(storage_id=storage_id, job_type="rebuild_thumbs")
         return {"queued": len(ids)}
 
-    # -------------------- MEDIA STREAMING & PREVIEWS --------------------
-    @app.get("/api/media/{media_id}/thumb", dependencies=[Depends(require_access)])
-    def serve_thumb(media_id: int):
+    def _serve_thumb_response(media_id: int, *, fallback: bool = False):
         with state.db.read() as conn:
             m = conn.execute(
                 "SELECT storage_id, thumb_rel_path, thumb_location FROM media_items WHERE id = ?",
@@ -4340,11 +4338,17 @@ def create_app(
         p = base / m["thumb_rel_path"]
         if not p.exists():
             raise HTTPException(status_code=404, detail="썸네일 파일을 찾을 수 없습니다.")
-        return FileResponse(
-            p,
-            media_type="image/webp",
-            headers={"Cache-Control": "private, max-age=86400"},
+        headers = (
+            {"Cache-Control": "no-store", "X-Dasfolio-Preview-Fallback": "thumb"}
+            if fallback
+            else {"Cache-Control": "private, max-age=86400"}
         )
+        return FileResponse(p, media_type="image/webp", headers=headers)
+
+    # -------------------- MEDIA STREAMING & PREVIEWS --------------------
+    @app.get("/api/media/{media_id}/thumb", dependencies=[Depends(require_access)])
+    def serve_thumb(media_id: int):
+        return _serve_thumb_response(media_id, fallback=False)
 
     @app.get("/api/media/{media_id}/preview", dependencies=[Depends(require_access)])
     def serve_preview(media_id: int):
@@ -4387,14 +4391,14 @@ def create_app(
             )
 
         if not is_online:
-            # Graceful fallback to local grid thumb when DAS is offline
-            return serve_thumb(media_id)
+            # Graceful fallback to local grid thumb when DAS is offline (never cache under /preview)
+            return _serve_thumb_response(media_id, fallback=True)
 
         vol_uuid = (st_dict.get("volume_uuid") or "").strip() or None
         try:
             with state.storage_coord.track_read(int(m["storage_id"]), volume_uuid=vol_uuid) as cancel_ev:
                 if cancel_ev.is_set():
-                    return serve_thumb(media_id)
+                    return _serve_thumb_response(media_id, fallback=True)
                 src_path = Path(root_abs) / m["rel_path"]
                 if not src_path.exists():
                     raise HTTPException(status_code=404, detail="원본 파일을 찾을 수 없습니다.")
@@ -4411,7 +4415,7 @@ def create_app(
                         )
                         evict_lru_cache(cache_base, settings.preview_cache_max_gb)
         except StorageQuiescingError:
-            return serve_thumb(media_id)
+            return _serve_thumb_response(media_id, fallback=True)
 
         with state.db.write() as conn:
             conn.execute(

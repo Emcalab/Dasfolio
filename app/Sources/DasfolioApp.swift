@@ -737,6 +737,15 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     /// Runs off the main thread: closes SSE streams & checkpoints DB, sends SIGTERM, escalates to SIGKILL only after full grace window.
     private func stopBackendServerAsync(progress: (String) -> Void) {
+        // Never send prepare-shutdown to an externally managed backend that this app did not spawn;
+        // otherwise it would permanently quiesce that surviving server without terminating it.
+        guard let proc = serverProcess, proc.isRunning else {
+            progress("› [2/4] 이 앱이 실행한 로컬 백엔드 없음 (외부 서버 유지)")
+            progress("› [3/4] 실행 중인 로컬 백엔드 프로세스 없음")
+            serverProcess = nil
+            return
+        }
+
         // Step 1-2: Ask backend to close SSE streams, stop AI/indexer workers, and checkpoint SQLite WAL
         let sem = DispatchSemaphore(value: 0)
         var preparedSummary = "서버 응답 없음 (이미 종료되었거나 시작 중)"
@@ -761,26 +770,22 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         progress("› [2/4] \(preparedSummary)")
 
         // Step 3: Terminate child backend process cleanly, giving full grace window before SIGKILL
-        if let proc = serverProcess, proc.isRunning {
-            let pid = proc.processIdentifier
-            progress("› [3/4] 백엔드 서버 종료 신호 전송 중 (PID \(pid))...")
-            proc.terminate() // SIGTERM
+        let pid = proc.processIdentifier
+        progress("› [3/4] 백엔드 서버 종료 신호 전송 중 (PID \(pid))...")
+        proc.terminate() // SIGTERM
 
-            let deadline = Date().addingTimeInterval(6.0)
-            while proc.isRunning && Date() < deadline {
+        let deadline = Date().addingTimeInterval(6.0)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        if proc.isRunning {
+            progress("› [!] 유예 시간 초과 — 강제 종료(SIGKILL) 수행 중 (PID \(pid))...")
+            kill(pid, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(1.5)
+            while proc.isRunning && Date() < killDeadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
-
-            if proc.isRunning {
-                progress("› [!] 유예 시간 초과 — 강제 종료(SIGKILL) 수행 중 (PID \(pid))...")
-                kill(pid, SIGKILL)
-                let killDeadline = Date().addingTimeInterval(1.5)
-                while proc.isRunning && Date() < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            }
-        } else {
-            progress("› [3/4] 실행 중인 로컬 백엔드 프로세스 없음")
         }
         serverProcess = nil
     }
