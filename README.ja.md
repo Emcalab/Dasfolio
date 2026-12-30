@@ -143,7 +143,7 @@ CoreML Face Re-ID で自動確定しきい値にわずかに届かない顔だ�
 | **ローカル Face Re-ID（CoreML）** | バックグラウンド自動再識別 · **グループ（複数人）モード** · 枚数順／名前順ソート · **作業履歴＆ワンクリック取り消し** |
 | **期限付き外部リンク共有（BYOC）** | Mac ポート開放不要の Cloudflare 非公開 R2・Worker 共有 · 原本画質・EXIF 保持 · PIN 保護 · 15分 Cron 自動完全削除 · 即時失効 |
 | **自己診断 ＆ 安全復旧** | ストレージロック・プレビュー低下・DB・ワーカーをリアルタイム診断 · 機能／ファイル明示後に確認ベース無停止復旧（自動復旧オプション付） |
-| **[モバイルアプリ](docs/MOBILE_CLIENT.md)** | iOS（[App Store](https://apps.apple.com/app/dasfolio/id6852638968)）・Android（[ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [APK](https://github.com/Emcalab/Dasfolio/releases/latest)）から Mac のライブラリに接続。タップで写真や動画を全画面表示し、撮影日や地名を一括編集できます。 |
+| **[モバイルアプリ](docs/MOBILE_CLIENT.md)** | iOS（[App Store](https://apps.apple.com/app/dasfolio/id6852638968)）・Android（[ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [APK](https://github.com/Emcalab/Dasfolio/releases/latest)）から Tailscale HTTPS 経由で Mac ライブラリに接続（`tailscale serve` ＋ 家族向け Node Sharing — [セットアップ・家族招待ガイド (韓国語)](docs/MOBILE_SETUP_GUIDE.md) · [アーキテクチャ](docs/MOBILE_CLIENT.md)）。 |
 | **類似写真のグループ化** | 似た写真は代表の1枚と枚数で表示。ビューアでほかのカットを選んで見比べられます。 |
 | **地図・フォルダ・タイムライン** | 地図、Tri-state 階層フォルダツリー、**年/月タイムラインスクラバー**で高速探索。撮影日欠落時はファイル名・親フォルダ名から推定。 |
 | **シーン検索 ＆ 自動特徴タグ（MPS）** | 多言語 SigLIP 2 自然言語シーン検索と、最小信頼度（初期値 78%）以上のみを付与する厳格な自動タグ付け |

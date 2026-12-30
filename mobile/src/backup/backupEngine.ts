@@ -37,9 +37,18 @@ import {
   isTargetSubdirUnderBase,
 } from './backupPrefs'
 import { classifyAssetFastPath } from './backupPolicy'
+import { type BackupRunOutcomeStatus, dedupeSelectedAssets } from './selectiveBackup'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 
-export type BackupRunMode = 'backup' | 'badge_only'
+export type BackupRunMode = 'backup' | 'badge_only' | 'selected_backup'
+
+export interface BackupRunResult {
+  status: BackupRunOutcomeStatus
+  uploaded: number
+  skipped: number
+  failed: number
+  error?: string
+}
 
 const SUPPORTED_BACKUP_EXTS = new Set([
   '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.tif', '.tiff', '.bmp',
@@ -165,7 +174,7 @@ function nextChunkReqId(): string {
 
 export class MobileBackupEngine {
   readonly ledger = new BackupLedger()
-  private currentRun: Promise<void> | null = null
+  private currentRun: Promise<BackupRunResult> | null = null
   private currentMode: BackupRunMode | null = null
   private abortController: AbortController | null = null
   private activeScope: BackupScopeKey | null = null
@@ -336,16 +345,44 @@ export class MobileBackupEngine {
     }
   }
 
+  async getBackedUpAssetIds(assets: MediaLibrary.Asset[]): Promise<Set<string>> {
+    const backedUp = new Set<string>()
+    if (assets.length === 0) return backedUp
+    try {
+      const map = await this.ledger.getResourcesForAssetIds(assets.map((a) => a.id))
+      for (const asset of assets) {
+        const rows = map.get(asset.id) || []
+        const fp = assetFingerprint(asset)
+        const matchingFpRows = rows.filter((r) => r.fingerprint === fp)
+        if (classifyAssetFastPath(asset, matchingFpRows) === 'backed_up') {
+          backedUp.add(asset.id)
+        }
+      }
+    } catch {
+      // ignore if ledger is closed
+    }
+    return backedUp
+  }
+
   async run(params: {
     scope: BackupScopeKey
     prefs: DeviceBackupPrefs
     targets: MobileBackupTargetsPayload | null
     mode: BackupRunMode
-  }): Promise<void> {
-    // If a badge_only scan is currently running and caller wants a full backup, abort badge_only and run backup!
+    selectedAssets?: MediaLibrary.Asset[]
+  }): Promise<BackupRunResult> {
+    // If a badge_only scan is currently running and caller wants a backup or selective backup, abort badge_only first
     if (this.currentRun) {
-      if (this.currentMode === 'badge_only' && params.mode === 'backup') {
+      if (this.currentMode === 'badge_only' && (params.mode === 'backup' || params.mode === 'selected_backup')) {
         await this.abortCurrentRun()
+      } else if (params.mode === 'selected_backup') {
+        return {
+          status: 'busy',
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+          error: '이미 다른 백업이 진행 중입니다. 완료되거나 중지한 뒤 다시 시도해 주세요.',
+        }
       } else {
         return this.currentRun
       }
@@ -730,18 +767,34 @@ export class MobileBackupEngine {
       prefs: DeviceBackupPrefs
       targets: MobileBackupTargetsPayload | null
       mode: BackupRunMode
+      selectedAssets?: MediaLibrary.Asset[]
     },
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<BackupRunResult> {
     const { scope, prefs, mode } = params
+    const isUploadMode = mode === 'backup' || mode === 'selected_backup'
+    const uniqueSelectedAssets =
+      mode === 'selected_backup' ? dedupeSelectedAssets(params.selectedAssets ?? []) : []
+    if (mode === 'selected_backup' && uniqueSelectedAssets.length === 0) {
+      return { status: 'completed', uploaded: 0, skipped: 0, failed: 0 }
+    }
     await this.openForScope(scope)
+
+    const uploadedAssetIds = new Set<string>()
+    let uploadedCount = 0
+    let skippedCount = 0
 
     this.emitProgress({
       running: true,
       mode,
-      phaseLabel: mode === 'backup' ? '사진 보관함 스캔 중...' : '백업 배지 동기화 중...',
+      phaseLabel:
+        mode === 'selected_backup'
+          ? `선택한 ${uniqueSelectedAssets.length.toLocaleString()}건 백업 준비 중...`
+          : mode === 'backup'
+            ? '사진 보관함 스캔 중...'
+            : '백업 배지 동기화 중...',
       scannedAssets: 0,
-      totalAssets: null,
+      totalAssets: mode === 'selected_backup' ? uniqueSelectedAssets.length : null,
       uploadedThisRun: 0,
       skippedThisRun: 0,
       currentFilename: null,
@@ -752,49 +805,72 @@ export class MobileBackupEngine {
 
     try {
       await this.syncPresenceCursor(signal)
-      if (signal.aborted) return
+      if (signal.aborted) {
+        return { status: 'aborted', uploaded: 0, skipped: 0, failed: 0 }
+      }
 
       const perm = await this.checkLibraryPermission()
       if (perm === 'denied') {
-        this.emitProgress({ running: false, phaseLabel: '', lastError: '사진 접근 권한이 필요합니다.' })
-        return
+        const msg = '사진 접근 권한이 필요합니다.'
+        this.emitProgress({ running: false, phaseLabel: '', lastError: msg })
+        return { status: 'error', uploaded: 0, skipped: 0, failed: 0, error: msg }
       }
 
-      if (mode === 'backup') {
+      if (isUploadMode) {
         if (prefs.wifiOnly && !(await checkWifiSafe())) {
           this.emitProgress({ running: false, phaseLabel: '', lastError: null })
-          return
+          return {
+            status: 'wifi_blocked',
+            uploaded: 0,
+            skipped: 0,
+            failed: 0,
+            error: 'Wi-Fi 연결이 필요합니다.',
+          }
         }
         if (!prefs.storageId || !prefs.targetSubdir.trim()) {
           this.emitProgress({ running: false, phaseLabel: '', lastError: null })
-          return
+          return {
+            status: 'storage_unavailable',
+            uploaded: 0,
+            skipped: 0,
+            failed: 0,
+            error: '백업 대상 DAS 폴더를 먼저 지정해 주세요.',
+          }
         }
       }
 
       let chunkSize = 8 * 1024 * 1024
-      if (mode === 'backup') {
+      if (isUploadMode) {
         const targets = params.targets ?? (await mobileApi.getBackupTargets(signal))
         chunkSize = targets.chunk_size || 8 * 1024 * 1024
         if (targets.readonly_blocked || targets.can_upload === false) {
+          const msg = 'DAS 읽기 전용 모드이거나 업로드 권한이 없습니다.'
           this.emitProgress({
             running: false,
             phaseLabel: '',
-            lastError: 'DAS 읽기 전용 모드이거나 업로드 권한이 없습니다.',
+            lastError: msg,
           })
-          return
+          return { status: 'storage_unavailable', uploaded: 0, skipped: 0, failed: 0, error: msg }
         }
         const chosen = targets.storages.find((s) => s.id === prefs.storageId)
         if (!chosen || !chosen.writable || chosen.status !== 'online' || !chosen.backup_base_dir) {
           this.emitProgress({ running: false, phaseLabel: '', lastError: null })
-          return
+          return {
+            status: 'storage_unavailable',
+            uploaded: 0,
+            skipped: 0,
+            failed: 0,
+            error: '선택한 DAS 저장소가 오프라인이거나 쓰기 불가 상태입니다.',
+          }
         }
         if (!isTargetSubdirUnderBase(prefs.targetSubdir, chosen.backup_base_dir)) {
+          const msg = '웹 설정에서 모바일 백업 기준 폴더가 변경되었습니다. 백업 대상 폴더를 다시 지정해 주세요.'
           this.emitProgress({
             running: false,
             phaseLabel: '',
-            lastError: '웹 설정에서 모바일 백업 기준 폴더가 변경되었습니다. 백업 대상 폴더를 다시 지정해 주세요.',
+            lastError: msg,
           })
-          return
+          return { status: 'storage_unavailable', uploaded: 0, skipped: 0, failed: 0, error: msg }
         }
       }
 
@@ -805,8 +881,6 @@ export class MobileBackupEngine {
       let afterCursor: string | undefined = undefined
       let hasNextPage = true
       let scanned = 0
-      let uploadedCount = 0
-      let skippedCount = 0
 
       type PendingCheckEntry = {
         asset: MediaLibrary.Asset
@@ -859,7 +933,7 @@ export class MobileBackupEngine {
       let checkQueue: PendingCheckEntry[] = []
       let flushedBatches = 0
 
-      const getCheckBatchLimit = () => (mode === 'backup' ? (flushedBatches === 0 ? 5 : 10) : 40)
+      const getCheckBatchLimit = () => (isUploadMode ? (flushedBatches === 0 ? 5 : 10) : 40)
 
       const flushCheckQueue = async (): Promise<void> => {
         if (checkQueue.length === 0) return
@@ -882,7 +956,11 @@ export class MobileBackupEngine {
             currentBytesSent: 0,
             currentBytesTotal: 0,
           })
-          const resp = await mobileApi.checkBackupBatch(reqItems, mode, signal)
+          const resp = await mobileApi.checkBackupBatch(
+            reqItems,
+            isUploadMode ? 'backup' : 'badge_only',
+            signal,
+          )
           const byCid = new Map(resp.results.map((r) => [r.client_id, r]))
 
           const toUpload: PendingCheckEntry[] = []
@@ -944,7 +1022,7 @@ export class MobileBackupEngine {
                 state: 'hashed',
                 pendingReason: 'active_upload_in_progress',
               })
-            } else if (r.status === 'upload_required' && mode === 'backup') {
+            } else if (r.status === 'upload_required' && isUploadMode) {
               toUpload.push(entry)
             } else {
               await cleanupStagedResource(entry.asset.id, entry.resourceType)
@@ -955,7 +1033,7 @@ export class MobileBackupEngine {
           this.emitProgress({ skippedThisRun: skippedCount })
           await this.emitCounts()
 
-          if (mode === 'backup' && toUpload.length > 0) {
+          if (isUploadMode && toUpload.length > 0) {
             const byAsset = new Map<string, PendingCheckEntry[]>()
             for (const e of toUpload) {
               const list = byAsset.get(e.asset.id) || []
@@ -1042,6 +1120,7 @@ export class MobileBackupEngine {
                     })
                     if (outcome === 'uploaded') {
                       uploadedCount += 1
+                      uploadedAssetIds.add(e.asset.id)
                     } else if (outcome === 'verified_existing') {
                       skippedCount += 1
                     }
@@ -1085,36 +1164,46 @@ export class MobileBackupEngine {
       }
 
       try {
-      while (hasNextPage) {
-        if (signal.aborted) return
-        const page = await MediaLibrary.getAssetsAsync({
-          first: 60,
-          after: afterCursor,
-          mediaType: scannedMediaTypes,
-          sortBy: ['creationTime'],
-        })
-        if (typeof page.totalCount === 'number' && page.totalCount >= 0 && this.progress.totalAssets === null) {
-          this.emitProgress({ totalAssets: page.totalCount })
+      let selectedOffset = 0
+      while (mode === 'selected_backup' ? selectedOffset < uniqueSelectedAssets.length : hasNextPage) {
+        if (signal.aborted) break
+        let pageAssets: MediaLibrary.Asset[]
+        if (mode === 'selected_backup') {
+          pageAssets = uniqueSelectedAssets.slice(selectedOffset, selectedOffset + 60)
+          selectedOffset += pageAssets.length
+        } else {
+          const page = await MediaLibrary.getAssetsAsync({
+            first: 60,
+            after: afterCursor,
+            mediaType: scannedMediaTypes,
+            sortBy: ['creationTime'],
+          })
+          if (typeof page.totalCount === 'number' && page.totalCount >= 0 && this.progress.totalAssets === null) {
+            this.emitProgress({ totalAssets: page.totalCount })
+          }
+          hasNextPage = page.hasNextPage
+          afterCursor = page.endCursor
+          pageAssets = page.assets
         }
-        hasNextPage = page.hasNextPage
-        afterCursor = page.endCursor
 
         // Single batched SQLite lookup for ALL resources (primary + live_video + raw_companion) on this page
         const existingMap = await this.ledger.getResourcesForAssetIds(
-          page.assets.map((a) => a.id),
+          pageAssets.map((a) => a.id),
         )
 
-        for (const asset of page.assets) {
-          if (signal.aborted) return
+        for (const asset of pageAssets) {
+          if (signal.aborted) break
           presentAssetIds.add(asset.id)
           scanned += 1
-          if (scanned % 10 === 0 || scanned === 1) {
+          if (mode === 'selected_backup' || scanned % 10 === 0 || scanned === 1) {
             this.emitProgress({
               scannedAssets: scanned,
               phaseLabel:
-                mode === 'backup'
-                  ? `사진 보관함 스캔 중 (${scanned.toLocaleString()}건 확인)`
-                  : `백업 배지 확인 중 (${scanned.toLocaleString()}건)`,
+                mode === 'selected_backup'
+                  ? `선택 사진 확인 중 (${scanned.toLocaleString()} / ${uniqueSelectedAssets.length.toLocaleString()}건)`
+                  : mode === 'backup'
+                    ? `사진 보관함 스캔 중 (${scanned.toLocaleString()}건 확인)`
+                    : `백업 배지 확인 중 (${scanned.toLocaleString()}건)`,
             })
           }
 
@@ -1128,6 +1217,10 @@ export class MobileBackupEngine {
           if (fastPath === 'backed_up') {
             if (matchingFpRows.some((r) => !r.present_in_library)) {
               await this.ledger.markAssetPresent(asset.id)
+            }
+            if (mode === 'selected_backup') {
+              skippedCount += 1
+              this.emitProgress({ skippedThisRun: skippedCount })
             }
             continue
           }
@@ -1159,7 +1252,7 @@ export class MobileBackupEngine {
             await flushCheckQueue()
           }
           // Inspect locally (iOS isNetworkAccessAllowed=false; Android setRequireOriginal) & stream SHA-256
-          if (mode === 'backup') {
+          if (isUploadMode) {
             this.emitProgress({
               phaseLabel: `파일 해시 확인 중: ${asset.filename}`,
               currentFilename: null,
@@ -1227,7 +1320,7 @@ export class MobileBackupEngine {
 
             const retainedKeys = new Set<string>()
             for (const r of inspected.resources) {
-              if (signal.aborted) return
+              if (signal.aborted) break
               try {
                 const sha256 = (await new ExpoFile(r.uri).digest('SHA-256')).toLowerCase()
                 await this.ledger.upsertResource({
@@ -1252,7 +1345,7 @@ export class MobileBackupEngine {
                   sha256,
                   fingerprint: fp,
                 })
-                if (mode === 'backup') {
+                if (isUploadMode) {
                   await retainStagedResource(asset.id, r)
                   retainedKeys.add(rKey)
                 }
@@ -1293,12 +1386,48 @@ export class MobileBackupEngine {
         await cleanupAllStaged()
       }
 
-      // Reconcile ONLY scannedMediaTypes so includeVideos=false never deletes video badges!
-      if (!signal.aborted) {
+      if (signal.aborted) {
+        this.emitProgress({ running: false, mode: null, phaseLabel: '', currentFilename: null })
+        return {
+          status: 'aborted',
+          uploaded: mode === 'selected_backup' ? uploadedAssetIds.size : uploadedCount,
+          skipped: skippedCount,
+          failed: 0,
+        }
+      }
+
+      // Reconcile ONLY scannedMediaTypes during full scans (never during selected_backup subset runs)
+      if (mode !== 'selected_backup') {
         await this.ledger.reconcilePresentAssetIds(presentAssetIds, scannedMediaTypes)
-        await this.syncPresenceCursor(signal)
-        useBackupBadgeStore.getState().bumpRevision()
-        await this.emitCounts()
+      }
+      await this.syncPresenceCursor(signal)
+      useBackupBadgeStore.getState().bumpRevision()
+      await this.emitCounts()
+
+      let finalUploaded = uploadedCount
+      let finalSkipped = skippedCount
+      let finalFailed = 0
+      if (mode === 'selected_backup') {
+        const finalMap = await this.ledger.getResourcesForAssetIds(
+          uniqueSelectedAssets.map((a) => a.id),
+        )
+        finalUploaded = 0
+        finalSkipped = 0
+        finalFailed = 0
+        for (const asset of uniqueSelectedAssets) {
+          const rows = finalMap.get(asset.id) || []
+          const fp = assetFingerprint(asset)
+          const matchingFpRows = rows.filter((r) => r.fingerprint === fp)
+          if (classifyAssetFastPath(asset, matchingFpRows) === 'backed_up') {
+            if (uploadedAssetIds.has(asset.id)) {
+              finalUploaded += 1
+            } else {
+              finalSkipped += 1
+            }
+          } else {
+            finalFailed += 1
+          }
+        }
       }
 
       this.emitProgress({
@@ -1306,15 +1435,28 @@ export class MobileBackupEngine {
         mode: null,
         phaseLabel: '',
         scannedAssets: scanned,
+        uploadedThisRun: finalUploaded,
+        skippedThisRun: finalSkipped,
         currentFilename: null,
         currentBytesSent: 0,
         currentBytesTotal: 0,
         lastCompletedAt: Date.now(),
       })
+      return {
+        status: 'completed',
+        uploaded: finalUploaded,
+        skipped: finalSkipped,
+        failed: finalFailed,
+      }
     } catch (err) {
       if (isAbortError(err)) {
         this.emitProgress({ running: false, mode: null, phaseLabel: '', currentFilename: null })
-        return
+        return {
+          status: 'aborted',
+          uploaded: mode === 'selected_backup' ? uploadedAssetIds.size : uploadedCount,
+          skipped: skippedCount,
+          failed: 0,
+        }
       }
       if (err instanceof MobileApiError && err.code === 'WIFI_REQUIRED') {
         this.onWifiBlocked?.()
@@ -1325,15 +1467,29 @@ export class MobileBackupEngine {
           currentFilename: null,
           lastError: null,
         })
-        return
+        return {
+          status: 'wifi_blocked',
+          uploaded: mode === 'selected_backup' ? uploadedAssetIds.size : uploadedCount,
+          skipped: skippedCount,
+          failed: 0,
+          error: 'Wi-Fi 연결이 끊어져 백업이 중단되었습니다.',
+        }
       }
+      const msg = err instanceof Error ? err.message : '백업 처리 중 오류가 발생했습니다.'
       this.emitProgress({
         running: false,
         mode: null,
         phaseLabel: '',
         currentFilename: null,
-        lastError: err instanceof Error ? err.message : '백업 처리 중 오류가 발생했습니다.',
+        lastError: msg,
       })
+      return {
+        status: 'error',
+        uploaded: mode === 'selected_backup' ? uploadedAssetIds.size : uploadedCount,
+        skipped: skippedCount,
+        failed: 0,
+        error: msg,
+      }
     }
   }
 }

@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type * as MediaLibrary from 'expo-media-library/legacy'
 import type {
   MobileBackupTargetsPayload,
   MobileMediaItem,
@@ -7,6 +8,7 @@ import { mobileApi } from '@/api/client'
 import type { StoredSessionMeta } from '@/security/secureStorage'
 import {
   type BackupEngineProgress,
+  type BackupRunResult,
   INITIAL_ENGINE_PROGRESS,
   type LibraryPermissionState,
   checkWifiSafe,
@@ -62,6 +64,10 @@ interface BackupStoreState {
   refreshTargets: () => Promise<MobileBackupTargetsPayload | null>
   updateBackupPrefs: (patch: Partial<DeviceBackupPrefs>) => Promise<void>
   triggerSyncNow: () => Promise<void>
+  triggerSelectedBackup: (
+    assets: MediaLibrary.Asset[],
+  ) => Promise<BackupRunResult>
+  getBackedUpAssetIds: (assets: MediaLibrary.Asset[]) => Promise<Set<string>>
   abortCurrentSync: () => Promise<void>
   triggerBadgeScan: () => Promise<void>
   syncPresenceOnly: () => Promise<void>
@@ -201,6 +207,79 @@ export const useBackupStore = create<BackupStoreState>((set, get) => {
         targets: freshTargets,
         mode: 'backup',
       })
+    },
+
+    triggerSelectedBackup: async (assets) => {
+      const myGen = sessionGen
+      const { scopeKey, targets } = get()
+      if (!scopeKey || assets.length === 0) {
+        return {
+          status: 'error',
+          error: '백업할 사진을 먼저 선택해 주세요.',
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+        }
+      }
+      await get().refreshNetworkAndPermission()
+      if (myGen !== sessionGen) {
+        return {
+          status: 'aborted',
+          error: '세션이 변경되었습니다.',
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+        }
+      }
+      if (get().permission === 'denied') {
+        return {
+          status: 'error',
+          error: '사진 접근 권한을 허용해 주세요.',
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+        }
+      }
+      if (!get().prefs.storageId || !get().prefs.targetSubdir.trim()) {
+        return {
+          status: 'storage_unavailable',
+          error: '백업 대상 DAS 폴더를 먼저 지정해 주세요.',
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+        }
+      }
+      if (get().prefs.wifiOnly && !get().isWifi) {
+        return {
+          status: 'wifi_blocked',
+          error: 'Wi-Fi 연결이 필요합니다. (모바일 데이터로 올리려면 "Wi-Fi에서만 백업"을 꺼 주세요)',
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+        }
+      }
+      const freshTargets = (await get().refreshTargets()) ?? targets
+      if (myGen !== sessionGen) {
+        return {
+          status: 'aborted',
+          error: '세션이 변경되었습니다.',
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+        }
+      }
+      return mobileBackupEngine.run({
+        scope: scopeKey,
+        prefs: get().prefs,
+        targets: freshTargets,
+        mode: 'selected_backup',
+        selectedAssets: assets,
+      })
+    },
+
+    getBackedUpAssetIds: async (assets) => {
+      if (!get().scopeKey) return new Set<string>()
+      return mobileBackupEngine.getBackedUpAssetIds(assets)
     },
 
     abortCurrentSync: async () => {
