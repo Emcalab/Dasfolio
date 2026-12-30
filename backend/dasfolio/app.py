@@ -146,6 +146,8 @@ class AppState:
             emit_cb=lambda payload: self.broadcaster.publish("ai_readiness", payload)
         )
         self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
+        self._sse_host_lock = threading.Lock()
+        self._sse_queues_by_host: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self.instance_id: str = os.environ.get("DASFOLIO_INSTANCE_ID", "").strip() or secrets.token_hex(8)
         self._instance_id_enforced: bool = bool(os.environ.get("DASFOLIO_INSTANCE_ID", "").strip())
         self._background_started: bool = False
@@ -1834,6 +1836,19 @@ def create_app(
     async def sse_events(request: Request):
         loop = asyncio.get_running_loop()
         q = state.broadcaster.subscribe(loop)
+        client_host = (request.client.host if request.client else None) or "unknown"
+        max_sse_per_host = 3
+        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
+        with state._sse_host_lock:
+            host_list = state._sse_queues_by_host.setdefault(client_host, [])
+            host_list.append((loop, q))
+            while len(host_list) > max_sse_per_host:
+                evicted.append(host_list.pop(0))
+        for old_loop, old_q in evicted:
+            try:
+                old_loop.call_soon_threadsafe(old_q.put_nowait, {"type": "__replaced__"})
+            except RuntimeError:
+                pass
 
         async def event_gen():
             try:
@@ -1882,11 +1897,22 @@ def create_app(
                         if msg.get("type") == "__shutdown__":
                             yield f"data: {json.dumps({'type': 'server_shutdown', 'ts': utcnow_iso()})}\n\n"
                             break
+                        if msg.get("type") == "__replaced__":
+                            yield f"data: {json.dumps({'type': 'sse_replaced', 'ts': utcnow_iso()})}\n\n"
+                            break
                         yield f"data: {json.dumps(msg, ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
             finally:
                 state.broadcaster.unsubscribe(q)
+                with state._sse_host_lock:
+                    host_list = state._sse_queues_by_host.get(client_host)
+                    if host_list is not None:
+                        state._sse_queues_by_host[client_host] = [
+                            pair for pair in host_list if pair[1] is not q
+                        ]
+                        if not state._sse_queues_by_host[client_host]:
+                            state._sse_queues_by_host.pop(client_host, None)
 
         return StreamingResponse(
             event_gen(),

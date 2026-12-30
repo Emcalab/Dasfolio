@@ -38,6 +38,7 @@ import {
 } from 'lucide-react'
 import { api, formatBytes, formatDuration } from './api'
 import { isImeComposing } from './utils/keyboard'
+import { subscribeSharedEvents, type SharedEventSubscription } from './utils/sharedEvents'
 import { AddStorageModal } from './components/AddStorageModal'
 import { AIInstallProgressModal } from './components/AIInstallProgressModal'
 import { FooterStatusBar } from './components/FooterStatusBar'
@@ -242,6 +243,8 @@ export default function App() {
   const [diagHealing, setDiagHealing] = useState(false)
   const dismissedDiagKeyRef = useRef<string | null>(null)
   const autoHealingRef = useRef(false)
+  const clientHealthFailCountRef = useRef(0)
+  const sharedEventsRef = useRef<SharedEventSubscription | null>(null)
   const peopleSnapshot = useMemo<{ current?: PeopleSnapshot }>(() => ({}), [settings?.bootstrap?.db_path, settings?.catalog_epoch])
   const [storages, setStorages] = useState<StorageItem[]>([])
   const [indexerStatus, setIndexerStatus] = useState<IndexerStatus>(INITIAL_STATUS)
@@ -580,9 +583,24 @@ export default function App() {
     let cancelled = false
 
     const pollDiagnostics = async () => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+      let timedOut = false
+      const timeoutId = controller
+        ? window.setTimeout(() => {
+            timedOut = true
+            controller.abort()
+          }, 5000)
+        : null
       try {
-        const health = await api.getHealth()
-        if (cancelled || !health?.degraded || !health.issues_count) return
+        const health = await api.getHealth(controller?.signal)
+        if (timeoutId !== null) window.clearTimeout(timeoutId)
+        clientHealthFailCountRef.current = 0
+        if (cancelled) return
+        // If a previous client-connection stall recovered on its own, dismiss that banner automatically
+        setDiagModalReport((prev) =>
+          prev?.issues.every((i) => i.code === 'client_connection_stalled') ? null : prev,
+        )
+        if (!health?.degraded || !health.issues_count) return
         const report = await api.getSystemDiagnostics()
         if (cancelled || !report?.issues?.length) return
         const healable = report.issues.filter((i) => i.heal_action && i.heal_action !== 'none')
@@ -611,7 +629,50 @@ export default function App() {
         if (dismissedDiagKeyRef.current === fp) return
         setDiagModalReport({ ...report, issues: healable })
       } catch {
-        // ignore transient network errors
+        if (timeoutId !== null) window.clearTimeout(timeoutId)
+        if (cancelled) return
+        clientHealthFailCountRef.current += 1
+        // Surface client-side freeze/socket-starvation immediately on 5s timeout or 2 consecutive failures
+        if (timedOut || clientHealthFailCountRef.current >= 2) {
+          const fp = 'client_connection_stalled:127.0.0.1:8765'
+          if (dismissedDiagKeyRef.current === fp) return
+          const nowIso = new Date().toISOString()
+          setDiagModalReport({
+            status: 'critical',
+            checked_at: nowIso,
+            auto_self_heal: Boolean(settings?.runtime?.auto_self_heal),
+            metrics: {
+              pid: 0,
+              instance_id: '',
+              db_ok: false,
+              db_latency_ms: 0,
+              wal_bytes: 0,
+              storage_quiesce_all: false,
+              storage_quiesced_count: 0,
+              active_storage_ops: 0,
+              face_directory_alive: false,
+              photo_stacks_alive: false,
+              disk_free_bytes: 0,
+              last_heal_at: null,
+              last_heal_summary: null,
+            },
+            issues: [
+              {
+                code: 'client_connection_stalled',
+                severity: 'critical',
+                feature: '브라우저 ↔ 로컬 서버 연결',
+                target: '127.0.0.1:8765',
+                detail: timedOut
+                  ? '로컬 서버 응답이 5초 이상 지연되고 있습니다. 여러 Dasfolio 탭이 연결을 점유했거나 서버가 멈췄을 수 있습니다.'
+                  : '로컬 서버와 통신할 수 없습니다. 연결을 초기화하거나 서버 상태를 복구할 수 있습니다.',
+                heal_action: 'client_reconnect',
+                requires_restart: false,
+                count: clientHealthFailCountRef.current,
+                detected_at: nowIso,
+              },
+            ],
+          })
+        }
       }
     }
 
@@ -622,7 +683,7 @@ export default function App() {
       window.clearTimeout(firstTimer)
       window.clearInterval(interval)
     }
-  }, [authRequired, settings?.is_local_client, loadMetaState, notify])
+  }, [authRequired, settings?.is_local_client, settings?.runtime?.auto_self_heal, loadMetaState, notify])
 
   useEffect(() => {
     if (authRequired) return
@@ -630,67 +691,65 @@ export default function App() {
     let prevIndexerState: string | null = null
     let prevAiState: string | null = null
     let prevAiBusy: boolean | null = null
-    let hadSseError = false
 
-    const es = new EventSource('/api/events')
-    es.onopen = () => {
-      if (hadSseError) {
-        hadSseError = false
+    const sub = subscribeSharedEvents('/api/events', {
+      onReconnect: () => {
         void loadMetaState()
-      }
-    }
-    es.onerror = () => {
-      hadSseError = true
-    }
-    es.onmessage = (ev) => {
-      try {
-        const parsed = JSON.parse(ev.data)
-        if (parsed.type === 'albums_updated') {
-          void loadMetaState()
-        } else if (parsed.type === 'server_shutdown') {
-          notify('Dasfolio 서버가 안전하게 종료 중입니다.')
-        } else if (parsed.type === 'indexer_status' && parsed.data) {
-          const nextIdx = parsed.data as IndexerStatus
-          setIndexerStatus(nextIdx)
-          // Only refresh metadata when transitioning into 'completed', not on initial SSE snapshot
-          if (prevIndexerState !== null && prevIndexerState !== 'completed' && nextIdx.state === 'completed') {
+      },
+      onMessage: (rawData) => {
+        try {
+          const parsed = JSON.parse(rawData)
+          if (parsed.type === 'albums_updated') {
+            void loadMetaState()
+          } else if (parsed.type === 'server_shutdown') {
+            notify('Dasfolio 서버가 안전하게 종료 중입니다.')
+          } else if (parsed.type === 'indexer_status' && parsed.data) {
+            const nextIdx = parsed.data as IndexerStatus
+            setIndexerStatus(nextIdx)
+            // Only refresh metadata when transitioning into 'completed', not on initial SSE snapshot
+            if (prevIndexerState !== null && prevIndexerState !== 'completed' && nextIdx.state === 'completed') {
+              loadMetaState()
+            }
+            prevIndexerState = nextIdx.state
+          } else if (parsed.type === 'reid_status' && parsed.data) {
+            reidEvent.current++
+            setAiStatus((prev) => ({ ...prev, reid: parsed.data }))
+            if (parsed.data.state === 'completed') loadMetaState()
+          } else if (parsed.type === 'ai_status' && parsed.data) {
+            const nextAi = parsed.data as AIWorkerStatus
+            setAiStatus((prev) => ({ ...prev, ...nextAi }))
+            if (prevAiState !== null && prevAiState !== 'completed' && nextAi.state === 'completed') {
+              loadMetaState()
+            }
+            prevAiState = nextAi.state
+          } else if (parsed.type === 'ai_readiness' && parsed.data) {
+            const nextReady = parsed.data as AIReadiness
+            setAiReadiness(nextReady)
+            if (!nextReady.scene.ready) setSemanticMode(false)
+            if (prevAiBusy === true && !nextReady.any_busy && nextReady.any_ready) {
+              loadMetaState()
+            }
+            prevAiBusy = Boolean(nextReady.any_busy)
+          } else if (parsed.type === 'photo_stacks_ready') {
+            setStackState('ready')
+          } else if (parsed.type === 'mobile_backup_status' && parsed.data) {
+            backupEventRef.current++
+            setMobileBackupActivity(parsed.data as MobileBackupActivity)
+          } else if (parsed.type === 'storage_status') {
             loadMetaState()
+          } else if (parsed.type === 'das_connected_notice' && parsed.data?.message) {
+            notify(parsed.data.message)
           }
-          prevIndexerState = nextIdx.state
-        } else if (parsed.type === 'reid_status' && parsed.data) {
-          reidEvent.current++
-          setAiStatus((prev) => ({ ...prev, reid: parsed.data }))
-          if (parsed.data.state === 'completed') loadMetaState()
-        } else if (parsed.type === 'ai_status' && parsed.data) {
-          const nextAi = parsed.data as AIWorkerStatus
-          setAiStatus((prev) => ({ ...prev, ...nextAi }))
-          if (prevAiState !== null && prevAiState !== 'completed' && nextAi.state === 'completed') {
-            loadMetaState()
-          }
-          prevAiState = nextAi.state
-        } else if (parsed.type === 'ai_readiness' && parsed.data) {
-          const nextReady = parsed.data as AIReadiness
-          setAiReadiness(nextReady)
-          if (!nextReady.scene.ready) setSemanticMode(false)
-          if (prevAiBusy === true && !nextReady.any_busy && nextReady.any_ready) {
-            loadMetaState()
-          }
-          prevAiBusy = Boolean(nextReady.any_busy)
-        } else if (parsed.type === 'photo_stacks_ready') {
-          setStackState('ready')
-        } else if (parsed.type === 'mobile_backup_status' && parsed.data) {
-          backupEventRef.current++
-          setMobileBackupActivity(parsed.data as MobileBackupActivity)
-        } else if (parsed.type === 'storage_status') {
-          loadMetaState()
-        } else if (parsed.type === 'das_connected_notice' && parsed.data?.message) {
-          notify(parsed.data.message)
+        } catch {
+          // ignore keepalive
         }
-      } catch {
-        // ignore keepalive
-      }
+      },
+    })
+    sharedEventsRef.current = sub
+    return () => {
+      sub.close()
+      if (sharedEventsRef.current === sub) sharedEventsRef.current = null
     }
-    return () => es.close()
   }, [loadMetaState, notify, authRequired, authSessionVersion])
 
   const effectiveFilter = useMemo<MediaFilter>(() => {
@@ -5236,7 +5295,21 @@ export default function App() {
           }}
           onConfirmHeal={async (enableAutoHeal) => {
             setDiagHealing(true)
+            const isClientStall = diagModalReport.issues.every(
+              (i) => i.code === 'client_connection_stalled',
+            )
             try {
+              if (isClientStall) {
+                sharedEventsRef.current?.close()
+                sharedEventsRef.current = null
+                try {
+                  await api.runSystemSelfHeal('all', enableAutoHeal)
+                } catch {
+                  // Server may still be unreachable; reload will re-establish fresh sockets
+                }
+                window.location.reload()
+                return
+              }
               const res = await api.runSystemSelfHeal('all', enableAutoHeal)
               dismissedDiagKeyRef.current = null
               setDiagModalReport(null)

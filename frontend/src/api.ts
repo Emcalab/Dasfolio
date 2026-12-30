@@ -120,7 +120,7 @@ export function formatEta(sec: number | null | undefined): string {
 }
 
 export const api = {
-  getHealth: () =>
+  getHealth: (signal?: AbortSignal) =>
     apiFetch<{
       status: string
       version: string
@@ -130,7 +130,7 @@ export const api = {
       issues_count?: number
       auth_mode: 'none' | 'owner_token'
       indexer_state: string
-    }>('/api/health'),
+    }>('/api/health', signal ? { signal } : undefined),
   getSystemDiagnostics: () => apiFetch<SystemDiagnosticsReport>('/api/system/diagnostics'),
   runSystemSelfHeal: (action = 'all', enableAutoHeal?: boolean) => {
     const params = new URLSearchParams({ action })
