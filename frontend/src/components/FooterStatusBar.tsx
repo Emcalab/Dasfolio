@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, formatBytes, formatEta } from '../api'
+import { faceQueue } from '../../../packages/shared/faceQueue'
 import type {
   AIReadiness,
   AIWorkerStatus,
@@ -107,20 +108,25 @@ export function FooterStatusBar({
     ? Math.max(0, Math.min(100, aiStatus.percent))
     : 0
   const reid = aiStatus.reid
-  const reidActive = reid?.state === 'queued' || reid?.state === 'running'
+  const reidRunning = reid?.state === 'running'
+  const reidQueued = reid?.state === 'queued'
+  const reidActive = reidQueued || reidRunning
   const reidError = reid?.state === 'error'
+  const reidPending = reid?.pending_changes ?? 0
   const reidPct = Number.isFinite(reid?.percent)
     ? Math.max(0, Math.min(100, Math.round(reid!.percent)))
     : 0
   const reidShortLabel =
-    reid?.state === 'queued'
-      ? 'Re-ID 대기 중'
-      : reid?.state === 'running'
+    reidQueued
+      ? reidPending > 0
+        ? `인물 매칭 대기 (${reidPending}건)`
+        : '인물 매칭 대기'
+      : reidRunning
         ? reidPct === 99
-          ? 'Re-ID 저장 중 99%'
-          : `Re-ID 매칭 중 ${reidPct}%`
-        : reid?.state === 'error'
-          ? 'Re-ID 실패'
+          ? '인물 매칭 저장 중 99%'
+          : `인물 일괄 매칭 ${reidPct}%`
+        : reidError
+          ? '인물 매칭 실패'
           : ''
   const eligible = Math.max(aiStatus.total_eligible, status.total_library_items > 0 ? aiStatus.total_eligible : 0)
   const facePct = eligible > 0 ? Math.min(100, (aiStatus.face_done_count / eligible) * 100) : 0
@@ -399,32 +405,52 @@ export function FooterStatusBar({
                       <div className="col-span-2 rounded-lg bg-white/[0.03] border border-white/[0.06] p-2.5 space-y-1.5">
                         <div className="flex items-center justify-between text-[10.5px]">
                           <span className="text-[#D1D1D6] font-medium inline-flex items-center gap-1.5">
-                            {reidActive && <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF]" />}
-                            전체 인물 Re-ID 매칭
+                            {reidRunning && <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF]" />}
+                            전체 인물 일괄 매칭 (Re-ID)
                           </span>
-                          <span
-                            className={`tabular-nums font-medium ${
-                              reidError
-                                ? 'text-[#FF6961]'
-                                : reidActive
-                                  ? 'text-[#64D2FF]'
+                          <div className="inline-flex items-center gap-2">
+                            {reidQueued && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleAction(
+                                    () => faceQueue.waitUntilIdle().then(() => api.flushReIDNow()),
+                                    '인물 일괄 매칭을 즉시 시작했습니다.',
+                                  )
+                                }
+                                className="px-1.5 py-0.5 rounded bg-[#0A84FF] hover:bg-[#0071E3] text-white text-[10px] font-medium transition"
+                              >
+                                지금 실행
+                              </button>
+                            )}
+                            <span
+                              className={`tabular-nums font-medium ${
+                                reidError
+                                  ? 'text-[#FF6961]'
+                                  : reidRunning
+                                    ? 'text-[#64D2FF]'
+                                    : reidQueued
+                                      ? 'text-[#FFD60A]'
+                                      : reid?.state === 'completed'
+                                        ? 'text-[#30D158]'
+                                        : 'text-[#98989D]'
+                              }`}
+                            >
+                              {reidQueued
+                                ? reidPending > 0
+                                  ? `${reidPending}건 대기 중`
+                                  : '대기 중'
+                                : reidRunning
+                                  ? reidPct === 99
+                                    ? '결과 저장 중 99%'
+                                    : `진행 중 ${reidPct}%`
                                   : reid?.state === 'completed'
-                                    ? 'text-[#30D158]'
-                                    : 'text-[#98989D]'
-                            }`}
-                          >
-                            {reid?.state === 'queued'
-                              ? '대기 중'
-                              : reid?.state === 'running'
-                                ? reidPct === 99
-                                  ? '결과 저장 중 99%'
-                                  : `진행 중 ${reidPct}%`
-                                : reid?.state === 'completed'
-                                  ? '완료 100%'
-                                  : reid?.state === 'error'
-                                    ? '매칭 실패'
-                                    : '대기'}
-                          </span>
+                                    ? '완료 100%'
+                                    : reidError
+                                      ? '매칭 실패'
+                                      : '대기'}
+                            </span>
+                          </div>
                         </div>
                         <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
                           <div

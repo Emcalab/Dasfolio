@@ -84,76 +84,263 @@ def _bbox_iou(
     return inter / union if union > 1e-9 else 0.0
 
 
-class ReIDQueue:
-    """One background pass per burst. New saves during a pass request one follow-up."""
+DEFAULT_REID_IDLE_DELAY_SEC = 45.0
 
-    def __init__(self, broadcaster: EventBroadcaster):
+
+class ReIDQueue:
+    """Quiet-window idle batch Re-ID queue with instant manual flush.
+
+    Face labels/confirmations accumulate without blocking or hammering SQLite;
+    once the user stops labeling for `idle_delay_sec` (default 45s) OR clicks
+    "인물 일괄 매칭" (`flush_now`), a single background pass runs across all
+    pending changes.
+    """
+
+    def __init__(
+        self,
+        broadcaster: EventBroadcaster,
+        idle_delay_sec: float = DEFAULT_REID_IDLE_DELAY_SEC,
+        get_analysis_thread: Any = None,
+    ):
         self._events = broadcaster
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._wake = threading.Event()
+        self._sync_serial_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._get_analysis_thread = get_analysis_thread
+        self._idle_delay_sec = max(0.0, float(idle_delay_sec))
         self._requested = 0
-        self._status = {"state": "idle", "percent": 0, "revision": 0}
+        self._consumed_revision = 0
+        self._pending_changes = 0
+        self._deadline = 0.0
+        self._auto_run_at: float | None = None
+        self._shutdown_requested = False
+        self._sync_active_count = 0
+        self._sync_owner_rev = 0
+        self._status: dict[str, Any] = {
+            "state": "idle",
+            "percent": 0,
+            "revision": 0,
+            "pending_changes": 0,
+            "auto_run_at": None,
+        }
 
-    def status(self):
+    def set_idle_delay(self, seconds: float) -> None:
+        with self._lock:
+            self._idle_delay_sec = max(0.0, float(seconds))
+            if self._status["state"] == "queued" and self._deadline > 0.0:
+                self._deadline = time.monotonic() + self._idle_delay_sec
+                self._auto_run_at = time.time() + self._idle_delay_sec
+                self._publish("queued", 0, self._requested)
+                self._wake.set()
+
+    def status(self) -> dict[str, Any]:
         with self._lock:
             return self._status.copy()
 
-    def _publish(self, state, percent, revision):
-        self._status = dict(state=state, percent=percent, revision=revision)
+    def _publish(self, state: str, percent: int, revision: int) -> None:
+        self._status = {
+            "state": state,
+            "percent": percent,
+            "revision": revision,
+            "pending_changes": self._pending_changes if state == "queued" else 0,
+            "auto_run_at": self._auto_run_at if state == "queued" else None,
+        }
         self._events.publish("reid_status", self._status.copy())
 
-    def enqueue(self, db, analysis):
+    def _ensure_drain_thread_locked(self, db, analysis) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._drain,
+                args=(db, analysis),
+                name="dasfolio-reid",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def enqueue(self, db, analysis) -> int:
         with self._lock:
+            self._shutdown_requested = False
             self._requested += 1
+            self._pending_changes += 1
+            now_mono = time.monotonic()
+            self._deadline = now_mono + self._idle_delay_sec
+            self._auto_run_at = time.time() + self._idle_delay_sec
+            if self._sync_active_count > 0:
+                # Keep status as "running" while a synchronous run holds ownership;
+                # finish_sync_run will spawn/wake the follow-up drain cleanly.
+                return self._requested
             if self._thread is None:
                 self._publish("queued", 0, self._requested)
-                self._thread = threading.Thread(target=self._drain, args=(db, analysis),
-                                                name="dasfolio-reid", daemon=True)
-                self._thread.start()
+                self._ensure_drain_thread_locked(db, analysis)
+            else:
+                if self._status["state"] == "queued":
+                    self._publish("queued", 0, self._requested)
+                self._wake.set()
             return self._requested
 
-    def active(self):
+    def flush_now(self, db, analysis) -> dict[str, Any]:
+        """Start a queued Re-ID pass immediately (0s delay), or start a fresh one if idle."""
         with self._lock:
-            return self._thread is not None
+            self._shutdown_requested = False
+            self._deadline = 0.0
+            self._auto_run_at = None
+            if self._sync_active_count > 0:
+                # Synchronous run is already active; ensure any queued changes run right after
+                return self._status.copy()
+            if self._thread is not None:
+                if self._status["state"] == "queued":
+                    self._publish("queued", 0, self._requested)
+                self._wake.set()
+                return self._status.copy()
+            self._requested += 1
+            self._publish("queued", 0, self._requested)
+            self._ensure_drain_thread_locked(db, analysis)
+            return self._status.copy()
 
-    def wait(self, timeout):
+    def begin_sync_run(self) -> int:
+        """Acquire synchronous run ownership and retire any waiting queued revisions."""
+        self._sync_serial_lock.acquire()
         with self._lock:
+            self._requested += 1
+            revision = self._requested
+            self._consumed_revision = max(self._consumed_revision, revision)
+            self._pending_changes = 0
+            self._deadline = 0.0
+            self._auto_run_at = None
+            self._sync_active_count += 1
+            self._sync_owner_rev = revision
+            self._publish("running", 0, revision)
+            self._wake.set()
+            return revision
+
+    def update_sync_progress(self, percent: int, revision: int) -> None:
+        with self._lock:
+            if self._sync_active_count > 0 and self._sync_owner_rev == revision and percent != self._status["percent"]:
+                self._publish("running", percent, revision)
+
+    def finish_sync_run(self, result: str, revision: int, db=None, analysis=None) -> None:
+        try:
+            with self._lock:
+                if self._sync_active_count > 0:
+                    self._sync_active_count -= 1
+                self._consumed_revision = max(self._consumed_revision, revision)
+                if self._sync_active_count == 0 and self._sync_owner_rev == revision:
+                    if self._requested > self._consumed_revision and not self._shutdown_requested and db is not None:
+                        self._publish("queued", 0, self._requested)
+                        self._ensure_drain_thread_locked(db, analysis)
+                        self._wake.set()
+                    else:
+                        self._pending_changes = 0
+                        self._auto_run_at = None
+                        self._publish(result, 100 if result == "completed" else 0, revision)
+                self._cond.notify_all()
+        finally:
+            self._sync_serial_lock.release()
+
+    def active(self) -> bool:
+        with self._lock:
+            return self._sync_active_count > 0 or (self._thread is not None and self._status["state"] == "running")
+
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self._sync_active_count > 0 or self._thread is not None
+
+    def wait(self, timeout: float, cancel_queued: bool = True) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._lock:
+            if cancel_queued:
+                self._shutdown_requested = True
+                self._wake.set()
             thread = self._thread
         if thread:
-            thread.join(timeout)
-        return not self.active()
+            thread.join(max(0.0, deadline - time.monotonic()))
+        with self._cond:
+            while self._sync_active_count > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(rem)
+            return self._thread is None and self._sync_active_count == 0
 
-    def _drain(self, db, analysis):
-        if analysis is not None:
-            analysis.join()
+    def _join_live_analysis(self, initial_analysis) -> None:
+        live = self._get_analysis_thread() if callable(self._get_analysis_thread) else initial_analysis
+        if live is not None and live.is_alive():
+            live.join()
+
+    def _drain(self, db, analysis) -> None:
+        self._join_live_analysis(analysis)
         while True:
-            time.sleep(0.45)
-            with self._lock:
-                revision = self._requested
-                self._publish("running", 0, revision)
+            # Wait through the quiet-window idle countdown; any new enqueue resets _deadline,
+            # flush_now sets _deadline=0, and shutdown/sync-run sets _shutdown_requested or advances _consumed_revision.
+            while True:
+                with self._lock:
+                    if self._shutdown_requested or self._requested <= self._consumed_revision:
+                        self._thread = None
+                        self._auto_run_at = None
+                        if self._sync_active_count == 0 and self._status["state"] == "queued":
+                            self._publish("idle", 0, self._requested)
+                        self._cond.notify_all()
+                        return
+                    if self._sync_active_count > 0:
+                        # A synchronous run is currently executing; exit this waiter cleanly.
+                        # finish_sync_run will respawn a drain if newer changes arrive.
+                        self._thread = None
+                        self._cond.notify_all()
+                        return
+                    remaining = self._deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        # Recheck if AI analysis started during the countdown before transitioning to running
+                        live_analysis = self._get_analysis_thread() if callable(self._get_analysis_thread) else None
+                        if live_analysis is not None and live_analysis.is_alive():
+                            pass  # wait outside lock below, then recheck
+                        else:
+                            revision = self._requested
+                            self._pending_changes = 0
+                            self._auto_run_at = None
+                            self._publish("running", 0, revision)
+                            break
+                    else:
+                        live_analysis = None
+                    self._wake.clear()
+                if live_analysis is not None and live_analysis.is_alive():
+                    live_analysis.join()
+                    continue
+                self._wake.wait(min(remaining, 1.0))
 
             def progress(done, total, label):
                 percent = min(99, int(100 * done / max(total, 1)))
                 with self._lock:
-                    if percent != self._status["percent"]:
+                    if self._sync_active_count == 0 and percent != self._status["percent"]:
                         self._publish("running", percent, revision)
 
             try:
                 settings = db.get_runtime_settings()
                 run_high_precision_reid(
-                    db, auto_threshold=settings.face_reid_auto_threshold,
+                    db,
+                    auto_threshold=settings.face_reid_auto_threshold,
                     review_threshold=settings.face_reid_review_threshold,
                     margin_threshold=settings.face_reid_margin_threshold,
                     on_progress=progress,
                 )
+                db.checkpoint_wal_passive()
                 result = "completed"
             except Exception:
                 logging.getLogger(__name__).exception("Background face matching failed")
                 result = "error"
             with self._lock:
-                if revision == self._requested:
+                self._consumed_revision = max(self._consumed_revision, revision)
+                if self._sync_active_count > 0:
                     self._thread = None
+                    self._cond.notify_all()
+                    return
+                if revision >= self._requested or self._shutdown_requested:
+                    self._thread = None
+                    self._auto_run_at = None
+                    self._pending_changes = 0
                     self._publish(result, 100 if result == "completed" else 0, revision)
+                    self._cond.notify_all()
                     return
                 self._publish("queued", 0, self._requested)
 
@@ -176,13 +363,17 @@ class ResumableAIWorker:
         self._status = AIWorkerStatus()
         self._last_scope: dict[str, Any] = {}
         self._generation: int = 0
-        self.reid = ReIDQueue(broadcaster)
+        self.reid = ReIDQueue(broadcaster, get_analysis_thread=self._get_analysis_thread)
         self._last_totals_ts: float = 0.0
         self._refresh_totals()
 
+    def _get_analysis_thread(self) -> threading.Thread | None:
+        with self._lock:
+            return self._thread
+
     def update_dependencies(self, db: Database, bootstrap: BootstrapConfig) -> None:
         with self._lock:
-            self.reid = ReIDQueue(self.broadcaster)
+            self.reid = ReIDQueue(self.broadcaster, get_analysis_thread=self._get_analysis_thread)
             self._generation += 1
             self.db = db
             self.bootstrap = bootstrap
@@ -213,6 +404,12 @@ class ResumableAIWorker:
                 raise RuntimeError("Catalog changed during face registration")
             return self.reid.enqueue(db, self._thread)
 
+    def flush_reid_now(self, db) -> dict[str, Any]:
+        with self._lock:
+            if db is not self.db:
+                raise RuntimeError("Catalog changed during face registration")
+            return self.reid.flush_now(db, self._thread)
+
     def is_running(self) -> bool:
         with self._lock:
             return self.reid.active() or (self._thread is not None and self._thread.is_alive()) or self._status.state in (
@@ -229,10 +426,11 @@ class ResumableAIWorker:
     ) -> dict[str, int]:
         """Run Face Re-ID while streaming live progress to the SSE monitor & status bar."""
         started_at = time.monotonic()
+        reid_rev = self.reid.begin_sync_run()
         with self._lock:
             self._status.state = "running"
             self._status.mode = "face"
-            self._status.stage_label = "인물 Re-ID 재매칭 준비 중..."
+            self._status.stage_label = "인물 일괄 매칭 준비 중..."
             self._status.processed = 0
             self._status.total = 0
             self._status.percent = 0.0
@@ -245,6 +443,7 @@ class ResumableAIWorker:
             pct = round((done / total) * 100.0, 1) if total > 0 else 0.0
             rate = done / elapsed if done > 0 else 0.0
             eta = (total - done) / rate if rate > 0 and total > done else None
+            self.reid.update_sync_progress(min(99, int(pct)), reid_rev)
             with self._lock:
                 self._status.state = "running"
                 self._status.stage_label = label
@@ -263,10 +462,12 @@ class ResumableAIWorker:
                 margin_threshold=margin_threshold,
                 on_progress=_on_progress,
             )
+            self.db.checkpoint_wal_passive()
+            self.reid.finish_sync_run("completed", reid_rev, db=self.db, analysis=self._get_analysis_thread())
             with self._lock:
                 self._status.state = "completed"
                 self._status.stage_label = (
-                    f"인물 Re-ID 완료 (확정 {stats['auto_confirmed']:,} · 확인 필요 {stats['needs_review']:,})"
+                    f"인물 일괄 매칭 완료 (확정 {stats['auto_confirmed']:,} · 확인 필요 {stats['needs_review']:,})"
                 )
                 self._status.percent = 100.0
                 self._status.eta_seconds = 0.0
@@ -274,9 +475,10 @@ class ResumableAIWorker:
                 self._emit()
             return stats
         except Exception as exc:
+            self.reid.finish_sync_run("error", reid_rev, db=self.db, analysis=self._get_analysis_thread())
             with self._lock:
                 self._status.state = "error"
-                self._status.stage_label = "인물 Re-ID 오류"
+                self._status.stage_label = "인물 일괄 매칭 오류"
                 self._status.message = str(exc)
                 self._emit()
             raise
@@ -1023,6 +1225,7 @@ class ResumableAIWorker:
                         review_threshold=settings.face_reid_review_threshold,
                         margin_threshold=settings.face_reid_margin_threshold,
                     )
+            run_db.checkpoint_wal_passive()
 
         except Exception as exc:
             final_state = "error"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -543,17 +544,16 @@ def _match_faces(
             """
         ).fetchall()
 
-        target_faces = [
-            dict(r)
-            for r in conn.execute(
+        total_faces = int(
+            conn.execute(
                 """
-                SELECT id, media_id, quality_pass, person_id, match_state, match_score, margin_score, embedding_blob
+                SELECT COUNT(*)
                 FROM face_detections
                 WHERE match_state IN ('unassigned', 'auto_confirmed', 'needs_review')
                   AND embedding_blob IS NOT NULL
                 """
-            ).fetchall()
-        ]
+            ).fetchone()[0]
+        )
 
         # Also track people already user_confirmed in each media_id for mutual exclusion
         locked_media_people: dict[int, set[int]] = {}
@@ -565,7 +565,7 @@ def _match_faces(
         ).fetchall():
             locked_media_people.setdefault(int(r["media_id"]), set()).add(int(r["person_id"]))
 
-    if not target_faces:
+    if total_faces == 0:
         return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
 
     person_names = {int(p["id"]): str(p["name"]) for p in people_rows}
@@ -595,11 +595,9 @@ def _match_faces(
         cn = float(np.linalg.norm(c))
         centroids[pid] = c / cn if cn > 1e-8 else c
 
-    # Score every target face against all active people
-    # Structure: face_id -> {media_id, quality_pass, best_pid, best_score, margin}
-    total_faces = len(target_faces)
+    # Stream target faces in bounded batches so 200k+ face libraries never load 400MB+ of blobs at once.
     if on_progress is not None:
-        on_progress(0, total_faces, "인물 Re-ID 유사도 계산 중...")
+        on_progress(0, total_faces, "인물 일괄 매칭 유사도 계산 중...")
 
     scored: list[dict[str, Any]] = []
     # Group prototype columns by person, then reduce each group in one pass.
@@ -608,40 +606,57 @@ def _match_faces(
     is_group_mask = np.array([pid in group_pids for pid in active_pids], dtype=bool)
     starts = np.cumsum([0] + [len(proto_mats[pid]) for pid in active_pids[:-1]])
     batch_size = max(1, min(2048, 2_000_000 // len(prototypes)))
-    for start in range(0, total_faces, batch_size):
-        chunk = target_faces[start:start + batch_size]
-        vectors = np.stack([np.frombuffer(f["embedding_blob"], dtype=np.float32) for f in chunk])
-        vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-8)
-        best = np.maximum.reduceat(vectors @ prototypes.T, starts, axis=1).astype(np.float64)
-        centroid_scores = (vectors @ centers.T).astype(np.float64)
-        # Group labels (e.g. company/school cohorts) match purely on closest prototype
-        # so adding many distinct people never dilutes the centroid score.
-        scores = np.where(is_group_mask[None, :], best, 0.72 * best + 0.28 * centroid_scores)
-        winners = np.argmax(scores, axis=1)
-        indices = np.arange(len(chunk))
-        first = scores[indices, winners]
-        scores[indices, winners] = -np.inf
-        margins = first - scores.max(axis=1) if len(active_pids) > 1 else np.ones(len(chunk))
-        for idx, f in enumerate(chunk):
-            top1_pid = active_pids[winners[idx]]
-            top1_score = float(first[idx])
-            margin = float(margins[idx])
-            scored.append(
-                {
-                    "face_id": int(f["id"]),
-                    "media_id": int(f["media_id"]),
-                    "prior": (f["person_id"], f["match_state"], f["match_score"], f["margin_score"]),
-                    "quality_pass": bool(f["quality_pass"]),
-                    "top1_pid": top1_pid,
-                    "top1_score": round(top1_score, 4),
-                    "margin": round(margin, 4),
-                    "final_state": "unassigned",
-                    "final_pid": None,
-                }
-            )
+    processed_faces = 0
 
-        if on_progress is not None:
-            on_progress(start + len(chunk), total_faces, "인물 Re-ID 유사도 계산 중...")
+    with db.read() as conn:
+        cur = conn.execute(
+            """
+            SELECT id, media_id, quality_pass, person_id, match_state, match_score, margin_score, embedding_blob
+            FROM face_detections
+            WHERE match_state IN ('unassigned', 'auto_confirmed', 'needs_review')
+              AND embedding_blob IS NOT NULL
+            """
+        )
+        while True:
+            chunk = cur.fetchmany(batch_size)
+            if not chunk:
+                break
+            vectors = np.stack([np.frombuffer(r["embedding_blob"], dtype=np.float32) for r in chunk])
+            vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-8)
+            best = np.maximum.reduceat(vectors @ prototypes.T, starts, axis=1).astype(np.float64)
+            centroid_scores = (vectors @ centers.T).astype(np.float64)
+            # Group labels (e.g. company/school cohorts) match purely on closest prototype
+            # so adding many distinct people never dilutes the centroid score.
+            scores = np.where(is_group_mask[None, :], best, 0.72 * best + 0.28 * centroid_scores)
+            winners = np.argmax(scores, axis=1)
+            indices = np.arange(len(chunk))
+            first = scores[indices, winners]
+            scores[indices, winners] = -np.inf
+            margins = first - scores.max(axis=1) if len(active_pids) > 1 else np.ones(len(chunk))
+            for idx, r in enumerate(chunk):
+                top1_pid = active_pids[winners[idx]]
+                top1_score = float(first[idx])
+                margin = float(margins[idx])
+                scored.append(
+                    {
+                        "face_id": int(r["id"]),
+                        "media_id": int(r["media_id"]),
+                        "prior": (r["person_id"], r["match_state"], r["match_score"], r["margin_score"]),
+                        "quality_pass": bool(r["quality_pass"]),
+                        "top1_pid": top1_pid,
+                        "top1_score": round(top1_score, 4),
+                        "margin": round(margin, 4),
+                        "final_state": "unassigned",
+                        "final_pid": None,
+                    }
+                )
+
+            processed_faces += len(chunk)
+            if on_progress is not None:
+                on_progress(min(processed_faces, total_faces), total_faces, "인물 일괄 매칭 유사도 계산 중...")
+
+    if not scored:
+        return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
 
     # Apply 3-tier threshold + same-photo mutual exclusion
     # Sort highest score first so strongest match in a photo claims the person first
@@ -696,58 +711,101 @@ def _match_faces(
         if "auto_confirmed" in (it["prior"][1], it["final_state"])
     }
     if on_progress is not None:
-        on_progress(total_faces, total_faces, "인물 Re-ID 결과 DB 반영 중...")
-    with db.write() as conn:
-        conn.executemany(
-            """
-            UPDATE face_detections
-            SET person_id = ?, match_state = ?, match_score = ?, margin_score = ?
-            WHERE id = ? AND person_id IS ? AND match_state = ?
-              AND match_score IS ? AND margin_score IS ?
-              AND (? IS NULL OR NOT EXISTS (
-                  SELECT 1 FROM face_detections AS locked
-                  WHERE locked.media_id = ? AND locked.person_id = ?
-                    AND locked.match_state = 'user_confirmed'
-              ))
-            """,
-            [
-                (
-                    it["final_pid"],
-                    it["final_state"],
-                    it["top1_score"],
-                    it["margin"],
-                    it["face_id"],
-                    *it["prior"],
-                    it["final_pid"], it["media_id"], it["final_pid"],
-                )
-                for it in changed
-            ],
-        )
+        on_progress(total_faces, total_faces, "인물 일괄 매칭 결과 DB 반영 중...")
+    # Group all changed faces by media_id so every photo's face revocations, new winners,
+    # person tags, and FTS search index commit atomically together in small media batches.
+    changes_by_media: dict[int, list[dict[str, Any]]] = {}
+    for it in changed:
+        changes_by_media.setdefault(it["media_id"], []).append(it)
 
-        # Refresh auto-assigned person tags for all affected photos
-        for mid in affected_media_ids:
-            conn.execute(
-                "DELETE FROM media_tags WHERE media_id = ? AND source = 'person'",
-                (mid,),
-            )
-            confirmed_people = conn.execute(
+    media_ids_sorted = sorted(changes_by_media.keys())
+    media_chunk_size = 100
+    for offset in range(0, len(media_ids_sorted), media_chunk_size):
+        batch_mids = media_ids_sorted[offset:offset + media_chunk_size]
+        batch_params: list[tuple[Any, ...]] = []
+        batch_tag_mids: list[int] = []
+        for mid in batch_mids:
+            items_for_mid = changes_by_media[mid]
+            # Apply revocations / non-auto changes before new auto_confirmed winners within the photo
+            items_for_mid.sort(key=lambda x: 1 if x["final_state"] == "auto_confirmed" else 0)
+            needs_tag_sync = False
+            for it in items_for_mid:
+                is_group_flag = 1 if (it["final_pid"] is not None and it["final_pid"] in group_pids) else 0
+                batch_params.append(
+                    (
+                        it["final_pid"],
+                        it["final_state"],
+                        it["top1_score"],
+                        it["margin"],
+                        it["face_id"],
+                        *it["prior"],
+                        is_group_flag,
+                        it["final_pid"],
+                        it["media_id"],
+                        it["final_pid"],
+                    )
+                )
+                if "auto_confirmed" in (it["prior"][1], it["final_state"]):
+                    needs_tag_sync = True
+            if needs_tag_sync:
+                batch_tag_mids.append(mid)
+
+        domains = ("faces", "tags", "media") if batch_tag_mids else ("faces",)
+        with db.write(domains=domains) as conn:
+            conn.executemany(
                 """
-                SELECT DISTINCT p.name, MAX(COALESCE(f.match_score, 1.0)) AS conf
-                FROM face_detections f
-                JOIN people p ON p.id = f.person_id
-                WHERE f.media_id = ? AND f.match_state IN ('auto_confirmed', 'user_confirmed')
-                GROUP BY p.id
+                UPDATE face_detections
+                SET person_id = ?, match_state = ?, match_score = ?, margin_score = ?
+                WHERE id = ? AND person_id IS ? AND match_state = ?
+                  AND match_score IS ? AND margin_score IS ?
+                  AND (? = 1 OR ? IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM face_detections AS locked
+                      WHERE locked.media_id = ? AND locked.person_id = ?
+                        AND locked.match_state = 'user_confirmed'
+                  ))
                 """,
-                (mid,),
+                batch_params,
+            )
+            for mid in batch_tag_mids:
+                conn.execute(
+                    "DELETE FROM media_tags WHERE media_id = ? AND source = 'person'",
+                    (mid,),
+                )
+                confirmed_people = conn.execute(
+                    """
+                    SELECT DISTINCT p.name, MAX(COALESCE(f.match_score, 1.0)) AS conf
+                    FROM face_detections f
+                    JOIN people p ON p.id = f.person_id
+                    WHERE f.media_id = ? AND f.match_state IN ('auto_confirmed', 'user_confirmed')
+                    GROUP BY p.id
+                    """,
+                    (mid,),
+                ).fetchall()
+                for cp in confirmed_people:
+                    db.attach_tag(conn, mid, cp["name"], "person", "person", float(cp["conf"]))
+                db.refresh_fts_for_media(conn, mid)
+        if offset + media_chunk_size < len(media_ids_sorted):
+            time.sleep(0.005)
+
+    # Report accurate persisted counts rather than pre-SQL optimistic predictions
+    with db.read() as conn:
+        persisted = {
+            str(r["match_state"]): int(r["cnt"])
+            for r in conn.execute(
+                """
+                SELECT match_state, COUNT(*) AS cnt
+                FROM face_detections
+                WHERE match_state IN ('auto_confirmed', 'needs_review', 'unassigned')
+                  AND embedding_blob IS NOT NULL
+                GROUP BY match_state
+                """
             ).fetchall()
-            for cp in confirmed_people:
-                db.attach_tag(conn, mid, cp["name"], "person", "person", float(cp["conf"]))
-            db.refresh_fts_for_media(conn, mid)
+        }
 
     return {
-        "auto_confirmed": auto_cnt,
-        "needs_review": review_cnt,
-        "unassigned": unassigned_cnt,
+        "auto_confirmed": persisted.get("auto_confirmed", 0),
+        "needs_review": persisted.get("needs_review", 0),
+        "unassigned": persisted.get("unassigned", 0),
     }
 
 

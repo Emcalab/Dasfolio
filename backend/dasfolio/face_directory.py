@@ -81,9 +81,11 @@ class FaceDirectory:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread = None
+        self._state = None
 
-    def start(self):
+    def start(self, state=None):
         with self._lock:
+            self._state = state
             if self._thread and self._thread.is_alive():
                 return
             self._stop.clear()
@@ -98,10 +100,19 @@ class FaceDirectory:
                 return not self._thread.is_alive()
             return True
 
+    def _should_defer_background(self) -> bool:
+        st = self._state
+        ai_worker = getattr(st, "ai_worker", None) if st is not None else None
+        reid = getattr(ai_worker, "reid", None) if ai_worker is not None else None
+        if reid is not None and hasattr(reid, "is_busy") and reid.is_busy():
+            return True
+        return False
+
     def _run(self):
         while not self._stop.is_set():
             try:
-                self.refresh(settle=0.6)
+                if not self._should_defer_background():
+                    self.refresh(settle=0.6, respect_deferral=True)
             except Exception:
                 logging.getLogger(__name__).exception("Face directory update deferred")
                 self._stop.wait(4)
@@ -111,9 +122,11 @@ class FaceDirectory:
     def _dirty(conn):
         return conn.execute("SELECT dirty FROM face_directory_state").fetchone()[0]
 
-    def refresh(self, settle=0):
+    def refresh(self, settle=0, respect_deferral=False):
         from .ai_face import build_representative_face_proposals
 
+        if respect_deferral and self._should_defer_background():
+            return
         with self.db.read() as conn:
             if not self._dirty(conn):
                 return
@@ -122,8 +135,16 @@ class FaceDirectory:
         # Let a burst of face writes settle before reading embeddings.
         if self._stop.wait(settle):
             return
+        if respect_deferral and self._should_defer_background():
+            with self.db.write(domains=("faces",)) as conn:
+                conn.execute("UPDATE face_directory_state SET dirty=1 WHERE dirty=2")
+            return
         snapshots = []
         for mobile in (False, True):
+            if respect_deferral and self._should_defer_background():
+                with self.db.write(domains=("faces",)) as conn:
+                    conn.execute("UPDATE face_directory_state SET dirty=1 WHERE dirty=2")
+                return
             with self.db.read() as conn:
                 if self._stop.is_set() or self._dirty(conn) != 2:
                     return

@@ -323,3 +323,67 @@ it('provides live person autocomplete when typing a name in proposals and links 
   expect(api.getFaceProposals).toHaveBeenCalledTimes(1)
   vi.restoreAllMocks()
 })
+
+it('allows continuing labeling while Re-ID is queued with flush button, and locks inputs while running', async () => {
+  window.sessionStorage.clear()
+  vi.spyOn(api, 'listPeople').mockResolvedValue({ people: [] })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({
+    total: 1,
+    proposals: [
+      { cluster_id: 'c1', representative_face_id: 201, representative_media_id: 1, crop_url: '/c1', count: 4, face_ids: [201], quality_score: 0.9, samples: [] },
+    ],
+  })
+  const flushSpy = vi.spyOn(api, 'flushReIDNow').mockResolvedValue({
+    ok: true,
+    reid: { state: 'running', percent: 0, revision: 3, pending_changes: 0, auto_run_at: null },
+  })
+
+  const baseProps = {
+    aiReadiness: { all_ready: true, face: { ready: true } } as AIReadiness,
+    storages: [],
+    onRefreshAI: vi.fn(),
+    onOpenInstallProgress: vi.fn(),
+    onJumpToPerson: vi.fn(),
+    onOpenPhoto: vi.fn(),
+    onNotify: vi.fn(),
+  }
+
+  const { rerender } = render(
+    <PeopleAIView
+      {...baseProps}
+      aiStatus={{
+        state: 'idle',
+        reid: {
+          state: 'queued',
+          percent: 0,
+          revision: 3,
+          pending_changes: 3,
+          auto_run_at: Date.now() / 1000 + 40,
+        },
+      } as AIWorkerStatus}
+    />,
+  )
+
+  fireEvent.click(await screen.findByRole('button', { name: /대표 얼굴 제안/ }))
+  // While queued: proposal input & button stay enabled and "지금 일괄 매칭" flushes immediately
+  const input = await screen.findByPlaceholderText('인물 이름 입력')
+  expect(input).toBeEnabled()
+  expect(screen.getByText(/미반영 인물 변경 3건/)).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: '지금 일괄 매칭' }))
+  await waitFor(() => expect(flushSpy).toHaveBeenCalledTimes(1))
+
+  // While running: proposal input and submit button are locked until batch match completes
+  rerender(
+    <PeopleAIView
+      {...baseProps}
+      aiStatus={{
+        state: 'idle',
+        reid: { state: 'running', percent: 55, revision: 3, pending_changes: 0, auto_run_at: null },
+      } as AIWorkerStatus}
+    />,
+  )
+  expect(screen.getByPlaceholderText('인물 이름 입력')).toBeDisabled()
+  expect(screen.getByText(/완료될 때까지 추가 얼굴 지정이 잠시 잠깁니다/)).toBeInTheDocument()
+  vi.restoreAllMocks()
+})

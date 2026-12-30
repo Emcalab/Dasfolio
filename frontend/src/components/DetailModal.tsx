@@ -205,6 +205,10 @@ export function DetailModal({
   }
 
   function labelSelectedFace() {
+    if (reid?.state === 'running') {
+      onNotify('인물 일괄 매칭이 진행 중입니다. 완료 후 추가 지정할 수 있습니다.')
+      return
+    }
     if (savingFace || !editingFace || !faceNameInput.trim() || item?.id !== mediaId) return
     const faceId = editingFace.id
     faceQueue.enqueue({
@@ -214,7 +218,7 @@ export function DetailModal({
         await api.labelFace({
           face_id: faceId, name: faceNameInput.trim(), add_as_prototype: true, background_reid: true,
         })
-        onNotify('이름을 저장했습니다. Re-ID는 백그라운드에서 진행됩니다.')
+        onNotify('이름을 저장했습니다. (45초 후 자동 일괄 매칭 · 즉시 실행 가능)')
         if (currentMedia.current === mediaId) {
           setEditingFace((prev) => prev?.id === faceId ? null : prev)
           await loadDetail(mediaId)
@@ -811,22 +815,42 @@ export function DetailModal({
                 className={`rounded-xl border px-3 py-2 space-y-1.5 text-[11px] ${
                   reid.state === 'error'
                     ? 'border-[#FF453A]/30 bg-[#FF453A]/10 text-[#FF6961]'
-                    : 'border-[#0A84FF]/25 bg-[#0A84FF]/10 text-[#D1D1D6]'
+                    : reid.state === 'queued'
+                      ? 'border-[#FF9F0A]/30 bg-[#FF9F0A]/10 text-[#F5F5F7]'
+                      : 'border-[#0A84FF]/25 bg-[#0A84FF]/10 text-[#D1D1D6]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium inline-flex items-center gap-1.5">
-                    {reid.state !== 'error' && (
+                    {reid.state === 'running' && (
                       <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF] shrink-0" />
                     )}
                     {reid.state === 'queued'
-                      ? '전체 라이브러리 Re-ID 대기 중'
+                      ? reid.pending_changes && reid.pending_changes > 0
+                        ? `미반영 인물 변경 ${reid.pending_changes}건 (자동 매칭 대기)`
+                        : '전체 인물 일괄 매칭 대기 중'
                       : reid.state === 'running'
                         ? reid.percent === 99
-                          ? '전체 라이브러리 Re-ID 결과 저장 중 · 99%'
-                          : `전체 라이브러리 Re-ID 진행 중 · ${reid.percent}%`
+                          ? '인물 일괄 매칭 결과 저장 중 · 99%'
+                          : `인물 일괄 매칭 진행 중 · ${reid.percent}%`
                         : '등록은 저장됐지만 전체 Re-ID에 실패했습니다.'}
                   </span>
+                  {reid.state === 'queued' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void faceQueue
+                          .waitUntilIdle()
+                          .then(() => api.flushReIDNow())
+                          .catch((e) =>
+                            onNotify(e instanceof Error ? e.message : '일괄 매칭 시작 실패'),
+                          )
+                      }}
+                      className="shrink-0 px-2 py-0.5 rounded bg-[#0A84FF] hover:bg-[#0071E3] text-white text-[10px] font-medium transition"
+                    >
+                      지금 매칭
+                    </button>
+                  )}
                 </div>
                 {reid.state !== 'error' && (
                   <>
@@ -841,7 +865,9 @@ export function DetailModal({
                       />
                     </div>
                     <p className="text-[10px] text-[#98989D]">
-                      이 사진 개별 상태가 아니라 전체 인물 자동 매칭 진행률입니다.
+                      {reid.state === 'running'
+                        ? '매칭이 끝날 때까지 추가 얼굴 지정이 잠시 잠깁니다.'
+                        : '추가 얼굴을 계속 지정할 수 있으며, 입력이 끝나면 자동으로 일괄 매칭됩니다.'}
                     </p>
                   </>
                 )}
@@ -896,21 +922,22 @@ export function DetailModal({
                 {editingFace && (
                   <div className="flex gap-1.5 pt-1">
                     <input
-                      disabled={savingFace}
+                      disabled={savingFace || reid?.state === 'running'}
                       value={faceNameInput}
                       onChange={(e) => setFaceNameInput(e.target.value)}
                       onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && labelSelectedFace()}
-                      placeholder="인물 이름 입력..."
-                      className="min-w-0 flex-1 rounded-lg bg-[#111113] border border-white/[0.12] px-2.5 py-1 text-xs text-white"
+                      placeholder={reid?.state === 'running' ? '일괄 매칭 완료 후 입력 가능…' : '인물 이름 입력...'}
+                      className="min-w-0 flex-1 rounded-lg bg-[#111113] border border-white/[0.12] px-2.5 py-1 text-xs text-white disabled:opacity-50"
                     />
                     <button
-                      disabled={savingFace || !faceNameInput.trim()}
+                      disabled={savingFace || reid?.state === 'running' || !faceNameInput.trim()}
                       aria-busy={savingFace}
+                      title={reid?.state === 'running' ? '인물 일괄 매칭이 완료된 후 추가 지정할 수 있습니다.' : undefined}
                       onClick={labelSelectedFace}
                       className="shrink-0 px-2.5 py-1 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs inline-flex items-center gap-1"
                     >
-                      {savingFace ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                      {faceJob && faceJob !== jobs[0] ? '대기 중' : savingFace ? '저장 중…' : '저장'}
+                      {savingFace || reid?.state === 'running' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      {reid?.state === 'running' ? '매칭 중' : faceJob && faceJob !== jobs[0] ? '대기 중' : savingFace ? '저장 중…' : '저장'}
                     </button>
                   </div>
                 )}

@@ -211,19 +211,26 @@ class SelfDiagnosticMonitor:
             if wal_path.exists():
                 wal_bytes = wal_path.stat().st_size
             if wal_bytes > 256 * 1024 * 1024 and time.monotonic() >= self._wal_heal_cooldown_until:
-                issues.append(
-                    {
-                        "code": "sqlite_wal_bloated",
-                        "severity": "warning",
-                        "feature": "데이터베이스 캐시 (SQLite WAL)",
-                        "target": wal_path.name,
-                        "detail": f"SQLite WAL 파일이 {wal_bytes / (1024 * 1024):.0f} MB로 비대해졌습니다. 체크포인트로 정리할 수 있습니다.",
-                        "heal_action": "checkpoint_wal",
-                        "requires_restart": False,
-                        "count": 1,
-                        "detected_at": _utcnow_iso(),
-                    }
-                )
+                # Try a silent non-blocking PASSIVE checkpoint first so routine bulk AI/Re-ID writes
+                # don't trigger a false-positive recovery modal when the WAL can simply be reclaimed.
+                if hasattr(state.db, "checkpoint_wal_passive"):
+                    state.db.checkpoint_wal_passive()
+                    if wal_path.exists():
+                        wal_bytes = wal_path.stat().st_size
+                if wal_bytes > 256 * 1024 * 1024:
+                    issues.append(
+                        {
+                            "code": "sqlite_wal_bloated",
+                            "severity": "warning",
+                            "feature": "데이터베이스 캐시 (SQLite WAL)",
+                            "target": wal_path.name,
+                            "detail": f"SQLite WAL 파일이 {wal_bytes / (1024 * 1024):.0f} MB로 비대해졌습니다. 체크포인트로 정리할 수 있습니다.",
+                            "heal_action": "checkpoint_wal",
+                            "requires_restart": False,
+                            "count": 1,
+                            "detected_at": _utcnow_iso(),
+                        }
+                    )
         except Exception as exc:
             db_ok = False
             issues.append(

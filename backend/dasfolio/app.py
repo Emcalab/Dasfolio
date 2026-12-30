@@ -4468,6 +4468,11 @@ def create_app(
         )
         return {"ok": True, "reid": stats}
 
+    @app.post("/api/ai/reid/flush", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
+    def flush_reid_now() -> dict[str, Any]:
+        status = state.ai_worker.flush_reid_now(state.db)
+        return {"ok": True, "reid": status}
+
     @app.get("/api/ai/faces/history", dependencies=[Depends(require_access)])
     def get_face_history(
         limit: int = Query(default=100, ge=1, le=500),
