@@ -497,7 +497,7 @@ export const api = {
     }),
   updateAlbum: (
     albumId: number,
-    payload: { name?: string; description?: string; cover_media_id?: number },
+    payload: { name?: string; description?: string; cover_media_id?: number; clear_cover?: boolean },
   ) =>
     apiFetch<{ ok: boolean }>(`/api/albums/${albumId}`, {
       method: 'PATCH',

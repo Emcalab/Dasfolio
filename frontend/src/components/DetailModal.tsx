@@ -183,6 +183,26 @@ export function DetailModal({
     }
   }
 
+  async function toggleAlbumCover(albumId: number, albumName: string, isCurrentlyCover: boolean) {
+    if (!item || item.id !== mediaId) return
+    const targetId = item.id
+    try {
+      await api.updateAlbum(
+        albumId,
+        isCurrentlyCover ? { clear_cover: true } : { cover_media_id: targetId },
+      )
+      onNotify(
+        isCurrentlyCover
+          ? `'${albumName}' 대표 사진 지정을 해제했습니다. (자동 베스트샷)`
+          : `'${albumName}' 대표 사진(베스트샷)으로 지정했습니다.`,
+      )
+      await loadDetail(targetId)
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '앨범 대표 사진 지정 실패')
+    }
+  }
+
   function labelSelectedFace() {
     if (savingFace || !editingFace || !faceNameInput.trim() || item?.id !== mediaId) return
     const faceId = editingFace.id
@@ -846,6 +866,28 @@ export function DetailModal({
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#FF375F]/15 border border-[#FF375F]/30 text-[#FF6482] text-[11px]"
                     >
                       <span>{alb.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => toggleAlbumCover(alb.id, alb.name, Boolean(alb.is_cover))}
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
+                          alb.is_cover
+                            ? 'bg-[#FFD60A] text-black'
+                            : 'bg-white/[0.08] hover:bg-[#FFD60A]/25 text-[#E5E5EA] hover:text-[#FFD60A]'
+                        }`}
+                        title={
+                          alb.is_cover
+                            ? `'${alb.name}' 대표 사진 지정 해제 (자동 베스트샷으로 복원)`
+                            : `이 사진을 '${alb.name}' 대표 사진(대시보드 베스트샷)으로 지정`
+                        }
+                        aria-label={
+                          alb.is_cover
+                            ? `${alb.name} 대표 사진 해제`
+                            : `${alb.name} 대표 사진 지정`
+                        }
+                      >
+                        <Star className={`w-2.5 h-2.5 ${alb.is_cover ? 'fill-black' : ''}`} />
+                        대표
+                      </button>
                       <button
                         type="button"
                         onClick={() => removeFromAlbum(alb.id, alb.name)}

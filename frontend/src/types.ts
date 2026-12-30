@@ -162,7 +162,7 @@ export interface MediaItem {
   preview_url: string
   original_url: string
   tags?: Array<{ id: number; name: string; category: string; source: string; confidence: number }>
-  albums?: Array<{ id: number; name: string }>
+  albums?: Array<{ id: number; name: string; is_cover?: boolean }>
   pair_siblings?: Array<{ id: number; filename: string; ext: string; media_type: string; file_size: number }>
   faces?: FaceDetection[]
   ai_score?: number

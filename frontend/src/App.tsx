@@ -1354,6 +1354,26 @@ export default function App() {
     }
   }
 
+  async function handleSetAlbumCover(albumId: number, mediaId: number | null) {
+    try {
+      await api.updateAlbum(
+        albumId,
+        mediaId == null ? { clear_cover: true } : { cover_media_id: mediaId },
+      )
+      const res = await api.listAlbums()
+      setAlbums(res.albums)
+      loadMetaState()
+      const albName = res.albums.find((a) => a.id === albumId)?.name || '앨범'
+      notify(
+        mediaId == null
+          ? `'${albName}' 대표 사진 지정을 해제했습니다. (자동 베스트샷 선택)`
+          : `'${albName}' 대표 사진(베스트샷)으로 지정했습니다.`,
+      )
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '앨범 대표 사진 지정에 실패했습니다.')
+    }
+  }
+
   useEffect(() => {
     if (tab === 'directories' && restoreFolderScrollRef.current) {
       restoreFolderScrollRef.current = false
@@ -2629,6 +2649,17 @@ export default function App() {
                               <Layers className="w-3 h-3" />
                               연동 조건{ruleCount > 0 ? ` (${ruleCount})` : ''}
                             </button>
+                            {activeAlbum?.cover_media_id != null && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSetAlbumCover(activeAlbum.id, null)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FFD60A]/15 hover:bg-[#FFD60A]/25 border border-[#FFD60A]/35 text-[#FFD60A] transition"
+                                title="수동 지정한 앨범 대표 사진(베스트샷)을 해제하고 자동 선택으로 되돌립니다"
+                              >
+                                <Star className="w-3 h-3 fill-[#FFD60A]" />
+                                대표 해제 (자동)
+                              </button>
+                            )}
                             {isLocalClient && activeAlbum && (
                               <button
                                 type="button"
@@ -3311,6 +3342,16 @@ export default function App() {
                                     <Layers size={13} /> {item.stack_count}장
                                   </span>
                                 )}
+                                {filter.album_id != null &&
+                                  albums.find((a) => a.id === filter.album_id)?.cover_media_id === item.id && (
+                                    <span
+                                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FFD60A]/90 text-[9.5px] font-semibold text-black shadow"
+                                      title="이 앨범의 대표 사진(대시보드 베스트샷)으로 지정됨"
+                                    >
+                                      <Star className="w-2.5 h-2.5 fill-black" />
+                                      대표
+                                    </span>
+                                  )}
                                 {item.pair_group_id && tab !== 'raw' && (
                                   <span className="px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white/95">
                                     RAW+JPG
@@ -3386,6 +3427,40 @@ export default function App() {
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-1 shrink-0">
+                                  {filter.album_id != null && (() => {
+                                    const currentAlb = albums.find((a) => a.id === filter.album_id)
+                                    const isPinnedCover = currentAlb?.cover_media_id === item.id
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          void handleSetAlbumCover(
+                                            filter.album_id!,
+                                            isPinnedCover ? null : item.id,
+                                          )
+                                        }}
+                                        aria-label={
+                                          isPinnedCover
+                                            ? `${item.filename} 앨범 대표 사진 해제`
+                                            : `${item.filename} 앨범 대표 사진 지정`
+                                        }
+                                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
+                                          isPinnedCover
+                                            ? 'bg-[#FFD60A] hover:bg-[#FFE047] text-black'
+                                            : 'bg-black/65 hover:bg-[#FFD60A]/90 text-white hover:text-black'
+                                        }`}
+                                        title={
+                                          isPinnedCover
+                                            ? '클릭하여 대표 사진 지정 해제 (자동 베스트샷으로 복원)'
+                                            : '이 사진을 앨범 대표 사진(대시보드 베스트샷)으로 지정'
+                                        }
+                                      >
+                                        <Star className={`w-2.5 h-2.5 ${isPinnedCover ? 'fill-black' : ''}`} />
+                                        대표
+                                      </button>
+                                    )
+                                  })()}
                                   {filter.album_id != null && (
                                     <button
                                       type="button"

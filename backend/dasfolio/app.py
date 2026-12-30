@@ -350,6 +350,7 @@ class AlbumUpdateReq(BaseModel):
     name: str | None = None
     description: str | None = None
     cover_media_id: int | None = None
+    clear_cover: bool = False
 
 
 class AlbumItemsReq(BaseModel):
@@ -2409,14 +2410,20 @@ def create_app(
                 ).fetchall()
             ]
             albums = [
-                dict(r)
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "is_cover": bool(r["is_cover"]),
+                }
                 for r in conn.execute(
                     """
-                    SELECT a.id, a.name FROM albums a
+                    SELECT a.id, a.name,
+                           CASE WHEN a.cover_media_id = ? THEN 1 ELSE 0 END AS is_cover
+                    FROM albums a
                     JOIN album_items ai ON ai.album_id = a.id
                     WHERE ai.media_id = ?
                     """,
-                    (media_id,),
+                    (media_id, media_id),
                 ).fetchall()
             ]
             siblings = []
@@ -2530,6 +2537,10 @@ def create_app(
             if req.remove_album_id is not None:
                 conn.execute(
                     f"DELETE FROM album_items WHERE album_id = ? AND media_id IN ({ph})",
+                    (req.remove_album_id, *req.media_ids),
+                )
+                conn.execute(
+                    f"UPDATE albums SET cover_media_id = NULL WHERE id = ? AND cover_media_id IN ({ph})",
                     (req.remove_album_id, *req.media_ids),
                 )
 
@@ -3247,7 +3258,9 @@ def create_app(
         if req.description is not None:
             updates.append("description = ?")
             params.append(req.description.strip())
-        if req.cover_media_id is not None:
+        if req.clear_cover:
+            updates.append("cover_media_id = NULL")
+        elif req.cover_media_id is not None:
             updates.append("cover_media_id = ?")
             params.append(req.cover_media_id)
         if updates:
@@ -3255,6 +3268,16 @@ def create_app(
             params.append(utcnow_iso())
             params.append(album_id)
             with state.db.write() as conn:
+                if not req.clear_cover and req.cover_media_id is not None:
+                    in_album = conn.execute(
+                        "SELECT 1 FROM album_items WHERE album_id = ? AND media_id = ?",
+                        (album_id, req.cover_media_id),
+                    ).fetchone()
+                    if not in_album:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="해당 앨범에 포함된 사진만 대표 사진으로 지정할 수 있습니다.",
+                        )
                 cur = conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
                 if cur.rowcount == 0:
                     raise HTTPException(status_code=404, detail="앨범을 찾을 수 없습니다.")

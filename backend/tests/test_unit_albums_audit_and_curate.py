@@ -398,3 +398,71 @@ def test_album_create_deduplicates_rapid_duplicate_burst(
         assert len([a for a in albums if a["name"] == "겨울 여행"]) == 1
         winter = next(a for a in albums if a["name"] == "겨울 여행")
         assert winter["item_count"] == 1
+
+
+def test_album_manual_cover_pin_dashboard_best_shot_and_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pinning an album cover updates both effective_cover_id and dashboard featured best shot."""
+    import time
+
+    cfg_dir = tmp_path / "cfg_album_cover"
+    das_dir = tmp_path / "das_cover"
+    das_dir.mkdir(parents=True)
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+    Image.new("RGB", (640, 480), (40, 90, 200)).save(das_dir / "IMG_001.jpg", format="JPEG")
+    Image.new("RGB", (640, 480), (200, 120, 40)).save(das_dir / "IMG_002.jpg", format="JPEG")
+
+    app = create_app(enable_mount_watcher=False)
+    with TestClient(app) as client:
+        st_res = client.post(
+            "/api/storages",
+            json={"name": "CoverDAS", "root_abs_path": str(das_dir), "start_scan_now": False},
+        )
+        assert st_res.status_code == 200
+        client.post("/api/indexer/start", json={"job_type": "incremental"})
+        for _ in range(80):
+            if client.get("/api/indexer/status").json()["state"] in ("completed", "idle"):
+                break
+            time.sleep(0.05)
+
+        items = sorted(client.get("/api/media").json()["items"], key=lambda x: x["filename"])
+        id1, id2 = items[0]["id"], items[1]["id"]
+
+        # Create album containing only id1 and id2
+        aid = client.post("/api/albums", json={"name": "베스트 테스트", "media_ids": [id1, id2]}).json()["id"]
+
+        # Reject pinning a media_id not in the album
+        bad = client.patch(f"/api/albums/{aid}", json={"cover_media_id": 999999})
+        assert bad.status_code == 400
+
+        # Pin id2 as album cover
+        ok = client.patch(f"/api/albums/{aid}", json={"cover_media_id": id2})
+        assert ok.status_code == 200
+
+        alb = client.get("/api/albums").json()["albums"][0]
+        assert alb["cover_media_id"] == id2
+        assert alb["effective_cover_id"] == id2
+
+        # Detail API reports is_cover=True for id2 and False for id1
+        d2 = client.get(f"/api/media/{id2}").json()
+        d1 = client.get(f"/api/media/{id1}").json()
+        assert d2["albums"][0]["is_cover"] is True
+        assert d1["albums"][0]["is_cover"] is False
+
+        # Dashboard featured photos lead with pinned album cover id2
+        dash = client.get("/api/dashboard").json()
+        assert dash["featured"][0]["id"] == id2
+
+        # Clear cover reverts cover_media_id to None
+        clr = client.patch(f"/api/albums/{aid}", json={"clear_cover": True})
+        assert clr.status_code == 200
+        alb_after = client.get("/api/albums").json()["albums"][0]
+        assert alb_after["cover_media_id"] is None
+
+        # Pin id1 then remove id1 from album -> cover_media_id automatically cleared
+        assert client.patch(f"/api/albums/{aid}", json={"cover_media_id": id1}).status_code == 200
+        assert client.post("/api/media/batch", json={"media_ids": [id1], "remove_album_id": aid}).status_code == 200
+        alb_removed = client.get("/api/albums").json()["albums"][0]
+        assert alb_removed["cover_media_id"] is None
+        assert alb_removed["effective_cover_id"] == id2

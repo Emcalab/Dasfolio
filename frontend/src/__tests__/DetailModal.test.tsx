@@ -62,6 +62,7 @@ describe('DetailModal AI-estimated location metadata', () => {
     const getDetailSpy = vi
       .spyOn(api, 'getMediaDetail')
       .mockResolvedValueOnce(AI_GEO_MEDIA)
+      .mockResolvedValueOnce({ ...AI_GEO_MEDIA, albums: [{ id: 3, name: '일본 여행', is_cover: true }] })
       .mockResolvedValueOnce({ ...AI_GEO_MEDIA, albums: [] })
       .mockResolvedValueOnce({
         ...AI_GEO_MEDIA,
@@ -75,6 +76,7 @@ describe('DetailModal AI-estimated location metadata', () => {
     const dismissSpy = vi
       .spyOn(api, 'dismissAILocation')
       .mockResolvedValue({ ok: true, media_id: 77 })
+    const updateAlbumSpy = vi.spyOn(api, 'updateAlbum').mockResolvedValue({ ok: true })
     const batchSpy = vi.spyOn(api, 'batchMedia').mockResolvedValue({ updated: 1 })
     const onUpdated = vi.fn()
     const onNotify = vi.fn()
@@ -111,8 +113,14 @@ describe('DetailModal AI-estimated location metadata', () => {
     fireEvent.keyDown(window, { key: 'z' })
     expect(screen.getByText('100%')).toBeInTheDocument()
 
-    // Remove from album in inspector
+    // Pin as album cover (best shot) then remove from album in inspector
     expect(screen.getByText('일본 여행')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('일본 여행 대표 사진 지정'))
+    await waitFor(() =>
+      expect(updateAlbumSpy).toHaveBeenCalledWith(3, { cover_media_id: 77 }),
+    )
+    expect(await screen.findByLabelText('일본 여행 대표 사진 해제')).toBeInTheDocument()
+
     fireEvent.click(screen.getByLabelText('일본 여행 앨범에서 빼기'))
     await waitFor(() =>
       expect(batchSpy).toHaveBeenCalledWith({ media_ids: [77], remove_album_id: 3 }),
@@ -121,8 +129,8 @@ describe('DetailModal AI-estimated location metadata', () => {
     // Click dismiss button
     fireEvent.click(screen.getByText('AI 위치 삭제'))
     await waitFor(() => expect(dismissSpy).toHaveBeenCalledWith(77))
-    expect(getDetailSpy).toHaveBeenCalledTimes(3)
-    expect(onUpdated).toHaveBeenCalledTimes(2)
+    expect(getDetailSpy).toHaveBeenCalledTimes(4)
+    expect(onUpdated).toHaveBeenCalledTimes(3)
     expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('AI 추정 위치를 삭제했습니다'))
 
     vi.restoreAllMocks()
