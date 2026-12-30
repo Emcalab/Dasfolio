@@ -151,8 +151,33 @@ const DEMO_MEDIA: MobileMediaItem[] = [
 ]
 
 const DEMO_ALBUMS: MobileAlbumItem[] = [
-  { id: 1, name: '2026 여행 하이라이트', description: '샘플 앨범', media_count: 4, cover_media_id: 101 },
-  { id: 2, name: 'ProRAW & DSLR 모음', description: 'RAW 샘플', media_count: 2, cover_media_id: 102 },
+  {
+    id: 1,
+    name: '2026 여행 하이라이트',
+    description: '샘플 앨범',
+    media_count: 4,
+    cover_media_id: 101,
+    updated_at: '2026-11-12T08:31:00+00:00',
+    latest_captured_at: '2026-11-12T08:30:00+00:00',
+  },
+  {
+    id: 2,
+    name: 'ProRAW & DSLR 모음',
+    description: 'RAW 샘플',
+    media_count: 2,
+    cover_media_id: 102,
+    updated_at: '2026-10-05T05:20:00+00:00',
+    latest_captured_at: '2026-10-05T05:15:00+00:00',
+  },
+  {
+    id: 3,
+    name: '가을 풍경 아카이브',
+    description: '계절 샘플',
+    media_count: 1,
+    cover_media_id: 106,
+    updated_at: '2026-12-01T06:05:00+00:00',
+    latest_captured_at: '2025-10-18T06:00:00+00:00',
+  },
 ]
 
 const DEMO_PEOPLE: MobilePersonItem[] = [
@@ -190,6 +215,7 @@ function filterDemoMedia(filter: Record<string, unknown> = {}): MobileMediaItem[
     if (favorite && !it.favorite) return false
     if (albumId === 1 && ![101, 102, 103, 104].includes(it.id)) return false
     if (albumId === 2 && ![101, 102].includes(it.id)) return false
+    if (albumId === 3 && it.id !== 106) return false
     if (startYear != null && it.captured_at) {
       const m = /^(\d{4})-(\d{2})/.exec(it.captured_at)
       if (m) {

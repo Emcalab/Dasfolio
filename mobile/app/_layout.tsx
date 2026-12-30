@@ -94,6 +94,7 @@ function RootNavigator() {
   const refreshSessionMeta = useSessionStore((s) => s.refreshSessionMeta)
   const [privacyShield, setPrivacyShield] = useState(false)
   const sawBackgroundRef = useRef(false)
+  const redirectedInitialTabRef = useRef(false)
   const lastAutoSyncRef = useRef<number>(0)
 
   const maybeResumeBackup = React.useCallback((forceImmediate = false) => {
@@ -185,10 +186,16 @@ function RootNavigator() {
   useEffect(() => {
     if (phase === 'booting') return
     const inPair = segments[0] === 'pair'
-    if (phase === 'unpaired' && !inPair) {
-      router.replace('/pair')
-    } else if (phase === 'ready' && inPair) {
-      router.replace('/(tabs)')
+    if (phase === 'unpaired') {
+      redirectedInitialTabRef.current = false
+      if (!inPair) router.replace('/pair')
+    } else if (phase === 'ready') {
+      const seg1 = (segments as string[])[1]
+      const onDefaultIndex = segments[0] === '(tabs)' && (!seg1 || seg1 === 'index')
+      if (inPair || (!redirectedInitialTabRef.current && onDefaultIndex)) {
+        redirectedInitialTabRef.current = true
+        router.replace('/(tabs)/library')
+      }
     }
   }, [phase, segments, router])
 

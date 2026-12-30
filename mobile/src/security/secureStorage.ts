@@ -24,6 +24,8 @@ export interface StoredAppPrefs {
   strictBiometricOnly: boolean
   themePreference: 'dark' | 'light' | 'system'
   gridColumns: 3 | 4 | 5
+  albumColumns: 2 | 3 | 4
+  albumSort: 'updated' | 'captured' | 'name' | 'count'
   stackRawJpg: boolean
 }
 
@@ -32,6 +34,8 @@ export const DEFAULT_APP_PREFS: StoredAppPrefs = {
   strictBiometricOnly: false,
   themePreference: 'dark',
   gridColumns: 3,
+  albumColumns: 2,
+  albumSort: 'updated',
   stackRawJpg: true,
 }
 
@@ -82,7 +86,19 @@ export async function loadAppPrefs(): Promise<StoredAppPrefs> {
   try {
     const raw = await AsyncStorage.getItem(KEYS.PREFS)
     if (!raw) return DEFAULT_APP_PREFS
-    return { ...DEFAULT_APP_PREFS, ...(JSON.parse(raw) as Partial<StoredAppPrefs>) }
+    const parsed = JSON.parse(raw) as Partial<StoredAppPrefs>
+    const albumColumns =
+      parsed.albumColumns === 2 || parsed.albumColumns === 3 || parsed.albumColumns === 4
+        ? parsed.albumColumns
+        : DEFAULT_APP_PREFS.albumColumns
+    const albumSort =
+      parsed.albumSort === 'updated' ||
+      parsed.albumSort === 'captured' ||
+      parsed.albumSort === 'name' ||
+      parsed.albumSort === 'count'
+        ? parsed.albumSort
+        : DEFAULT_APP_PREFS.albumSort
+    return { ...DEFAULT_APP_PREFS, ...parsed, albumColumns, albumSort }
   } catch {
     return DEFAULT_APP_PREFS
   }

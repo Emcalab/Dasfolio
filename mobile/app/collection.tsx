@@ -1,7 +1,7 @@
 import { LinkAlbum } from '@/components/LinkAlbum'
 import React, { useCallback, useRef, useState } from 'react'
 import { ActivityIndicator, Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native'
-import { SafeAreaView } from 'react-native-safe-area-context'
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { router } from 'expo-router'
 import { FlashList } from '@shopify/flash-list'
 import { Image } from 'expo-image'
@@ -20,6 +20,7 @@ import { MediaTile } from '@/components/MediaTile'
 import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
 import { TimelineDateScrubber } from '@/components/TimelineDateScrubber'
 import type { ScrubberStop } from '@/utils/timelineScrubber'
+import { getAlbumCardMetrics, nextAlbumColumns, normalizeAlbumColumns } from '@/utils/albumGrid'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
@@ -244,8 +245,17 @@ const COLLECTION_MEDIA_TYPES = [
 
 export default function Collection() {
   const { colors } = useTheme()
+  const { width } = useWindowDimensions()
+  const insets = useSafeAreaInsets()
   const { collectionTitle, collectionFilter } = useViewerStore()
   const canBrowseFolders = useSessionStore((s) => s.hasScope('search:folders'))
+  const prefs = useSessionStore((s) => s.prefs)
+  const updatePrefs = useSessionStore((s) => s.updatePrefs)
+  const albumColumns = normalizeAlbumColumns(prefs.albumColumns)
+  const folderCardMetrics = React.useMemo(
+    () => getAlbumCardMetrics(albumColumns, width - insets.left - insets.right, 16),
+    [albumColumns, width, insets.left, insets.right],
+  )
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>(
     collectionFilter.sort === 'oldest' ? 'oldest' : 'newest',
   )
@@ -305,7 +315,12 @@ export default function Collection() {
         title={activeFolder ? `${collectionTitle || '앨범'} · ${activeFolder.name}` : collectionTitle || '컬렉션'}
         right={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-            {!showingFolderCards && (
+            {showingFolderCards ? (
+              <FilterPill
+                label={`${albumColumns}열`}
+                onPress={() => void updatePrefs({ albumColumns: nextAlbumColumns(albumColumns) })}
+              />
+            ) : (
               <FilterPill
                 label={sortOrder === 'oldest' ? '오래된순 ↑' : '최신순 ↓'}
                 active={sortOrder === 'oldest'}
@@ -366,14 +381,14 @@ export default function Collection() {
       </ScrollView>
       {showingFolderCards ? (
         <ScrollView contentContainerStyle={{ padding: 16, gap: 12, paddingBottom: 32 }}>
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: folderCardMetrics.gap }}>
             {albumFolders.map((dir) => {
               const clean = (dir.dir_path || '').replace(/^\/+|\/+$/g, '')
               const parts = clean ? clean.split('/').filter(Boolean) : []
               const folderName = parts.length > 0 ? parts[parts.length - 1] : '(최상단 루트)'
               const parentPath = parts.length > 1 ? parts.slice(0, -1).join('/') : ''
               return (
-                <View key={`af-${dir.storage_id}-${dir.dir_path}`} style={{ width: '48%', gap: 4 }}>
+                <View key={`af-${dir.storage_id}-${dir.dir_path}`} style={{ width: folderCardMetrics.cardWidth, gap: albumColumns === 4 ? 3 : 4 }}>
                   <Pressable
                     onPress={() =>
                       setActiveFolder({
@@ -389,7 +404,7 @@ export default function Collection() {
                         style={{
                           width: '100%',
                           aspectRatio: 1,
-                          borderRadius: 8,
+                          borderRadius: folderCardMetrics.borderRadius,
                           backgroundColor: colors.surfaceElevated,
                         }}
                       />
@@ -398,25 +413,36 @@ export default function Collection() {
                         style={{
                           width: '100%',
                           aspectRatio: 1,
-                          borderRadius: 8,
+                          borderRadius: folderCardMetrics.borderRadius,
                           backgroundColor: colors.surfaceElevated,
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
                       >
-                        <Folder size={28} color={colors.textMuted} />
+                        <Folder size={albumColumns === 4 ? 22 : 28} color={colors.textMuted} />
                       </View>
                     )}
-                    <Text numberOfLines={1} style={[TABULAR_NUMS, { color: colors.text, marginTop: 8, fontWeight: '600' }]}>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        TABULAR_NUMS,
+                        {
+                          color: colors.text,
+                          marginTop: albumColumns === 4 ? 4 : 6,
+                          fontSize: folderCardMetrics.titleFontSize,
+                          fontWeight: '600',
+                        },
+                      ]}
+                    >
                       {folderName}
                     </Text>
-                    {parentPath ? (
-                      <Text numberOfLines={1} style={{ color: colors.textSecondary, fontSize: 11 }}>
+                    {parentPath && albumColumns <= 3 ? (
+                      <Text numberOfLines={1} style={{ color: colors.textSecondary, fontSize: 10 }}>
                         {parentPath}
                       </Text>
                     ) : null}
                   </Pressable>
-                  <Text style={[TABULAR_NUMS, { color: colors.textSecondary, fontSize: 13 }]}>
+                  <Text style={[TABULAR_NUMS, { color: colors.textSecondary, fontSize: folderCardMetrics.metaFontSize }]}>
                     {dir.count.toLocaleString()}개
                   </Text>
                 </View>
