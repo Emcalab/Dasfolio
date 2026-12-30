@@ -699,9 +699,19 @@ export default function App() {
   const [visibleDateKey, setVisibleDateKey] = useState<string | null>(null)
 
   const loadMedia = useCallback(
-    async (reset: boolean, cursorArg?: { captured_at: string; id: number } | null) => {
+    async (
+      reset: boolean,
+      cursorArg?: { captured_at: string; id: number } | null,
+      clearBeforeLoad = false,
+    ) => {
       if (!reset && loadingMediaRef.current) return
       const seq = ++mediaReqSeqRef.current
+      if (reset && clearBeforeLoad) {
+        setItems([])
+        setTotal(0)
+        setHasMore(false)
+        setNextCursor(null)
+      }
       loadingMediaRef.current = true
       setLoadingMedia(true)
       try {
@@ -714,7 +724,12 @@ export default function App() {
           setStackState('idle')
           setNextCursor(null)
         } else {
-          const res = await api.queryMedia(effectiveFilter, reset ? (cursorArg ?? null) : cursorArg, 120, stackSimilar)
+          const res = await api.queryMedia(
+            effectiveFilter,
+            reset ? (cursorArg ?? null) : cursorArg,
+            120,
+            stackSimilar,
+          )
           if (seq !== mediaReqSeqRef.current) return
           setItems((prev) => {
             if (reset) return res.items
@@ -769,7 +784,7 @@ export default function App() {
       setSelectedIds(new Set())
       setJumpTarget(null)
       setVisibleDateKey(null)
-      loadMedia(true)
+      loadMedia(true, null, true)
       if (!(semanticMode && effectiveFilter.q)) {
         let cancelled = false
         api
@@ -3025,6 +3040,39 @@ export default function App() {
                   >
                     설정 열기
                   </button>
+                </div>
+              ) : items.length === 0 && loadingMedia ? (
+                <div className="space-y-4">
+                  <div
+                    role="status"
+                    className="flex items-center justify-center gap-2 py-4 text-xs text-[#AEAEB2]"
+                  >
+                    <Loader2 className="w-4 h-4 text-[#0A84FF] animate-spin" />
+                    <span>
+                      {(() => {
+                        const currentAlb =
+                          filter.album_id != null
+                            ? albums.find((a) => a.id === filter.album_id)
+                            : undefined
+                        return currentAlb
+                          ? `'${currentAlb.name}' 앨범 사진을 불러오는 중…`
+                          : '사진을 불러오는 중…'
+                      })()}
+                    </span>
+                  </div>
+                  <div
+                    className="grid gap-1.5"
+                    style={{
+                      gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))`,
+                    }}
+                  >
+                    {Array.from({ length: 12 }).map((_, i) => (
+                      <div
+                        key={i}
+                        className="aspect-square rounded-[4px] bg-white/[0.04] animate-pulse"
+                      />
+                    ))}
+                  </div>
                 </div>
               ) : items.length === 0 && !loadingMedia ? (
                 <div className="mt-20 text-center text-xs text-[#636366]">

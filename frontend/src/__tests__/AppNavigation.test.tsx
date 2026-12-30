@@ -946,4 +946,112 @@ describe('App Sidebar Actions', () => {
     resolveCreate({ id: 42 })
     await waitFor(() => expect(input).toHaveValue(''))
   })
+
+  it('clears previous album photos immediately and shows loading state while switching albums', async () => {
+    vi.spyOn(api, 'listStorages').mockResolvedValue({
+      storages: [
+        {
+          id: 1,
+          name: 'TestDAS',
+          volume_uuid: 'VOL-1',
+          volume_name: 'TestDAS',
+          root_rel_path: '',
+          root_abs_path: '/tmp/TestDAS',
+          last_mount_path: '/tmp',
+          preview_cache_dir: null,
+          thumb_location: 'local',
+          exclude_patterns: [],
+          status: 'online',
+          auto_sync_enabled: 0,
+          last_seen_at: null,
+          last_synced_at: null,
+          last_backup_at: null,
+          item_count: 2,
+          raw_count: 0,
+          total_bytes: 2048,
+        },
+      ],
+    })
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        { id: 1, name: '앨범 A', description: '', cover_media_id: null, effective_cover_id: null, item_count: 1 },
+        { id: 2, name: '앨범 B', description: '', cover_media_id: null, effective_cover_id: null, item_count: 1 },
+      ],
+    })
+
+    const makeItem = (id: number, filename: string): MediaItem => ({
+      id,
+      storage_id: 1,
+      storage_status: 'online',
+      is_online: true,
+      rel_path: filename,
+      dir_path: '',
+      filename,
+      stem: filename.replace('.jpg', ''),
+      ext: '.jpg',
+      media_type: 'photo',
+      pair_group_id: null,
+      file_size: 1024,
+      captured_at: '2025-05-01T10:00:00Z',
+      date_source: 'exif',
+      capture_year: 2025,
+      capture_month: 5,
+      capture_day: 1,
+      camera_make: null,
+      camera_model: null,
+      lens_model: null,
+      focal_length: null,
+      aperture: null,
+      shutter_speed: null,
+      iso: null,
+      width: 1200,
+      height: 800,
+      duration_sec: null,
+      video_codec: null,
+      gps_lat: null,
+      gps_lon: null,
+      gps_source: null,
+      gps_confidence: null,
+      place_country: null,
+      place_admin1: null,
+      place_admin2: null,
+      place_display: null,
+      favorite: 0,
+      rating: 0,
+      pick_flag: 'none',
+      hidden: 0,
+      thumb_url: `/api/media/${id}/thumb`,
+      preview_url: `/api/media/${id}/preview`,
+      original_url: `/api/media/${id}/original`,
+    })
+
+    let resolveAlbumB!: (v: Awaited<ReturnType<typeof api.queryMedia>>) => void
+    vi.spyOn(api, 'queryMedia').mockImplementation((f) => {
+      if (f.album_id === 1) {
+        return Promise.resolve({ items: [makeItem(101, 'album_a_photo.jpg')], total: 1, has_more: false, next_cursor: null })
+      }
+      if (f.album_id === 2) {
+        return new Promise((resolve) => {
+          resolveAlbumB = resolve
+        })
+      }
+      return Promise.resolve({ items: [], total: 0, has_more: false, next_cursor: null })
+    })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    fireEvent.click(await screen.findByText('앨범 A'))
+    expect(await screen.findByAltText('album_a_photo.jpg')).toBeInTheDocument()
+
+    // Switch to Album B -> Album A's photo disappears immediately and loading indicator appears
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    fireEvent.click(await screen.findByText('앨범 B'))
+    expect(screen.queryByAltText('album_a_photo.jpg')).not.toBeInTheDocument()
+    expect(await screen.findByText("'앨범 B' 앨범 사진을 불러오는 중…")).toBeInTheDocument()
+
+    // Once Album B resolves -> Album B's photo appears and loading state disappears
+    resolveAlbumB({ items: [makeItem(202, 'album_b_photo.jpg')], total: 1, has_more: false, next_cursor: null })
+    expect(await screen.findByAltText('album_b_photo.jpg')).toBeInTheDocument()
+    expect(screen.queryByText("'앨범 B' 앨범 사진을 불러오는 중…")).not.toBeInTheDocument()
+  })
 })

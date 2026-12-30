@@ -309,6 +309,7 @@ export const api = {
     cursor?: { captured_at: string; id: number } | null,
     limit = 120,
     stackSimilar = true,
+    signal?: AbortSignal,
   ) => {
     const p = new URLSearchParams()
     if (stackSimilar) p.set('stack_similar', 'true')
@@ -352,7 +353,7 @@ export const api = {
       has_more: boolean
       stacks_pending?: boolean
       next_cursor: { captured_at: string; id: number } | null
-    }>(`/api/media?${p.toString()}`)
+    }>(`/api/media?${p.toString()}`, signal ? { signal } : undefined)
   },
 
   getMapClusters: (params?: {
