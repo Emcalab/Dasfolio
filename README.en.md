@@ -17,6 +17,18 @@
   <img src="https://img.shields.io/badge/License-MIT-636366?style=flat-square" alt="MIT License" />
 </p>
 
+<p>
+  <a href="https://apps.apple.com/app/dasfolio/id6852638968">
+    <img src="https://img.shields.io/badge/App%20Store-iOS-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download on the App Store (iOS)" />
+  </a>
+  <a href="https://m.onestore.co.kr/v2/ko-kr/app/0001016430">
+    <img src="https://img.shields.io/badge/ONE%20store-Android%20(KR)-FF2E55?style=for-the-badge&logo=android&logoColor=white" alt="Download on ONE store (Android)" />
+  </a>
+  <a href="https://github.com/Emcalab/Dasfolio/releases/latest">
+    <img src="https://img.shields.io/badge/GitHub%20Releases-macOS%20DMG%20%2F%20APK-24292F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Releases (macOS DMG / Android APK)" />
+  </a>
+</p>
+
 </div>
 
 ---
@@ -104,7 +116,7 @@ Compare accuracy, speed, disk footprint, and RAM usage across all three local AI
 | **Albums & Smart Categories** | Create/append static albums from any filter or selection · Safe 3-way removal without touching originals · Dynamic Smart Categories with readable condition chips |
 | **Folder Auto-Tag Rules** | Automatic tag inheritance from ancestor folder keywords with full macOS APFS NFD/NFC Unicode normalization |
 | **Local Face Re-ID (CoreML/ANE)** | Register a face and move straight to the next person. Dasfolio finds matches in the background and shows progress as it goes. |
-| **[Mobile app](docs/MOBILE_CLIENT.md)** | Browse your Mac library on iOS and Android, tap for full-screen photos and videos, and edit dates and places in batches. |
+| **[Mobile app](docs/MOBILE_CLIENT.md)** | Browse your Mac library on iOS ([App Store](https://apps.apple.com/app/dasfolio/id6852638968)) and Android ([ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [APK](https://github.com/Emcalab/Dasfolio/releases/latest)), tap for full-screen photos and videos, and edit dates and places in batches. |
 | **Similar photo stacks** | See one cover and a count for each stack. Open the viewer to compare shots and choose a favorite. |
 | **Maps, folders & timeline** | Explore by map or folder tree. Missing dates are estimated from filenames or the immediate folder. Undated items come last. |
 | **Scene Search & Tagging (MPS)** | Multilingual SigLIP 2 natural-language search and strict confidence-threshold auto-tagging (default ≥78%) |
