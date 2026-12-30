@@ -313,6 +313,7 @@ describe('App Sidebar Actions', () => {
       { captured_at: '2025-05-01T10:00:00', id: 10 },
       120,
       true,
+      expect.any(AbortSignal),
     )
   })
 
@@ -339,6 +340,7 @@ describe('App Sidebar Actions', () => {
         null,
         120,
         true,
+        expect.any(AbortSignal),
       ),
     )
     expect(screen.getByText('2025년 11월')).toBeInTheDocument()
@@ -346,7 +348,7 @@ describe('App Sidebar Actions', () => {
     expect(toggle).toBeChecked()
     fireEvent.click(toggle)
     await waitFor(() => expect(querySpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ year: 2025, month: 11 }), null, 120, false,
+      expect.objectContaining({ year: 2025, month: 11 }), null, 120, false, expect.any(AbortSignal),
     ))
   })
 
@@ -411,6 +413,7 @@ describe('App Sidebar Actions', () => {
         null,
         120,
         true,
+        expect.any(AbortSignal),
       ),
     )
 
@@ -422,6 +425,7 @@ describe('App Sidebar Actions', () => {
         null,
         120,
         true,
+        expect.any(AbortSignal),
       ),
     )
     const lastFilter = querySpy.mock.calls[querySpy.mock.calls.length - 1][0]

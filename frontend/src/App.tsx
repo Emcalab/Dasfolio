@@ -540,6 +540,47 @@ export default function App() {
   const metaInFlightRef = useRef(false)
   const metaPendingRef = useRef(false)
 
+  const refreshAlbumsMeta = useCallback(async () => {
+    try {
+      const [albRes, smartRes] = await Promise.all([
+        api.listAlbums(),
+        api.listSmartCategories(),
+      ])
+      setAlbums(albRes.albums)
+      setSmartCategories(smartRes.smart_categories)
+    } catch {
+      // ignore transient error
+    }
+  }, [])
+
+  const refreshAIStatus = useCallback(async () => {
+    const reidAtStart = reidEvent.current
+    try {
+      const aiRes = await api.getAIStatus()
+      setAiStatus((prev) => (reidAtStart === reidEvent.current ? aiRes : { ...aiRes, reid: prev.reid }))
+      if (aiRes.readiness) setAiReadiness(aiRes.readiness)
+    } catch {
+      // ignore transient error
+    }
+  }, [])
+
+  const refreshLiveStatus = useCallback(async () => {
+    const reidAtStart = reidEvent.current
+    try {
+      const [idxRes, aiRes, albRes] = await Promise.all([
+        api.getIndexerStatus(),
+        api.getAIStatus(),
+        api.listAlbums(),
+      ])
+      setIndexerStatus(idxRes)
+      setAiStatus((prev) => (reidAtStart === reidEvent.current ? aiRes : { ...aiRes, reid: prev.reid }))
+      if (aiRes.readiness) setAiReadiness(aiRes.readiness)
+      setAlbums(albRes.albums)
+    } catch {
+      // ignore transient error
+    }
+  }, [])
+
   const loadMetaState = useCallback(async () => {
     if (metaInFlightRef.current) {
       metaPendingRef.current = true
@@ -759,7 +800,7 @@ export default function App() {
           } else if (parsed.type === 'reid_status' && parsed.data) {
             reidEvent.current++
             setAiStatus((prev) => ({ ...prev, reid: parsed.data }))
-            if (parsed.data.state === 'completed') loadMetaState()
+            if (parsed.data.state === 'completed') void refreshAIStatus()
           } else if (parsed.type === 'ai_status' && parsed.data) {
             const nextAi = parsed.data as AIWorkerStatus
             setAiStatus((prev) => ({ ...prev, ...nextAi }))
@@ -795,7 +836,7 @@ export default function App() {
       sub.close()
       if (sharedEventsRef.current === sub) sharedEventsRef.current = null
     }
-  }, [loadMetaState, notify, authRequired, authSessionVersion])
+  }, [loadMetaState, refreshAIStatus, notify, authRequired, authSessionVersion])
 
   const effectiveFilter = useMemo<MediaFilter>(() => {
     if (tab === 'raw') return { ...filter, media_type: 'raw', stack_pairs: false }
@@ -803,6 +844,7 @@ export default function App() {
   }, [tab, filter])
 
   const mediaReqSeqRef = useRef(0)
+  const mediaAbortRef = useRef<AbortController | null>(null)
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
   const loadingMediaRef = useRef(false)
   const [scrubberBuckets, setScrubberBuckets] = useState<TimelineBucket[]>([])
@@ -817,6 +859,11 @@ export default function App() {
     ) => {
       if (!reset && loadingMediaRef.current) return
       const seq = ++mediaReqSeqRef.current
+      if (reset) {
+        mediaAbortRef.current?.abort()
+        mediaAbortRef.current = new AbortController()
+      }
+      const signal = mediaAbortRef.current?.signal
       if (reset && clearBeforeLoad) {
         setItems([])
         setTotal(0)
@@ -840,6 +887,7 @@ export default function App() {
             reset ? (cursorArg ?? null) : cursorArg,
             120,
             stackSimilar,
+            signal,
           )
           if (seq !== mediaReqSeqRef.current) return
           setItems((prev) => {
@@ -854,6 +902,7 @@ export default function App() {
         }
       } catch (e) {
         if (seq !== mediaReqSeqRef.current) return
+        if (e instanceof DOMException && e.name === 'AbortError') return
         notify(e instanceof Error ? e.message : '사진 목록을 불러올 수 없습니다.')
       } finally {
         if (seq === mediaReqSeqRef.current) {
@@ -1016,16 +1065,16 @@ export default function App() {
     prevStateRef.current = indexerStatus.state
   }, [indexerStatus.state, storages.length, tab, loadMedia, loadMetaState])
 
-  // Also keep another open window/tab synced on focus/visibility regain
+  // Keep another open window/tab synced on focus/visibility regain with lightweight status/albums refresh
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        loadMetaState()
+        void refreshLiveStatus()
       }
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [loadMetaState])
+  }, [refreshLiveStatus])
 
   const groupedItems = useMemo(() => {
     const groups: Array<{ dateKey: string; items: Array<{ item: MediaItem; idx: number }> }> = []
@@ -1320,9 +1369,7 @@ export default function App() {
             ? `'${res.album_name}' 앨범을 만들고 ${res.total_in_album.toLocaleString()}장을 저장했습니다.`
             : `'${res.album_name}' 앨범에 ${res.added_count.toLocaleString()}장을 누적 추가했습니다. (총 ${res.total_in_album.toLocaleString()}장)`,
       )
-      const alb = await api.listAlbums()
-      setAlbums(alb.albums)
-      loadMetaState()
+      await refreshAlbumsMeta()
     } catch (e) {
       const msg = e instanceof Error ? e.message : '앨범 저장 실패'
       setSaveAlbumError(msg)
@@ -1359,9 +1406,7 @@ export default function App() {
       notify(
         `'${res.album_name}'에 누적 추가 완료 (+${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장 · 누적 조건 ${res.total_rules ?? 1}개)`,
       )
-      const alb = await api.listAlbums()
-      setAlbums(alb.albums)
-      loadMetaState()
+      await refreshAlbumsMeta()
     } catch (e) {
       notify(e instanceof Error ? e.message : '앨범 누적 추가 실패')
     } finally {
@@ -1385,12 +1430,10 @@ export default function App() {
           ? `'${editingAlbumRule.albumName}' 중복 조건을 정리했습니다. (총 ${res.total_in_album.toLocaleString()}장)`
           : `'${editingAlbumRule.albumName}' 연동 조건을 수정했습니다. (+${res.added_count.toLocaleString()}장 / 총 ${res.total_in_album.toLocaleString()}장)`,
       )
-      const alb = await api.listAlbums()
-      setAlbums(alb.albums)
       if (tab === 'timeline' && filter.album_id === editingAlbumRule.albumId) {
         void loadMedia(true)
       }
-      loadMetaState()
+      await refreshAlbumsMeta()
     } catch (e) {
       const msg = e instanceof Error ? e.message : '연동 조건 수정 실패'
       setEditRuleError(msg)
@@ -1467,7 +1510,6 @@ export default function App() {
       )
       const res = await api.listAlbums()
       setAlbums(res.albums)
-      loadMetaState()
       const albName = res.albums.find((a) => a.id === albumId)?.name || '앨범'
       notify(
         mediaId == null
@@ -1488,7 +1530,6 @@ export default function App() {
       )
       const res = await api.listAlbums()
       setAlbums(res.albums)
-      loadMetaState()
       notify(
         next
           ? '이 사진을 대시보드·앨범 대표사진 후보에서 제외했습니다.'
@@ -3630,7 +3671,7 @@ export default function App() {
                                           .then(async () => {
                                             notify('이 앨범에서 사진을 뺐습니다. (원본 유지)')
                                             await loadMedia(true)
-                                            loadMetaState()
+                                            void refreshAlbumsMeta()
                                           })
                                           .catch((err) => notify(err.message))
                                       }}
@@ -4323,7 +4364,7 @@ export default function App() {
                                     destructive: true,
                                   })
                                   if (!ok) return
-                                  try { await api.unlinkAlbum(a.id, rule.id); void loadMetaState() }
+                                  try { await api.unlinkAlbum(a.id, rule.id); void refreshAlbumsMeta() }
                                   catch { notify('연동을 해제하지 못했습니다.') }
                                 }}>연동 해제</button>
                               </div>
@@ -4355,7 +4396,7 @@ export default function App() {
                             })
                             if (!ok) return
                             await api.deleteAlbum(a.id)
-                            loadMetaState()
+                            void refreshAlbumsMeta()
                           }}
                           aria-label={`${a.name} 삭제`}
                           title="앨범 삭제"
@@ -4430,7 +4471,7 @@ export default function App() {
                         <button
                           onClick={async () => {
                             await api.deleteSmartCategory(sc.id)
-                            loadMetaState()
+                            void refreshAlbumsMeta()
                           }}
                           className="p-1.5 rounded hover:bg-white/[0.08] text-[#636366] hover:text-[#FF453A] shrink-0"
                           title="스마트 카테고리 삭제"

@@ -1316,7 +1316,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             (
                 SELECT MAX(m3.captured_at)
                 FROM album_items ai3
-                JOIN media_items m3 ON m3.id=ai3.media_id
+                CROSS JOIN media_items m3 ON m3.id=ai3.media_id
                 WHERE ai3.album_id=a.id AND m3.is_missing=0 AND m3.hidden=0
                   AND m3.index_stage='geocoded' AND m3.index_error IS NULL
                   AND m3.captured_at IS NOT NULL AND m3.date_source IS NOT 'mtime'
@@ -1326,7 +1326,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                 (
                     SELECT m2.id
                     FROM album_items ai2
-                    JOIN media_items m2 ON m2.id=ai2.media_id
+                    CROSS JOIN media_items m2 ON m2.id=ai2.media_id
                     WHERE ai2.album_id=a.id AND m2.is_missing=0 AND m2.hidden=0
                       AND COALESCE(m2.exclude_from_cover, 0)=0
                       AND m2.index_stage='geocoded' AND m2.index_error IS NULL
