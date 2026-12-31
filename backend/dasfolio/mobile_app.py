@@ -375,14 +375,6 @@ def conditions(filters, device):
         tags += " AND t.category!='folder' AND mt.source!='folder_rule'"
     if "people:read" not in device.scopes:
         tags += " AND t.category!='person'"
-    else:
-        # Strict v1.2.0 backward compatibility: exclude pet-derived 'person' tags from legacy mobile tag filters
-        tags += (
-            " AND NOT (t.category='person' AND EXISTS ("
-            "SELECT 1 FROM people p WHERE p.hidden=0 "
-            "AND p.name_norm=lower(trim(t.name)) "
-            "AND COALESCE(p.entity_type,'person')!='person'))"
-        )
     selected_tag_ids: list[int] = []
     if filters.tag_id is not None:
         selected_tag_ids.append(int(filters.tag_id))
@@ -872,7 +864,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
     def detail(
         media_id: int,
         response: Response,
-        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="person"),
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
         device=library,
     ):
         with state.db.read() as conn:
@@ -1571,7 +1563,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         category: str | None = None,
         q: str = "",
         limit: int = Query(300, ge=1, le=1000),
-        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="person"),
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
         device=library,
     ):
         clauses = [VISIBLE]
@@ -1794,7 +1786,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
 
     @app.get(BASE + "/people")
     def people(
-        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="person"),
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
         device=scoped("people:read"),
     ):
         return {"people": state.db.face_directory.people(mobile=True, entity_type=entity_type)}
@@ -1818,7 +1810,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         max_proposals: int = Query(100, ge=1, le=1000),
         offset: int = Query(0, ge=0),
         cached: bool = False,
-        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="person"),
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
         device=review,
     ):
         if cached:
@@ -1842,7 +1834,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
     @app.get(BASE + "/faces/review-queue")
     def queue(
         limit: int = Query(100, ge=1, le=300),
-        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="person"),
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
         device=review,
     ):
         allowed_ents = _mobile_entity_types(entity_type)
@@ -2100,8 +2092,8 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         ai = ai_worker.get_status() if ai_worker is not None else {}
         with state.db.read() as conn:
             st_rows = conn.execute("SELECT id, name, status FROM storages ORDER BY id").fetchall()
-            # Keep mobile v1.2.0 needs_review_count scoped to 'person' so it matches the default
-            # /faces/review-queue filter (avoiding phantom badges from opt-in pet reviews).
+            # Option A: v1.2.0 mobile default entity_type='all' includes both human and pet reviews,
+            # so needs_review_count matches /faces/review-queue 1:1 while exposing per-kind breakdown.
             rev_row = conn.execute(
                 f"""SELECT
                         SUM(CASE WHEN COALESCE(f.entity_type, 'person') = 'person' THEN 1 ELSE 0 END) AS human_rev,
@@ -2125,7 +2117,8 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 "state": ai.get("state", "idle"),
                 "stage_label": ai.get("stage_label", ""),
                 "percent": ai.get("percent", 0.0),
-                "needs_review_count": human_needs_review,
+                "needs_review_count": human_needs_review + pet_needs_review,
+                "human_needs_review_count": human_needs_review,
                 "pet_needs_review_count": pet_needs_review,
                 "scene_ready": bool((ai.get("readiness") or {}).get("scene", {}).get("ready")),
                 "face_ready": bool((ai.get("readiness") or {}).get("face", {}).get("ready")),

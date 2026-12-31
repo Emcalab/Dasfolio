@@ -40,7 +40,7 @@
 - **Browse & Search Even When Your DAS Is Disconnected**: Uses a **3-tier storage architecture** — lightweight SQLite (WAL + FTS5) index and thumbnails stay on your Mac for instant offline browsing, while originals, high-resolution caches, and rotating backups live on your DAS.
 - **Read-only originals by default** — Edits stay in the catalog. Owners with explicit permission can also save capture dates and place names to JPEGs after an automatic backup.
 - **Resumable Indexing & One-Click Safe Eject**: Pause and resume massive library scans at any time with live percentage progress. Clicking **Safe Eject** gracefully quiesces workers, checkpoints the SQLite DB, writes a rotating backup to the DAS, and automatically unmounts the volume via macOS `diskutil eject`.
-- **Three Optional On-Device Apple Silicon AI Engines**: Run high-precision **Face Re-ID (InsightFace on CoreML/ANE)**, **multilingual semantic scene search & auto-tagging (SigLIP 2 on Metal/MPS)**, and **GPS-less photo geolocation (GeoCLIP on Metal/MPS)** — 100% locally with zero cloud uploads.
+- **Four Optional On-Device Apple Silicon AI Engines**: Run high-precision **Face Re-ID (InsightFace on CoreML/ANE)**, **opt-in Pet (Cat/Dog) Individual Re-ID (Apple Vision + DINOv2)**, **multilingual semantic scene search & auto-tagging (SigLIP 2 on Metal/MPS)**, and **GPS-less photo geolocation (GeoCLIP on Metal/MPS)** — 100% locally with zero cloud uploads.
 
 ---
 
@@ -72,6 +72,10 @@ Purpose-built archival workflows rarely found in standard photo managers or NAS 
 7. **4-Way Album Sorting, Manual Best-Shot Cover, Regex Album Search & 100%–500% Lightbox**
    - Sort albums 4 ways (Name, Most Photos, Recently Updated, Newest Photo), rename inline, **pin/clear manual album cover (Dashboard Best Shot) or mark any photo `Exclude from Cover`**, and filter large album lists in a wide 2-column picker with live **Regex (`.*`) search**.
    - Inspect focus on high-res RAWs and photos with wheel/pinch/double-click/`Z` zoom and drag panning, jump across decades via the right-edge **Year/Month Timeline Scrubber**, and cull rapidly with keyboard shortcuts (`F`, `1–5`, `P`/`X`, `O` for Finder).
+8. **Opt-in Pet (Cat/Dog) Detection & Individual Re-ID (Apple Vision + DINOv2)**
+   - **Opt-in by default (OFF)**: independently enable `🐱 Cat` and/or `🐶 Dog` detection with configurable minimum confidence & bounding-box size filters to ignore distant stray/background animals.
+   - Combines native macOS **Apple Vision (ANE)** detection (plus macOS 14+ animal head landmarks) with **DINOv2-with-Registers (Apache 2.0)** head+body fused embeddings, strictly isolating humans (`512-d`), cats, and dogs (`384/768/1024-d`) across DB triggers, Re-ID, proposals, merges, and autocomplete.
+   - Backward-compatible with existing **v1.2.0 mobile clients** with zero client update required.
 
 ---
 
@@ -129,6 +133,11 @@ Detect storage locks, preview fallbacks, and stalled workers with exact feature/
 
 ![Dasfolio Self-Diagnostic and Recovery](docs/screenshots/showcase/card_09_self_diagnostic.jpg)
 
+### 11. Opt-in Pet (Cat/Dog) Detection & Individual Re-ID
+Independently opt into Cat and/or Dog recognition powered by native Apple Vision (ANE) and DINOv2 (Apache 2.0), with dedicated `All / People / 🐾 Pets` filtering and strict species isolation.
+
+![Dasfolio Opt-in Pet Recognition and Individual Re-ID](docs/screenshots/showcase/card_10_pet_reid.jpg)
+
 ---
 
 ## Key Features
@@ -141,6 +150,7 @@ Detect storage locks, preview fallbacks, and stalled workers with exact feature/
 | **Albums & Smart Categories** | Create/append static albums from any filter or selection · Safe 3-way removal without touching originals · Dynamic Smart Categories with readable condition chips |
 | **Folder Auto-Tag Rules** | Automatic tag inheritance from ancestor folder keywords with full macOS APFS NFD/NFC Unicode normalization |
 | **Local Face Re-ID (CoreML/ANE)** | Background Re-ID with progress · **Group (Multi-Person) Mode** · Photo-count / Name sort · **Action History & One-Click Undo** |
+| **Opt-in Pet Re-ID (Vision + DINOv2)** | Default OFF opt-in (`🐱 Cat` / `🐶 Dog` selection) · Distant stray/background filter · Native Apple Vision (ANE) + DINOv2 Re-ID · Strict species DB/embedding isolation · v1.2.0 mobile compatible |
 | **Expiring Public Share (BYOC)** | Zero-port Cloudflare private R2 + SQLite DO expiring web links · Original quality & EXIF preserved · PIN protection · 15-min Cron GC & instant revoke |
 | **Self-Diagnostic & Recovery** | Real-time storage lock, preview fallback, DB & worker diagnostics · Feature/file alert with user-confirmed zero-downtime recovery & optional auto-heal |
 | **[Mobile app](docs/MOBILE_CLIENT.md)** | Browse your Mac library on iOS ([App Store](https://apps.apple.com/app/dasfolio/id6852638968)) and Android ([ONE store](https://m.onestore.co.kr/v2/ko-kr/app/0001016430) · [APK](https://github.com/Emcalab/Dasfolio/releases/latest)) over private Tailscale HTTPS (`tailscale serve` + Node Sharing for family/friends — [Setup & Family Invite Guide (KO)](docs/MOBILE_SETUP_GUIDE.md) · [Architecture](docs/MOBILE_CLIENT.md)). |

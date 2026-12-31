@@ -322,6 +322,7 @@ export interface MobileStatusPayload {
     stage_label: string
     percent: number
     needs_review_count: number
+    human_needs_review_count?: number
     pet_needs_review_count?: number
     scene_ready: boolean
     face_ready: boolean

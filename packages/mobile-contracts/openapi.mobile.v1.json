@@ -1196,7 +1196,7 @@
                 "all"
               ],
               "type": "string",
-              "default": "person",
+              "default": "all",
               "title": "Entity Type"
             }
           },
@@ -2784,7 +2784,7 @@
                 "all"
               ],
               "type": "string",
-              "default": "person",
+              "default": "all",
               "title": "Entity Type"
             }
           },
@@ -3632,7 +3632,7 @@
                 "all"
               ],
               "type": "string",
-              "default": "person",
+              "default": "all",
               "title": "Entity Type"
             }
           },
@@ -3853,7 +3853,7 @@
                 "all"
               ],
               "type": "string",
-              "default": "person",
+              "default": "all",
               "title": "Entity Type"
             }
           },
@@ -3936,7 +3936,7 @@
                 "all"
               ],
               "type": "string",
-              "default": "person",
+              "default": "all",
               "title": "Entity Type"
             }
           },

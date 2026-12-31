@@ -508,39 +508,44 @@ def test_desktop_and_mobile_pet_apis_and_model_switch_isolation(tmp_path: Path, 
             token = polled.json()["token"]
             hdrs = {"Authorization": f"Bearer {token}"}
 
-            # Default v1.2 people -> only '철수', NOT '나비'
+            # Option A: Default v1.2.0 mobile returns BOTH humans and pets seamlessly without app update,
+            # while explicit ?entity_type=person|pet isolates cleanly for v1.3+ tabs!
             m_people_default = mclient.get("/api/mobile/v1/people", headers=hdrs).json()["people"]
-            assert [p["name"] for p in m_people_default] == ["철수"]
-            # Opt-in entity_type=all -> includes both
-            m_people_all = mclient.get("/api/mobile/v1/people?entity_type=all", headers=hdrs).json()["people"]
-            assert {p["name"] for p in m_people_all} == {"철수", "나비"}
-            # Default v1.2 media detail -> only human face box
+            assert {p["name"] for p in m_people_default} == {"철수", "나비"}
+            m_people_person = mclient.get("/api/mobile/v1/people?entity_type=person", headers=hdrs).json()["people"]
+            assert [p["name"] for p in m_people_person] == ["철수"]
+            m_people_pet = mclient.get("/api/mobile/v1/people?entity_type=pet", headers=hdrs).json()["people"]
+            assert [p["name"] for p in m_people_pet] == ["나비"]
+
+            # Default v1.2.0 media detail -> includes both human & pet face boxes; explicit person filters to human
             m_detail_default = mclient.get(f"/api/mobile/v1/media/{mid}", headers=hdrs).json()["faces"]
-            assert [f["id"] for f in m_detail_default] == [f_human]
-            # Opt-in entity_type=all -> includes pets too
-            m_detail_all = mclient.get(f"/api/mobile/v1/media/{mid}?entity_type=all", headers=hdrs).json()["faces"]
-            assert {f["id"] for f in m_detail_all} == {f_human, f_cat, f_dog}
-            # v1.2.0 /tags & /media/{id}.tags strictly exclude pet person-tags by default (and include on entity_type=all)
+            assert {f["id"] for f in m_detail_default} == {f_human, f_cat, f_dog}
+            m_detail_person = mclient.get(f"/api/mobile/v1/media/{mid}?entity_type=person", headers=hdrs).json()["faces"]
+            assert [f["id"] for f in m_detail_person] == [f_human]
+
+            # Default v1.2.0 /tags & /media/{id}.tags include pet tags; explicit ?entity_type=person excludes them
             m_tags_default = [t["name"] for t in mclient.get("/api/mobile/v1/tags", headers=hdrs).json()["tags"]]
-            assert "철수" in m_tags_default
-            assert "나비" not in m_tags_default
-            m_tags_all = [t["name"] for t in mclient.get("/api/mobile/v1/tags?entity_type=all", headers=hdrs).json()["tags"]]
-            assert "철수" in m_tags_all and "나비" in m_tags_all
+            assert "철수" in m_tags_default and "나비" in m_tags_default
+            m_tags_person = [t["name"] for t in mclient.get("/api/mobile/v1/tags?entity_type=person", headers=hdrs).json()["tags"]]
+            assert "철수" in m_tags_person and "나비" not in m_tags_person
             m_detail_tags_default = [t["name"] for t in mclient.get(f"/api/mobile/v1/media/{mid}", headers=hdrs).json()["tags"]]
-            assert "철수" in m_detail_tags_default
-            assert "나비" not in m_detail_tags_default
-            m_detail_tags_all = [t["name"] for t in mclient.get(f"/api/mobile/v1/media/{mid}?entity_type=all", headers=hdrs).json()["tags"]]
-            assert "철수" in m_detail_tags_all and "나비" in m_detail_tags_all
-            # v1.2.0 /status needs_review_count stays human-only (no phantom badge from pet needs_review)
+            assert "철수" in m_detail_tags_default and "나비" in m_detail_tags_default
+            m_detail_tags_person = [t["name"] for t in mclient.get(f"/api/mobile/v1/media/{mid}?entity_type=person", headers=hdrs).json()["tags"]]
+            assert "철수" in m_detail_tags_person and "나비" not in m_detail_tags_person
+
+            # Option A: /status needs_review_count matches default /faces/review-queue 1:1 (human + pet),
+            # with explicit breakdown fields and ?entity_type=person|pet filtering
             with state.db.write() as conn:
                 conn.execute(
                     "UPDATE face_detections SET person_id = ?, match_state = 'needs_review' WHERE id = ?",
                     (cat_pid, f_cat_ignored),
                 )
             m_status = mclient.get("/api/mobile/v1/status", headers=hdrs).json()
-            assert m_status["ai"]["needs_review_count"] == 0
+            assert m_status["ai"]["needs_review_count"] == 1
+            assert m_status["ai"]["human_needs_review_count"] == 0
             assert m_status["ai"]["pet_needs_review_count"] == 1
-            assert mclient.get("/api/mobile/v1/faces/review-queue", headers=hdrs).json()["items"] == []
+            assert len(mclient.get("/api/mobile/v1/faces/review-queue", headers=hdrs).json()["items"]) == 1
+            assert mclient.get("/api/mobile/v1/faces/review-queue?entity_type=person", headers=hdrs).json()["items"] == []
             assert len(mclient.get("/api/mobile/v1/faces/review-queue?entity_type=pet", headers=hdrs).json()["items"]) == 1
 
 
