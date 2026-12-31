@@ -1145,6 +1145,17 @@ describe('App Sidebar Actions', () => {
     expect(await screen.findByText('앨범: 여름 여행')).toBeInTheDocument()
     await waitFor(() => expect(fwdBtn).toBeDisabled())
 
+    // Cmd+ArrowLeft inside an editable input must NOT hijack line-start cursor movement
+    const searchInput = screen.getByPlaceholderText(/검색 \(#태그/)
+    fireEvent.keyDown(searchInput, { key: 'ArrowLeft', metaKey: true })
+    expect(screen.getByText('앨범: 여름 여행')).toBeInTheDocument()
+
+    // Cmd+ArrowLeft outside inputs navigates back, Cmd+ArrowRight navigates forward
+    fireEvent.keyDown(window, { key: 'ArrowLeft', metaKey: true })
+    expect(await screen.findByText('여름 여행')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'ArrowRight', metaKey: true })
+    expect(await screen.findByText('앨범: 여름 여행')).toBeInTheDocument()
+
     // Rapid double Cmd+[ -> both steps invoke window.history.back() in lockstep
     historyBackSpy.mockClear()
     fireEvent.keyDown(window, { key: '[', code: 'BracketLeft', metaKey: true })
