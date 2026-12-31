@@ -85,20 +85,18 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     if (!isLocalClient) return
     setLoading(true)
     try {
-      const data = await api.getMobileAdminStatus()
+      const [data, stList] = await Promise.all([
+        api.getMobileAdminStatus(),
+        typeof api.listStorages === 'function'
+          ? api.listStorages().catch(() => ({ storages: [] as StorageItem[] }))
+          : Promise.resolve({ storages: [] as StorageItem[] }),
+      ])
       setStatus(data)
-      if (typeof api.listStorages === 'function') {
-        try {
-          const stList = await api.listStorages()
-          const list = stList?.storages || []
-          setStorages(list)
-          if (!roleStorageId && list.length) {
-            setRoleStorageId(String(list[0].id))
-          }
-        } catch {
-          // ignore storage list fetch error in mobile connect panel
-        }
-      }
+      const list = stList?.storages || []
+      setStorages(list)
+      setRoleStorageId((prev) =>
+        list.some((s) => String(s.id) === prev) ? prev : list[0] ? String(list[0].id) : '',
+      )
       setLoadError(null)
       if (syncInputs) {
         setPortInput(String(data.mobile_port || 8766))
@@ -204,6 +202,12 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     }
   }
 
+  const selectedRoleStorageId = storages.some((s) => String(s.id) === roleStorageId)
+    ? roleStorageId
+    : storages[0]
+      ? String(storages[0].id)
+      : ''
+
   async function handleCreateRole() {
     const cleanName = roleName.trim()
     if (!cleanName) {
@@ -211,7 +215,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
       return
     }
     const cleanSubdir = roleSubdir.trim() || `MobileBackup/${cleanName}`
-    if (roleAllowBackup && !roleStorageId) {
+    if (roleAllowBackup && !selectedRoleStorageId) {
       onNotify('백업 대상 DAS 저장소를 선택해 주세요.')
       return
     }
@@ -221,7 +225,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         name: cleanName,
         base_preset: roleBasePreset,
         allow_backup: roleAllowBackup,
-        backup_storage_id: roleAllowBackup ? Number(roleStorageId) : null,
+        backup_storage_id: roleAllowBackup ? Number(selectedRoleStorageId) : null,
         backup_target_subdir: roleAllowBackup ? cleanSubdir : null,
       })
       setRoleName('')
@@ -643,7 +647,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         {roleAllowBackup && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             <select
-              value={roleStorageId}
+              value={selectedRoleStorageId}
               onChange={(e) => setRoleStorageId(e.target.value)}
               className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
             >
@@ -667,7 +671,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         <div>
           <button
             type="button"
-            disabled={savingRole || !roleName.trim()}
+            disabled={savingRole || !roleName.trim() || (roleAllowBackup && !selectedRoleStorageId)}
             onClick={handleCreateRole}
             className="px-3 py-1.5 rounded-lg bg-[#30D158]/20 hover:bg-[#30D158]/30 border border-[#30D158]/40 disabled:opacity-40 text-[#30D158] font-medium transition"
           >

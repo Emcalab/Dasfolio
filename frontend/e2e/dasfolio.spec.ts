@@ -83,6 +83,15 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
       timeout: 5_000,
     })
 
+    // TC-3c: Lossless original rotation in DetailModal (button CW 90° + Shift+R CCW 90° restore)
+    await expect(page.getByText('640 × 480')).toBeVisible({ timeout: 5_000 })
+    const cwBtn = page.getByRole('button', { name: '오른쪽 90도 회전' })
+    await expect(cwBtn).toBeVisible()
+    await cwBtn.click()
+    await expect(page.getByText('480 × 640')).toBeVisible({ timeout: 10_000 })
+    await page.keyboard.press('Shift+R')
+    await expect(page.getByText('640 × 480')).toBeVisible({ timeout: 10_000 })
+
     // Press Z to zoom in, then Escape to close DetailModal
     await page.keyboard.press('z')
     await page.keyboard.press('Escape')
@@ -104,16 +113,9 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     await page.getByRole('button', { name: '히트맵', exact: true }).click()
     await expect(page.getByRole('button', { name: '히트맵', exact: true })).toHaveAttribute('aria-pressed', 'true')
 
-    // TC-6: FooterStatusBar Safe Eject pause-only does NOT falsely claim volume ejected
-    await page.getByTitle('작업 중지 및 외장 DAS 디스크 자동 추출').click()
-    await page.getByText('안전 일시정지만 수행 (마운트 유지)').click()
-    await expect(page.getByText('안전 일시정지 완료 — Finder에서 추출하세요')).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText('이제 DAS를 분리해도 됩니다')).not.toBeVisible()
-    await page.getByRole('button', { name: '확인', exact: true }).click()
-
-    // TC-7: Settings tab -> owner_token without password guard & ConfirmDialog storage unregister
+    // TC-6: Settings tab -> owner_token guard, Custom Personal Backup Role CRUD + Invite Dropdown Binding
     await page.getByRole('button', { name: '설정', exact: true }).click()
-    await expect(page.getByRole('main').getByText('E2E Test DAS')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('main').getByText('E2E Test DAS', { exact: true })).toBeVisible({ timeout: 10_000 })
 
     // Verify backend rejects owner_token enable without password
     const badAuthRes = await page.request.patch('/api/settings/bootstrap', {
@@ -121,13 +123,43 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     })
     expect(badAuthRes.status()).toBe(400)
 
+    // TC-6b: Admin Custom Personal Backup Role CRUD + Invite Dropdown Binding E2E
+    const roleNameInput = page.getByPlaceholder('권한 이름 (예: 엄마, 아내, 동생)')
+    await expect(roleNameInput).toBeVisible({ timeout: 10_000 })
+    await roleNameInput.fill('E2E 아내 보관함')
+    const addRoleBtn = page.getByRole('button', { name: '+ 커스텀 권한 추가' })
+    await expect(addRoleBtn).toBeEnabled({ timeout: 10_000 })
+    await addRoleBtn.click()
+    await expect(page.getByText('E2E 아내 보관함').first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText('MobileBackup/E2E 아내 보관함').first()).toBeVisible()
+
+    // Verify new custom role appears in the invite preset select dropdown
+    const inviteRoleOption = page.locator('select option', { hasText: '[독립 보관함] E2E 아내 보관함' })
+    await expect(inviteRoleOption).toHaveCount(1)
+
+    // Delete custom role cleanly via ConfirmDialog
+    const roleCard = page.locator('div', { hasText: 'MobileBackup/E2E 아내 보관함' }).filter({
+      has: page.getByRole('button', { name: '삭제' }),
+    }).first()
+    await roleCard.getByRole('button', { name: '삭제' }).click()
+    await expect(page.getByRole('dialog')).toBeVisible()
+    await page.getByRole('dialog').getByRole('button', { name: '삭제', exact: true }).click()
+    await expect(page.getByText('MobileBackup/E2E 아내 보관함')).not.toBeVisible({ timeout: 10_000 })
+
+    // TC-7: FooterStatusBar Safe Eject pause-only does NOT falsely claim volume ejected
+    await page.getByTitle('작업 중지 및 외장 DAS 디스크 자동 추출').click()
+    await page.getByText('안전 일시정지만 수행 (마운트 유지)').click()
+    await expect(page.getByText('안전 일시정지 완료 — Finder에서 추출하세요')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText('이제 DAS를 분리해도 됩니다')).not.toBeVisible()
+    await page.getByRole('button', { name: '확인', exact: true }).click()
+
     // Unregister storage via in-app ConfirmDialog (window.confirm is stubbed to false!)
     await page.getByRole('button', { name: 'E2E Test DAS 등록 해제' }).click()
     await expect(page.getByRole('dialog')).toBeVisible()
     await expect(page.getByText('저장소 등록 해제')).toBeVisible()
     await page.getByRole('button', { name: '등록 해제', exact: true }).click()
 
-    await expect(page.getByRole('main').getByText('E2E Test DAS')).not.toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('main').getByText('E2E Test DAS', { exact: true })).not.toBeVisible({ timeout: 10_000 })
 
     expect(consoleErrors, `Console errors: ${consoleErrors.join('\n')}`).toEqual([])
     expect(serverErrors, `HTTP 5xx errors: ${serverErrors.join('\n')}`).toEqual([])

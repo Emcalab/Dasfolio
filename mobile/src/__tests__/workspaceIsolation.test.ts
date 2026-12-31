@@ -83,3 +83,16 @@ test('formatPersonalWorkspaceLabel formats named personal tabs cleanly', () => {
   assert.equal(formatPersonalWorkspaceLabel('general', '동생'), '내 보관함 (동생)')
   assert.equal(formatPersonalWorkspaceLabel('albums', ''), '내 앨범')
 })
+
+test('workspace query + rotation cache-busting ?v= / &v= never produces double question marks', () => {
+  const sharedPath = withWorkspaceQuery('/api/mobile/v1/media/42/preview', 'shared')
+  const personalPath = withWorkspaceQuery('/api/mobile/v1/media/42/preview', 'personal')
+  const appendVer = (p: string, v: string) => `${p}${p.includes('?') ? '&' : '?'}v=${encodeURIComponent(v)}`
+
+  assert.equal(appendVer(sharedPath, '2026-12-31T01:00:00Z'), '/api/mobile/v1/media/42/preview?v=2026-12-31T01%3A00%3A00Z')
+  assert.equal(
+    appendVer(personalPath, '2026-12-31T01:00:00Z'),
+    '/api/mobile/v1/media/42/preview?workspace=personal&v=2026-12-31T01%3A00%3A00Z',
+  )
+  assert.equal((appendVer(personalPath, '2026-12-31T01:00:00Z').match(/\?/g) || []).length, 1)
+})
