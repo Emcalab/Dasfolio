@@ -788,7 +788,13 @@ export const api = {
     }),
   updateMobileDevice: (
     device_id: string,
-    payload: { preset?: MobilePreset; role_id?: string | null; scopes?: string[] },
+    payload: {
+      preset?: MobilePreset
+      role_id?: string | null
+      scopes?: string[]
+      toggle_scope?: 'original:read' | 'metadata:write'
+      toggle_enabled?: boolean
+    },
   ) =>
     apiFetch<{ ok: boolean }>(`/api/mobile-admin/devices/${device_id}`, {
       method: 'PATCH',

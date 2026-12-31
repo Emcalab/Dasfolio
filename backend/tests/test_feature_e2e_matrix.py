@@ -465,5 +465,122 @@ def test_full_multi_account_folder_isolation_and_rotation_e2e(
         ):
             rr = mobile.post(url, headers=hdrs, json={"degrees": 90})
             assert rr.status_code == 403, f"Expected 403 for {label}, got {rr.status_code}: {rr.text}"
+
+        # ------------------------------------------------------------------
+        # 8. Desktop Admin Status: Per-Device Backup Summary & Owner Scope Toggle
+        # ------------------------------------------------------------------
+        st_payload = desktop.get("/api/mobile-admin/status").json()
+        devs_by_name = {d["display_name"]: d for d in st_payload["devices"] if not d.get("revoked_at")}
+
+        # Owner with upload sees shared backup folder, counts, and available base storages
+        own_rot_dev = devs_by_name["OwnerPhoneRot"]
+        own_sum = own_rot_dev["backup_summary"]
+        assert own_sum["mode"] == "owner_shared"
+        assert own_sum["configured"] is True
+        assert own_sum["destination_status"] == "active"
+        assert own_sum["storage_id"] == sid
+        assert own_sum["storage_name"] == "FamilyDAS"
+        assert own_sum["target_subdir"] == "MobileBackup/2026_SelectedTrip"
+        assert own_sum["device_uploaded_count"] == 1
+        assert own_sum["folder_uploaded_count"] == 1
+        assert own_sum["last_backup_at"]
+        assert own_sum["stats_unavailable"] is False
+        assert any(
+            s["storage_id"] == sid and s["base_rel_path"] == "MobileBackup"
+            for s in own_sum["available_base_storages"]
+        )
+
+        # Owner without uploads sees configured=False + available_base_storages
+        own_plain_dev = devs_by_name["OwnerPhonePlain"]
+        assert own_plain_dev["backup_summary"]["mode"] == "owner_shared"
+        assert own_plain_dev["backup_summary"]["configured"] is False
+        assert own_plain_dev["backup_summary"]["destination_status"] == "unconfigured"
+        assert own_plain_dev["backup_summary"]["device_uploaded_count"] == 0
+        assert len(own_plain_dev["backup_summary"]["available_base_storages"]) == 1
+
+        # Custom isolated role device sees isolated_role summary & personal workspace count
+        wife_dev = devs_by_name["WifePhone"]
+        wife_sum = wife_dev["backup_summary"]
+        assert wife_sum["mode"] == "isolated_role"
+        assert wife_sum["configured"] is True
+        assert wife_sum["destination_status"] == "active"
+        assert wife_sum["storage_id"] == sid
+        assert wife_sum["storage_name"] == "FamilyDAS"
+        assert wife_sum["target_subdir"] == "MobileBackup/Wife"
+        assert wife_sum["device_uploaded_count"] == 1
+        assert wife_sum["folder_uploaded_count"] == 1
+        assert wife_sum["last_backup_at"]
+        assert wife_sum["stats_unavailable"] is False
+
+        # General friend has backup disabled
+        friend_dev = devs_by_name["GuestFriend"]
+        assert friend_dev["backup_summary"]["mode"] == "disabled"
+        assert friend_dev["backup_summary"]["configured"] is False
+
+        # Atomic single-scope toggle for plain owner device persists cleanly without resending preset
+        patch_res = desktop.patch(
+            f"/api/mobile-admin/devices/{own_plain_dev['id']}",
+            json={"toggle_scope": "metadata:write", "toggle_enabled": True},
+        )
+        assert patch_res.status_code == 200, patch_res.text
+        assert "metadata:write" in patch_res.json()["scopes"]
+        # Now Owner Plain CAN rotate!
+        r_plain_rot = mobile.post(
+            f"{api}/media/{owner_media_id}/rotate",
+            headers=h_owner_plain,
+            json={"degrees": 90},
+        )
+        assert r_plain_rot.status_code == 200, r_plain_rot.text
+        # Restore back to original orientation & strip metadata:write atomically
+        r_plain_restore = mobile.post(
+            f"{api}/media/{owner_media_id}/rotate",
+            headers=h_owner_plain,
+            json={"degrees": -90},
+        )
+        assert r_plain_restore.status_code == 200
+        strip_res = desktop.patch(
+            f"/api/mobile-admin/devices/{own_plain_dev['id']}",
+            json={"toggle_scope": "metadata:write", "toggle_enabled": False},
+        )
+        assert strip_res.status_code == 200
+        assert "metadata:write" not in strip_res.json()["scopes"]
+
+        # Stale toggle against custom-role or downgraded device MUST return 409 and NOT escalate!
+        for non_owner in (wife_dev, friend_dev):
+            stale_res = desktop.patch(
+                f"/api/mobile-admin/devices/{non_owner['id']}",
+                json={"toggle_scope": "metadata:write", "toggle_enabled": True},
+            )
+            assert stale_res.status_code == 409, stale_res.text
+
+        # Historical owner destination reports base_changed when storage backup base changes
+        # (including when base moves up a level leaving a 2-level nested folder disallowed by 1-level rule)
+        with state.db.write() as conn:
+            conn.execute(
+                "UPDATE backup_uploads SET target_subdir = 'Photos/Family/Trip' WHERE device_id = ?",
+                (own_rot_dev["id"],),
+            )
+            conn.execute("UPDATE storages SET mobile_backup_base_rel_path = 'Photos' WHERE id = ?", (sid,))
+        nested_st = desktop.get("/api/mobile-admin/status").json()
+        nested_own = next(d for d in nested_st["devices"] if d["display_name"] == "OwnerPhoneRot")
+        assert nested_own["backup_summary"]["destination_status"] == "base_changed"
+        assert nested_own["backup_summary"]["configured"] is False
+        assert nested_own["backup_summary"]["target_subdir"] == "Photos/Family/Trip"
+
+        # Workspace DB read failure reports stats_unavailable=True instead of misleading 0
+        bad_role_id = "bad-role-corrupt"
+        bad_dir = state.workspace_manager._workspaces_root / bad_role_id
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        (bad_dir / "dasfolio.db").write_bytes(b"not-a-valid-sqlite-database")
+        bad_stats = state.workspace_manager.peek_workspace_backup_stats(bad_role_id)
+        assert bad_stats["stats_unavailable"] is True
+
+        # Isolated role reports storage_removed when its backing storage is unregistered
+        with state.db.write() as conn:
+            conn.execute("DELETE FROM storages WHERE id = ?", (sid,))
+        removed_st = desktop.get("/api/mobile-admin/status").json()
+        removed_wife = next(d for d in removed_st["devices"] if d["display_name"] == "WifePhone")
+        assert removed_wife["backup_summary"]["destination_status"] == "storage_removed"
+        assert removed_wife["backup_summary"]["configured"] is False
     finally:
         state.workspace_manager.stop_all(timeout=4.0)

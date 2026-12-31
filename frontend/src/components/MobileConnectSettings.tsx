@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import {
+  ArrowUpRight,
   Check,
   Copy,
+  FolderOpen,
   KeyRound,
   Lock,
   QrCode,
@@ -15,7 +17,16 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api'
-import type { MobileAdminStatus, MobileCustomRole, MobilePairingCreated, MobilePreset, StorageItem } from '../types'
+import type {
+  MobileAdminStatus,
+  MobileCustomRole,
+  MobileDeviceBackupSummary,
+  MobileDeviceItem,
+  MobilePairingCreated,
+  MobilePreset,
+  StorageItem,
+} from '../types'
+import type { SettingsSectionId } from '../utils/settingsTree'
 import { useConfirmDialog } from './ConfirmDialog'
 
 interface Props {
@@ -23,6 +34,7 @@ interface Props {
   storagesProp?: StorageItem[]
   onNotify: (msg: string) => void
   onReloadSettings: () => void
+  onNavigateSection?: (section: SettingsSectionId) => void
 }
 
 const PRESET_LABEL: Record<MobilePreset, string> = {
@@ -31,7 +43,23 @@ const PRESET_LABEL: Record<MobilePreset, string> = {
   friend_readonly: '지인 (열람 전용)',
 }
 
-export function MobileConnectSettings({ isLocalClient, storagesProp, onNotify, onReloadSettings }: Props) {
+const SCOPE_BADGES: Array<{ scope: string; label: string }> = [
+  { scope: 'library:read', label: '공유 열람' },
+  { scope: 'curate:write', label: '앨범·선별 편집' },
+  { scope: 'people:review', label: '인물 검토' },
+  { scope: 'search:folders', label: '폴더 탐색' },
+  { scope: 'upload:append', label: '사진 백업' },
+  { scope: 'original:read', label: '원본 다운로드' },
+  { scope: 'metadata:write', label: '원본 회전·수정' },
+]
+
+export function MobileConnectSettings({
+  isLocalClient,
+  storagesProp,
+  onNotify,
+  onReloadSettings,
+  onNavigateSection,
+}: Props) {
   const [status, setStatus] = useState<MobileAdminStatus | null>(null)
   const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
   const [loading, setLoading] = useState(false)
@@ -398,6 +426,96 @@ export function MobileConnectSettings({ isLocalClient, storagesProp, onNotify, o
       onNotify(e instanceof Error ? e.message : '권한 변경 실패')
     } finally {
       setAssigningRoleId(null)
+    }
+  }
+
+  async function handleToggleOwnerScope(
+    dev: MobileDeviceItem,
+    scope: 'original:read' | 'metadata:write',
+  ) {
+    if (assigningRoleId !== null || dev.preset !== 'owner' || dev.role_id) return
+    const hasScope = dev.scopes.includes(scope)
+    const label = scope === 'original:read' ? '원본 다운로드' : '원본 회전 · 촬영일/장소 수정'
+    setAssigningRoleId(dev.id)
+    try {
+      await api.updateMobileDevice(dev.id, {
+        toggle_scope: scope,
+        toggle_enabled: !hasScope,
+      })
+      onNotify(`'${dev.display_name}'의 '${label}' 권한을 ${hasScope ? '해제' : '허용'}했습니다.`)
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '기기 세부 권한 변경 실패')
+      await loadStatus()
+    } finally {
+      setAssigningRoleId(null)
+    }
+  }
+
+  function resolveDeviceBackupSummary(dev: MobileDeviceItem): MobileDeviceBackupSummary {
+    if (dev.backup_summary) return dev.backup_summary
+    const fallbackBases = storages
+      .filter((s) => Boolean(s.mobile_backup_base_rel_path))
+      .map((s) => ({
+        storage_id: s.id,
+        storage_name: s.name,
+        base_rel_path: s.mobile_backup_base_rel_path as string,
+        status: s.status,
+      }))
+    if (dev.role_id) {
+      const role = status?.custom_roles?.find((r) => r.id === dev.role_id)
+      const allowBackup = dev.role_allow_backup ?? Boolean(role?.allow_backup)
+      if (allowBackup) {
+        const sid = dev.role_backup_storage_id ?? role?.backup_storage_id ?? null
+        const subdir = dev.role_backup_subdir ?? role?.backup_target_subdir ?? null
+        const stName = storages.find((s) => s.id === sid)?.name ?? null
+        return {
+          mode: 'isolated_role',
+          configured: Boolean(sid !== null && subdir),
+          storage_id: sid,
+          storage_name: stName,
+          target_subdir: subdir,
+          device_uploaded_count: 0,
+          folder_uploaded_count: 0,
+          last_backup_at: null,
+          available_base_storages: [],
+        }
+      }
+      return {
+        mode: 'disabled',
+        configured: false,
+        storage_id: null,
+        storage_name: null,
+        target_subdir: null,
+        device_uploaded_count: 0,
+        folder_uploaded_count: 0,
+        last_backup_at: null,
+        available_base_storages: [],
+      }
+    }
+    if (dev.preset === 'owner') {
+      return {
+        mode: 'owner_shared',
+        configured: false,
+        storage_id: null,
+        storage_name: null,
+        target_subdir: null,
+        device_uploaded_count: 0,
+        folder_uploaded_count: 0,
+        last_backup_at: null,
+        available_base_storages: fallbackBases,
+      }
+    }
+    return {
+      mode: 'disabled',
+      configured: false,
+      storage_id: null,
+      storage_name: null,
+      target_subdir: null,
+      device_uploaded_count: 0,
+      folder_uploaded_count: 0,
+      last_backup_at: null,
+      available_base_storages: [],
     }
   }
 
@@ -946,48 +1064,252 @@ export function MobileConnectSettings({ isLocalClient, storagesProp, onNotify, o
             아직 승인된 모바일 기기가 없습니다.
           </div>
         ) : (
-          <div className="space-y-2">
-            {activeDevices.map((dev) => (
-              <div
-                key={dev.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#111113]/80 px-3 py-2.5"
-              >
-                <div className="space-y-0.5 min-w-0">
-                  <div className="font-medium text-[#F5F5F7] truncate">
-                    {dev.display_name}{' '}
-                    <span className="text-[11px] text-[#8E8E93] font-normal">({dev.platform})</span>
+          <div className="space-y-2.5">
+            {activeDevices.map((dev) => {
+              const bsum = resolveDeviceBackupSummary(dev)
+              const isOwnerDevice = dev.preset === 'owner' && !dev.role_id
+              const capabilityLabels = SCOPE_BADGES.filter((b) => dev.scopes.includes(b.scope))
+              return (
+                <div
+                  key={dev.id}
+                  className="rounded-lg border border-white/[0.08] bg-[#111113]/80 overflow-hidden"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 font-medium text-[#F5F5F7]">
+                        <span className="truncate">{dev.display_name}</span>
+                        <span className="text-[11px] text-[#8E8E93] font-normal">
+                          ({dev.platform}
+                          {dev.app_version ? ` · v${dev.app_version}` : ''})
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#636366] tabular-nums">
+                        마지막 접속: {dev.last_seen_at ? new Date(dev.last_seen_at).toLocaleString('ko-KR') : '-'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        aria-label={`${dev.display_name} 권한 선택`}
+                        value={dev.role_id ? `role:${dev.role_id}` : dev.preset}
+                        disabled={assigningRoleId !== null}
+                        onChange={(e) => void handlePresetChange(dev.id, e.target.value)}
+                        className="rounded-md bg-[#1C1C1E] border border-white/[0.09] px-2 py-1 text-[11px] text-[#F5F5F7] disabled:opacity-45"
+                      >
+                        <option value="owner">소유자</option>
+                        <option value="friend_curate">지인 (편집)</option>
+                        <option value="friend_readonly">지인 (열람)</option>
+                        {(status?.custom_roles || []).map((role) => (
+                          <option key={role.id} value={`role:${role.id}`}>
+                            [독립] {role.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleRevoke(dev.id, dev.display_name)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-500/15 hover:bg-red-500/25 text-red-300 text-[11px] transition"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        연결 해제
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-[11px] text-[#636366] tabular-nums">
-                    마지막 접속: {dev.last_seen_at ? new Date(dev.last_seen_at).toLocaleString('ko-KR') : '-'}
+
+                  {/* Per-device mobile settings & backup summary */}
+                  <div className="border-t border-white/[0.06] bg-[#16161A]/85 px-3 py-2.5 space-y-2 text-[11px]">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <FolderOpen className="w-3.5 h-3.5 text-[#64D2FF] shrink-0" />
+                          <span className="text-[#98989D]">모바일 백업:</span>
+                          {bsum.mode === 'owner_shared' && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#0A84FF]/15 border border-[#0A84FF]/30 text-[10px] text-[#64D2FF]">
+                              공유 라이브러리 통합
+                            </span>
+                          )}
+                          {bsum.mode === 'isolated_role' && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#30D158]/15 border border-[#30D158]/30 text-[10px] text-[#30D158]">
+                              독립 보관함 · 완전 격리
+                            </span>
+                          )}
+                          {bsum.mode === 'disabled' && (
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[#8E8E93]">
+                              백업 비활성화 (공유 전용)
+                            </span>
+                          )}
+                        </div>
+
+                        {bsum.mode === 'owner_shared' && bsum.target_subdir && (
+                          <div className="pl-5 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[#E5E5EA] break-all">
+                                {bsum.storage_name ? `${bsum.storage_name} / ` : ''}
+                                {bsum.target_subdir}
+                              </span>
+                              {bsum.destination_status === 'base_changed' && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#FF9F0A]/15 border border-[#FF9F0A]/30 text-[10px] text-[#FFD60A]">
+                                  이전 백업 기록 · 기준 폴더 변경됨
+                                </span>
+                              )}
+                              {bsum.destination_status === 'offline' && (
+                                <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[10px] text-[#AEAEB2]">
+                                  저장소 오프라인
+                                </span>
+                              )}
+                              {bsum.destination_status === 'storage_removed' && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-500/15 text-[10px] text-red-300">
+                                  저장소 등록 해제됨
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[#8E8E93] tabular-nums">
+                              이 기기 {bsum.device_uploaded_count.toLocaleString()}건
+                              {bsum.folder_uploaded_count > bsum.device_uploaded_count
+                                ? ` · 폴더 누적 ${bsum.folder_uploaded_count.toLocaleString()}건`
+                                : ''}
+                              {bsum.last_backup_at
+                                ? ` · 최근 백업 ${new Date(bsum.last_backup_at).toLocaleString('ko-KR')}`
+                                : bsum.folder_last_backup_at
+                                  ? ` · 폴더 최근 백업 ${new Date(bsum.folder_last_backup_at).toLocaleString('ko-KR')}`
+                                  : ''}
+                            </div>
+                          </div>
+                        )}
+
+                        {bsum.mode === 'owner_shared' && !bsum.target_subdir && (() => {
+                          const onlineBases = bsum.available_base_storages.filter((s) => s.status === 'online')
+                          const offlineBases = bsum.available_base_storages.filter((s) => s.status !== 'online')
+                          return (
+                            <div className="pl-5 text-[#8E8E93] space-y-0.5">
+                              {onlineBases.length > 0 ? (
+                                <div>
+                                  아직 백업 기록 없음 · 모바일 앱 선택 가능 기준 폴더:{' '}
+                                  <span className="font-mono text-[#D1D1D6]">
+                                    {onlineBases
+                                      .map((s) => `${s.storage_name} / ${s.base_rel_path}`)
+                                      .join(', ')}
+                                  </span>
+                                </div>
+                              ) : offlineBases.length > 0 ? (
+                                <div>
+                                  기준 폴더 저장소가 현재 오프라인입니다:{' '}
+                                  <span className="font-mono text-[#AEAEB2]">
+                                    {offlineBases
+                                      .map((s) => `${s.storage_name} / ${s.base_rel_path} (오프라인)`)
+                                      .join(', ')}
+                                  </span>
+                                </div>
+                              ) : (
+                                <div>
+                                  백업 기준 폴더가 미지정 상태입니다. DAS 라이브러리에서 기준 폴더를 먼저 선택해 주세요.
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })()}
+
+                        {bsum.mode === 'isolated_role' && (
+                          <div className="pl-5 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[#E5E5EA] break-all">
+                                {dev.role_name ? `[${dev.role_name}] ` : ''}
+                                {bsum.storage_name ? `${bsum.storage_name} / ` : ''}
+                                {bsum.target_subdir || '미지정'}
+                              </span>
+                              {bsum.destination_status === 'offline' && (
+                                <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[10px] text-[#AEAEB2]">
+                                  저장소 오프라인
+                                </span>
+                              )}
+                              {bsum.destination_status === 'storage_removed' && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-500/15 text-[10px] text-red-300">
+                                  저장소 등록 해제됨
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[#8E8E93] tabular-nums">
+                              {bsum.stats_unavailable ? (
+                                <span className="text-[#FFD60A]">
+                                  개인 보관함 통계를 일시적으로 읽을 수 없습니다 (잠시 후 새로고침)
+                                </span>
+                              ) : bsum.folder_uploaded_count > 0 ? (
+                                <>
+                                  개인 보관함 {bsum.folder_uploaded_count.toLocaleString()}건
+                                  {bsum.device_uploaded_count !== bsum.folder_uploaded_count
+                                    ? ` (이 기기 ${bsum.device_uploaded_count.toLocaleString()}건)`
+                                    : ''}
+                                  {bsum.last_backup_at
+                                    ? ` · 이 기기 최근 백업 ${new Date(bsum.last_backup_at).toLocaleString('ko-KR')}`
+                                    : bsum.folder_last_backup_at
+                                      ? ` · 보관함 최근 백업 ${new Date(bsum.folder_last_backup_at).toLocaleString('ko-KR')}`
+                                      : ''}
+                                </>
+                              ) : (
+                                '아직 백업된 사진 없음 · 업로드 시 모바일 ‘내 보관함’ 사진·앨범으로 격리 저장'
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {bsum.mode === 'owner_shared' && onNavigateSection && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateSection('das')}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[#D1D1D6] shrink-0 transition"
+                        >
+                          기준 폴더 설정
+                          <ArrowUpRight className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Applied capability chips */}
+                    {capabilityLabels.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/[0.05]">
+                        <span className="text-[#8E8E93]">허용 기능:</span>
+                        {capabilityLabels.map((item) => (
+                          <span
+                            key={item.scope}
+                            className="px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10px] text-[#D1D1D6]"
+                          >
+                            {item.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Owner-only inline toggles for optional high-privilege scopes */}
+                    {isOwnerDevice && (
+                      <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-white/[0.05] text-[#AEAEB2]">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            aria-label={`${dev.display_name} 원본 다운로드 허용`}
+                            checked={dev.scopes.includes('original:read')}
+                            disabled={assigningRoleId !== null}
+                            onChange={() => void handleToggleOwnerScope(dev, 'original:read')}
+                            className="accent-[#0A84FF]"
+                          />
+                          원본 RAW/JPG 다운로드
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            aria-label={`${dev.display_name} 원본 회전 및 메타데이터 수정 허용`}
+                            checked={dev.scopes.includes('metadata:write')}
+                            disabled={assigningRoleId !== null}
+                            onChange={() => void handleToggleOwnerScope(dev, 'metadata:write')}
+                            className="accent-[#0A84FF]"
+                          />
+                          원본 회전 · 촬영일/장소 수정
+                        </label>
+                      </div>
+                    )}
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={dev.role_id ? `role:${dev.role_id}` : dev.preset}
-                    disabled={assigningRoleId !== null}
-                    onChange={(e) => void handlePresetChange(dev.id, e.target.value)}
-                    className="rounded-md bg-[#1C1C1E] border border-white/[0.09] px-2 py-1 text-[11px] text-[#F5F5F7] disabled:opacity-45"
-                  >
-                    <option value="owner">소유자</option>
-                    <option value="friend_curate">지인 (편집)</option>
-                    <option value="friend_readonly">지인 (열람)</option>
-                    {(status?.custom_roles || []).map((role) => (
-                      <option key={role.id} value={`role:${role.id}`}>
-                        [독립] {role.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => handleRevoke(dev.id, dev.display_name)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-500/15 hover:bg-red-500/25 text-red-300 text-[11px] transition"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    연결 해제
-                  </button>
-                </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>
