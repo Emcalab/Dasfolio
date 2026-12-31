@@ -203,8 +203,32 @@ export function AutoBackupSettingsCard() {
     [refreshTargets],
   )
 
-  if (!meta || meta.preset !== 'owner') {
+  const isOwner = meta?.preset === 'owner'
+  const isPinnedCustomRole = Boolean(
+    meta?.roleId && meta?.pinnedBackupStorageId && (meta?.scopes || []).includes('upload:append'),
+  )
+  if (!meta || (!isOwner && !isPinnedCustomRole)) {
     return null
+  }
+  if (meta.debugImpersonating) {
+    return (
+      <SectionCard style={styles.card}>
+        <View style={styles.row}>
+          <View style={styles.titleRow}>
+            <CloudCheck size={18} color={colors.textMuted} />
+            <Text style={[styles.heading, { color: colors.text }]}>사진 백업 (이 기기)</Text>
+          </View>
+          <View style={[styles.statusBadge, { borderColor: '#F59E0B' }]}>
+            <Text style={[styles.statusBadgeText, { color: '#F59E0B' }]}>미리보기 잠금</Text>
+          </View>
+        </View>
+        <Text style={[styles.detail, { color: colors.textSecondary }]}>
+          {isPinnedCustomRole
+            ? `서버 지정 개인 백업 폴더: ${meta.pinnedBackupSubdir}\n디버그 미리보기(읽기 전용) 중에는 백업과 동기화가 자동으로 중단됩니다.`
+            : '디버그 미리보기(읽기 전용) 중에는 백업과 동기화가 자동으로 중단됩니다.'}
+        </Text>
+      </SectionCard>
+    )
   }
 
   const toneColor =
@@ -566,24 +590,33 @@ export function AutoBackupSettingsCard() {
 
         {/* Tier 1: Shared Destination Folder (used by both Selective & Auto Backup) */}
         <Pressable
-          onPress={() => void openFolderModal()}
+          disabled={isPinnedCustomRole}
+          onPress={() => {
+            if (!isPinnedCustomRole) void openFolderModal()
+          }}
           style={[styles.destBox, { backgroundColor: colors.surfaceElevated, borderColor: colors.border }]}
         >
           <View style={styles.row}>
             <View style={styles.titleRow}>
               <FolderSync size={15} color={colors.textSecondary} />
               <Text style={[styles.label, { color: colors.text, fontWeight: '600' }]}>
-                백업 대상 폴더 (공통)
+                {isPinnedCustomRole ? '백업 대상 폴더 (서버 지정)' : '백업 대상 폴더 (공통)'}
               </Text>
             </View>
-            <Text style={[styles.linkText, { color: colors.accent }]}>
-              {prefs.storageId && prefs.targetSubdir ? '폴더 변경' : '폴더 선택'}
+            <Text style={[styles.linkText, { color: isPinnedCustomRole ? colors.textMuted : colors.accent }]}>
+              {isPinnedCustomRole
+                ? '변경 불가'
+                : prefs.storageId && prefs.targetSubdir
+                  ? '폴더 변경'
+                  : '폴더 선택'}
             </Text>
           </View>
           <Text style={[styles.detail, { color: colors.textSecondary }]} numberOfLines={2}>
-            {prefs.storageId && prefs.targetSubdir
-              ? `${chosenStorage?.name || prefs.storageName || `DAS #${prefs.storageId}`} / ${prefs.targetSubdir}`
-              : '아직 지정되지 않았습니다. 탭하여 DAS 저장소와 백업 폴더를 지정하세요.'}
+            {isPinnedCustomRole
+              ? `${meta.roleName ? `${meta.roleName} 독립 보관함` : '개인 보관함'} · ${meta.pinnedBackupSubdir}`
+              : prefs.storageId && prefs.targetSubdir
+                ? `${chosenStorage?.name || prefs.storageName || `DAS #${prefs.storageId}`} / ${prefs.targetSubdir}`
+                : '아직 지정되지 않았습니다. 탭하여 DAS 저장소와 백업 폴더를 지정하세요.'}
           </Text>
         </Pressable>
 

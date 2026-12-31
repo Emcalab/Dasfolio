@@ -483,6 +483,8 @@ export interface MobilePairingItem {
   id: string
   label: string
   preset: MobilePreset
+  role_id?: string | null
+  role_name?: string | null
   scopes: string[]
   status: 'open' | 'pending_approval' | 'approved' | 'rejected' | 'expired' | 'locked' | 'claimed'
   failed_attempts: number
@@ -501,6 +503,8 @@ export interface MobilePairingCreated {
   code: string
   secret: string
   preset: MobilePreset
+  role_id?: string | null
+  role_name?: string | null
   scopes: string[]
   label: string
   expires_at: string
@@ -521,11 +525,27 @@ export interface MobileDeviceItem {
   platform: string
   app_version: string
   preset: MobilePreset
+  role_id?: string | null
+  role_name?: string | null
   scopes: string[]
   created_at: string
   last_seen_at: string | null
   revoked_at: string | null
   revoked_reason: string | null
+}
+
+export interface MobileCustomRole {
+  id: string
+  name: string
+  base_preset: 'friend_curate' | 'friend_readonly'
+  allow_backup: boolean
+  backup_storage_id: number | null
+  backup_volume_uuid: string | null
+  backup_volume_rel_path: string | null
+  backup_target_subdir: string | null
+  created_at: string
+  updated_at: string
+  device_count: number
 }
 
 export interface MobileAdminStatus {
@@ -547,6 +567,7 @@ export interface MobileAdminStatus {
   }
   presets: Record<MobilePreset, string[]>
   all_scopes: string[]
+  custom_roles?: MobileCustomRole[]
   pairings: MobilePairingItem[]
   devices: MobileDeviceItem[]
   events: Array<{

@@ -23,6 +23,7 @@ class DasMountWatcher:
         interval_sec: float = 4.0,
         storage_coord: Any | None = None,
         mobile_backup: Any | None = None,
+        workspace_manager: Any | None = None,
     ) -> None:
         self.db = db
         self.indexer = indexer
@@ -30,6 +31,7 @@ class DasMountWatcher:
         self.interval_sec = interval_sec
         self.storage_coord = storage_coord
         self.mobile_backup = mobile_backup
+        self.workspace_manager = workspace_manager
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._incomplete_sync_cooldown: dict[int, float] = {}
@@ -127,6 +129,11 @@ class DasMountWatcher:
                     if self.mobile_backup is not None:
                         try:
                             self.mobile_backup.recover_storage(st["id"])
+                        except Exception:
+                            pass
+                    if self.workspace_manager is not None:
+                        try:
+                            self.workspace_manager.sync_all_for_mount_change()
                         except Exception:
                             pass
                     if settings.on_das_connect == "auto_sync" and st.get("auto_sync_enabled", 1):

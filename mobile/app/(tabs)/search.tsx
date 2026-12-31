@@ -8,9 +8,11 @@ import {
   type MobileFacetsPayload,
   type MobileFilter,
   type MobileTagItem,
+  type MobileWorkspaceMode,
 } from '@contracts/types'
 import { mobileApi } from '@/api/client'
 import { FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
+import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher'
 import { useSessionStore } from '@/store/sessionStore'
 import { useTheme } from '@/theme/ThemeProvider'
 import { TABULAR_NUMS } from '@/theme/tokens'
@@ -20,8 +22,12 @@ const types = [['전체', undefined], ['사진', 'photo'], ['RAW', 'raw'], ['동
 
 export default function Search() {
   const { colors } = useTheme()
+  const meta = useSessionStore(s => s.meta)
   const canSearch = useSessionStore(s => s.hasScope('ai:search'))
-  const canCurate = useSessionStore(s => s.hasScope('curate:write'))
+  const canCurateIn = useSessionStore(s => s.canCurateIn)
+  const [workspace, setWorkspace] = useState<MobileWorkspaceMode>('shared')
+  const effWorkspace: MobileWorkspaceMode = meta?.roleId ? workspace : 'shared'
+  const canCurate = canCurateIn(effWorkspace)
   const [ai, setAi] = useState(false)
   const [text, setText] = useState('')
   const [query, setQuery] = useState('')
@@ -54,15 +60,15 @@ export default function Search() {
   }, [text])
 
   useEffect(() => {
-    mobileApi.getFacets().then(setOptions).catch(() => setOptions(undefined))
-    mobileApi.listTags({ limit: 200 }).then((r) => setTopTags(r.tags)).catch(() => setTopTags([]))
-  }, [])
+    mobileApi.getFacets(effWorkspace).then(setOptions).catch(() => setOptions(undefined))
+    mobileApi.listTags({ limit: 200, workspace: effWorkspace }).then((r) => setTopTags(r.tags)).catch(() => setTopTags([]))
+  }, [effWorkspace, meta?.roleId])
 
   async function saveSmartCategory() {
     if (!smartName.trim() || savingSmart) return
     setSavingSmart(true)
     try {
-      await mobileApi.createSmartCategory(smartName.trim(), filter)
+      await mobileApi.createSmartCategory(smartName.trim(), filter, 'sparkles', effWorkspace)
       setSmartModalOpen(false)
       setSmartName('')
       Alert.alert('저장 완료', '스마트 카테고리에 추가했습니다.')
@@ -90,6 +96,16 @@ export default function Search() {
   return (
     <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: colors.bg }}>
       <ScreenHeader title="검색" />
+      <WorkspaceSwitcher
+        kind="general"
+        value={effWorkspace}
+        onChange={(next) => {
+          if (next !== effWorkspace) {
+            setFilters({ sort: 'newest' })
+            setWorkspace(next)
+          }
+        }}
+      />
       <View style={{ padding: 16, paddingBottom: 10 }}>
         <View style={[styles.bar, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}>
           <TextInput value={text} onChangeText={setText} returnKeyType="search"
@@ -190,6 +206,7 @@ export default function Search() {
       <MediaGrid
         filter={filter}
         semantic={semantic}
+        workspace={effWorkspace}
         onLoadingChange={setSearching}
       />
       <Modal

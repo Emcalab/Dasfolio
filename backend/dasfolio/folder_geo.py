@@ -325,6 +325,7 @@ def run_folder_location_inference(
     db: Database,
     storage_id: int | None = None,
     min_majority_ratio: float = 0.60,
+    match_storage_name: bool = True,
 ) -> dict[str, int]:
     """Infer locations for GPS-less photos using:
     1) Same-folder / same-day EXIF GPS majority consensus (`conf = 0.95`)
@@ -440,7 +441,9 @@ def run_folder_location_inference(
         # 3B: Folder-name place dictionary
         fkey = (sid, dp)
         if fkey not in folder_name_cache:
-            folder_name_cache[fkey] = match_folder_place(dp, storage_names.get(sid))
+            folder_name_cache[fkey] = match_folder_place(
+                dp, storage_names.get(sid) if match_storage_name else None
+            )
         matched_entry = folder_name_cache[fkey]
         if matched_entry is not None:
             updates.append((mid, matched_entry.lat, matched_entry.lon, 0.90, matched_entry.place, "name"))

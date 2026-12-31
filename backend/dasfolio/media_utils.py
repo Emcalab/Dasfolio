@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,20 +78,73 @@ def classify_media_type(ext: str) -> str | None:
     return None
 
 
-FORCED_EXCLUDE_NAMES: frozenset[str] = frozenset({".dasfolio_uploads"})
+PERSONAL_VAULT_MARKER = ".dasfolio_personal_vault"
+FORCED_EXCLUDE_NAMES: frozenset[str] = frozenset({".dasfolio_uploads", PERSONAL_VAULT_MARKER})
+
+
+def normalize_rel_path_folded(path: str) -> str:
+    """Normalize a relative path (NFC, forward slashes, trimmed, casefolded) for safe prefix matching."""
+    cleaned = unicodedata.normalize("NFC", path or "").replace("\\", "/").strip("/")
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    return "/".join(parts).casefold()
+
+
+def is_path_under_excluded_prefixes(rel_path: str, excluded_prefixes: set[str] | frozenset[str]) -> bool:
+    """Return True if rel_path equals or is nested under any normalized prefix in excluded_prefixes."""
+    if not excluded_prefixes:
+        return False
+    norm = normalize_rel_path_folded(rel_path)
+    if not norm:
+        return False
+    for prefix in excluded_prefixes:
+        p = normalize_rel_path_folded(prefix)
+        if not p:
+            continue
+        if norm == p or norm.startswith(p + "/"):
+            return True
+    return False
+
+
+def dir_has_personal_vault_marker(dir_path: Path) -> bool:
+    """Defense-in-depth: detect personal workspace vault marker file inside a directory."""
+    try:
+        return (dir_path / PERSONAL_VAULT_MARKER).exists()
+    except OSError:
+        return False
+
+
+def path_or_ancestor_has_personal_vault_marker(path: Path) -> bool:
+    """Return True if `path` itself or any ancestor directory on the same filesystem contains `.dasfolio_personal_vault`."""
+    try:
+        cur = path.expanduser().resolve()
+        root_dev = cur.stat().st_dev
+    except OSError:
+        return False
+    for candidate in (cur, *cur.parents):
+        try:
+            if candidate.stat().st_dev != root_dev:
+                break
+            if (candidate / PERSONAL_VAULT_MARKER).exists():
+                return True
+        except OSError:
+            break
+    return False
 
 
 def matches_exclude(name: str, rel_path: str, patterns: list[str]) -> bool:
-    if name in FORCED_EXCLUDE_NAMES:
+    nfc_name = unicodedata.normalize("NFC", name)
+    nfc_rel = unicodedata.normalize("NFC", rel_path) if rel_path else ""
+    if nfc_name in FORCED_EXCLUDE_NAMES:
         return True
-    if rel_path:
-        parts = rel_path.replace("\\", "/").split("/")
+    if nfc_rel:
+        parts = nfc_rel.replace("\\", "/").split("/")
         if any(p in FORCED_EXCLUDE_NAMES for p in parts):
             return True
     for pat in patterns:
         if not pat:
             continue
-        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_path, pat):
+        nfc_pat = unicodedata.normalize("NFC", pat)
+        if fnmatch.fnmatch(nfc_name, nfc_pat) or fnmatch.fnmatch(nfc_rel, nfc_pat):
             return True
     return False
 

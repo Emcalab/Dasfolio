@@ -759,6 +759,7 @@ export const api = {
     ),
   createMobilePairing: (payload: {
     preset: MobilePreset
+    role_id?: string | null
     extra_scopes?: string[]
     label?: string
     ttl_seconds?: number
@@ -769,7 +770,7 @@ export const api = {
     }),
   approveMobilePairing: (
     pair_id: string,
-    payload?: { preset?: MobilePreset; display_name?: string },
+    payload?: { preset?: MobilePreset; role_id?: string | null; display_name?: string },
   ) =>
     apiFetch<{ ok: boolean; device_id: string; display_name: string }>(
       `/api/mobile-admin/pairings/${pair_id}/approve`,
@@ -781,11 +782,40 @@ export const api = {
     }),
   updateMobileDevice: (
     device_id: string,
-    payload: { preset?: MobilePreset; scopes?: string[] },
+    payload: { preset?: MobilePreset; role_id?: string | null; scopes?: string[] },
   ) =>
     apiFetch<{ ok: boolean }>(`/api/mobile-admin/devices/${device_id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  createMobileCustomRole: (payload: {
+    name: string
+    base_preset: 'friend_curate' | 'friend_readonly'
+    allow_backup: boolean
+    backup_storage_id?: number | null
+    backup_target_subdir?: string | null
+  }) =>
+    apiFetch<{ ok: boolean; role: import('./types').MobileCustomRole }>('/api/mobile-admin/roles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateMobileCustomRole: (
+    role_id: string,
+    payload: {
+      name?: string
+      base_preset?: 'friend_curate' | 'friend_readonly'
+      allow_backup?: boolean
+      backup_storage_id?: number | null
+      backup_target_subdir?: string | null
+    },
+  ) =>
+    apiFetch<{ ok: boolean; role: import('./types').MobileCustomRole }>(
+      `/api/mobile-admin/roles/${role_id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+  deleteMobileCustomRole: (role_id: string) =>
+    apiFetch<{ ok: boolean; role_id: string; name: string }>(`/api/mobile-admin/roles/${role_id}`, {
+      method: 'DELETE',
     }),
   revokeMobileDevice: (device_id: string) =>
     apiFetch<{ ok: boolean; terminated_streams: number }>(

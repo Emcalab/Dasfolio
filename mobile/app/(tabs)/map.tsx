@@ -31,6 +31,8 @@ import {
 } from '@maplibre/maplibre-react-native'
 import type { MobileFilter, MobileMapCluster, MobileMapCountry } from '@contracts/types'
 import { buildMediaImageSource, mobileApi } from '@/api/client'
+import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher'
+import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
 import { useTheme } from '@/theme/ThemeProvider'
 import { RADII, SPACING, TABULAR_NUMS } from '@/theme/tokens'
@@ -81,7 +83,11 @@ const FLAG_PIN_IMAGES = {
 export default function MapScreen() {
   const { colors } = useTheme()
   const resolved = colors.mode
+  const meta = useSessionStore((s) => s.meta)
   const openCollection = useViewerStore((s) => s.openCollection)
+  const [workspace, setWorkspace] = useState<'shared' | 'personal'>('shared')
+  const effWorkspace = meta?.roleId ? workspace : 'shared'
+  const workspaceScope = `${effWorkspace}:${meta?.roleId || 'owner'}`
 
   const mapRef = useRef<MapRef>(null)
   const cameraRef = useRef<CameraRef>(null)
@@ -94,6 +100,7 @@ export default function MapScreen() {
 
   const queryParams = useMemo(
     () => ({
+      workspace: effWorkspace,
       north: viewport.north,
       south: viewport.south,
       east: viewport.east,
@@ -102,11 +109,11 @@ export default function MapScreen() {
       gps_source: gpsFilter === 'all' ? undefined : gpsFilter,
       stack_pairs: true,
     }),
-    [viewport, gpsFilter],
+    [effWorkspace, viewport, gpsFilter],
   )
 
   const mapQuery = useQuery({
-    queryKey: ['mobile-map-clusters', queryParams],
+    queryKey: ['mobile-map-clusters', workspaceScope, queryParams],
     queryFn: () => mobileApi.getMapClusters(queryParams),
     placeholderData: (prev) => prev,
   })
@@ -215,7 +222,7 @@ export default function MapScreen() {
       stack_pairs: true,
     }
     if (gpsFilter !== 'all') filter.gps_source = gpsFilter
-    openCollection(cluster.place_label, filter)
+    openCollection(cluster.place_label, filter, effWorkspace)
     router.push('/collection')
   }
 
@@ -397,6 +404,16 @@ export default function MapScreen() {
 
       {/* Top Overlay Controls */}
       <SafeAreaView edges={['top']} pointerEvents="box-none" style={styles.topOverlay}>
+        <WorkspaceSwitcher
+          kind="general"
+          value={effWorkspace}
+          onChange={(next) => {
+            if (next !== effWorkspace) {
+              setSelectedCluster(null)
+              setWorkspace(next)
+            }
+          }}
+        />
         <View style={styles.topBar}>
           <View
             style={[
@@ -476,7 +493,7 @@ export default function MapScreen() {
           >
             <View style={styles.clusterTop}>
               <Image
-                source={buildMediaImageSource('thumb', selectedCluster.cover_media_id)}
+                source={buildMediaImageSource('thumb', selectedCluster.cover_media_id, undefined, effWorkspace, meta?.roleId)}
                 style={[styles.clusterThumb, { backgroundColor: colors.surfaceElevated }]}
                 contentFit="cover"
               />
@@ -527,7 +544,7 @@ export default function MapScreen() {
                 key={c.country}
                 onPress={() => focusCountry(c)}
                 onLongPress={() => {
-                  openCollection(c.country, { place_country: c.country, stack_pairs: true })
+                  openCollection(c.country, { place_country: c.country, stack_pairs: true }, effWorkspace)
                   router.push('/collection')
                 }}
                 style={[

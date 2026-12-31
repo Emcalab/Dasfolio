@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { MobileFilter } from '@contracts/types'
+import type { MobileFilter, MobileWorkspaceMode } from '@contracts/types'
 
 export interface ViewerItemMeta {
   id: number
@@ -13,18 +13,22 @@ export interface ViewerItemMeta {
 interface ViewerStore {
   ids: number[]
   metaById: Record<number, ViewerItemMeta>
-  setIds: (ids: number[]) => void
-  setItems: (items: ViewerItemMeta[]) => void
+  workspace: MobileWorkspaceMode
+  setIds: (ids: number[], workspace?: MobileWorkspaceMode) => void
+  setItems: (items: ViewerItemMeta[], workspace?: MobileWorkspaceMode) => void
   collectionTitle: string
   collectionFilter: MobileFilter
-  openCollection: (title: string, filter: MobileFilter) => void
+  collectionWorkspace: MobileWorkspaceMode
+  openCollection: (title: string, filter: MobileFilter, workspace?: MobileWorkspaceMode) => void
+  reset: () => void
 }
 
 export const useViewerStore = create<ViewerStore>((set) => ({
   ids: [],
   metaById: {},
-  setIds: (ids) => set({ ids, metaById: {} }),
-  setItems: (items) => {
+  workspace: 'shared',
+  setIds: (ids, workspace = 'shared') => set({ ids, metaById: {}, workspace }),
+  setItems: (items, workspace = 'shared') => {
     const ids: number[] = []
     const metaById: Record<number, ViewerItemMeta> = {}
     for (const it of items) {
@@ -38,9 +42,20 @@ export const useViewerStore = create<ViewerStore>((set) => ({
         height: it.height,
       }
     }
-    set({ ids, metaById })
+    set({ ids, metaById, workspace })
   },
   collectionTitle: '',
   collectionFilter: {},
-  openCollection: (title, filter) => set({ collectionTitle: title, collectionFilter: filter }),
+  collectionWorkspace: 'shared',
+  openCollection: (title, filter, workspace = 'shared') =>
+    set({ collectionTitle: title, collectionFilter: filter, collectionWorkspace: workspace }),
+  reset: () =>
+    set({
+      ids: [],
+      metaById: {},
+      workspace: 'shared',
+      collectionTitle: '',
+      collectionFilter: {},
+      collectionWorkspace: 'shared',
+    }),
 }))

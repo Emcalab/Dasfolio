@@ -436,10 +436,13 @@ class GeoCLIPEngine:
 
 
 _GEO_ENGINE: GeoCLIPEngine | None = None
+_GEO_ENGINE_LOCK = threading.Lock()
 
 
 def get_geo_engine() -> GeoCLIPEngine:
     global _GEO_ENGINE
     if _GEO_ENGINE is None:
-        _GEO_ENGINE = GeoCLIPEngine()
+        with _GEO_ENGINE_LOCK:
+            if _GEO_ENGINE is None:
+                _GEO_ENGINE = GeoCLIPEngine()
     return _GEO_ENGINE

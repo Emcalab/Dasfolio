@@ -77,7 +77,8 @@ from .album_rules import (
     select_dashboard_featured_rows,
     update_rule,
 )
-from .storage_coord import StorageOperationCoordinator, StorageQuiescingError, parse_http_range
+from .storage_coord import StorageOperationCoordinator, StorageQuiescingError, canonical_volume_key, parse_http_range
+from .workspace_runtime import WorkspaceManager
 from .volumes import (
     compute_root_rel_path,
     eject_external_volume,
@@ -136,8 +137,13 @@ class AppState:
         self.bootstrap: BootstrapConfig = load_bootstrap_config()
         self.db: Database = Database(self.bootstrap.db_path)
         self.broadcaster: EventBroadcaster = EventBroadcaster()
+        self.mobile_security: MobileSecurityStore = MobileSecurityStore()
         self.indexer: ResumableIndexer = ResumableIndexer(
-            self.db, self.bootstrap, self.broadcaster
+            self.db,
+            self.bootstrap,
+            self.broadcaster,
+            workspace_id="owner",
+            excluded_paths_provider=self.get_excluded_owner_paths_for_storage,
         )
         self.ai_worker: ResumableAIWorker = ResumableAIWorker(
             self.db, self.bootstrap, self.broadcaster
@@ -146,6 +152,12 @@ class AppState:
             emit_cb=lambda payload: self.broadcaster.publish("ai_readiness", payload)
         )
         self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
+        self.workspace_manager: WorkspaceManager = WorkspaceManager(
+            owner_db_getter=lambda: self.db,
+            mobile_security=self.mobile_security,
+            storage_coord=self.storage_coord,
+            shared_ai_worker=self.ai_worker,
+        )
         self._sse_host_lock = threading.Lock()
         self._sse_queues_by_host: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self.instance_id: str = os.environ.get("DASFOLIO_INSTANCE_ID", "").strip() or secrets.token_hex(8)
@@ -155,7 +167,6 @@ class AppState:
         self._shutdown_watchdog: threading.Timer | None = None
         from .self_diagnostics import SelfDiagnosticMonitor
         self.diagnostics: SelfDiagnosticMonitor = SelfDiagnosticMonitor()
-        self.mobile_security: MobileSecurityStore = MobileSecurityStore()
         self.public_share_csrf_token: str = secrets.token_urlsafe(32)
         self.public_share: PublicShareManager = PublicShareManager()
         self.mobile_backup: MobileBackupService = MobileBackupService(
@@ -168,13 +179,23 @@ class AppState:
             self.broadcaster,
             storage_coord=self.storage_coord,
             mobile_backup=self.mobile_backup,
+            workspace_manager=self.workspace_manager,
+        )
+
+    def get_excluded_owner_paths_for_storage(self, st: dict[str, Any]) -> set[str]:
+        return set(
+            self.mobile_security.get_excluded_owner_paths(
+                storage_id=int(st["id"]) if st.get("id") is not None else None,
+                volume_uuid=st.get("volume_uuid") or None,
+            )
         )
 
     def recover_from_aborted_shutdown(self) -> None:
-        """Restore complete service lifecycle (storage, SSE broadcaster, DB workers, mobile backup)."""
+        """Restore complete service lifecycle (storage, SSE broadcaster, DB workers, mobile backup, workspaces)."""
         self.cancel_shutdown_watchdog()
         self.broadcaster.reopen()
         self.storage_coord.resume()
+        self.workspace_manager.resume_all()
         self.db.start_background(self)
         self.mobile_backup.start()
         self.diagnostics.clear_incidents(
@@ -305,6 +326,7 @@ class MobilePassphraseReq(BaseModel):
 
 class MobilePairingCreateReq(BaseModel):
     preset: Literal["owner", "friend_curate", "friend_readonly"] = "friend_readonly"
+    role_id: str | None = None
     extra_scopes: list[str] = Field(default_factory=list)
     label: str = ""
     ttl_seconds: int = Field(default=120, ge=30, le=600)
@@ -312,13 +334,31 @@ class MobilePairingCreateReq(BaseModel):
 
 class MobilePairingApproveReq(BaseModel):
     preset: Literal["owner", "friend_curate", "friend_readonly"] | None = None
+    role_id: str | None = None
     extra_scopes: list[str] | None = None
     display_name: str | None = None
 
 
 class MobileDeviceUpdateReq(BaseModel):
     preset: Literal["owner", "friend_curate", "friend_readonly"] | None = None
+    role_id: str | None = None
     scopes: list[str] | None = None
+
+
+class MobileCustomRoleCreateReq(BaseModel):
+    name: str
+    base_preset: Literal["friend_curate", "friend_readonly"] = "friend_readonly"
+    allow_backup: bool = True
+    backup_storage_id: int | None = None
+    backup_target_subdir: str | None = None
+
+
+class MobileCustomRoleUpdateReq(BaseModel):
+    name: str | None = None
+    base_preset: Literal["friend_curate", "friend_readonly"] | None = None
+    allow_backup: bool | None = None
+    backup_storage_id: int | None = None
+    backup_target_subdir: str | None = None
 
 
 class IndexStartReq(BaseModel):
@@ -548,6 +588,7 @@ def create_app(
         finally:
             state.cancel_shutdown_watchdog()
             state._background_started = False
+            state.workspace_manager.stop_all(timeout=5.0)
             state.mobile_backup.stop()
             state.db.stop_background()
             state.storage_coord.quiesce_and_wait(timeout=3.0, reason="shutdown")
@@ -1052,11 +1093,124 @@ def create_app(
             "tailscale": _detect_tailscale_info(),
             "presets": {k: list(v) for k, v in PRESET_SCOPES.items()},
             "all_scopes": list(ALL_SCOPES),
+            "custom_roles": state.mobile_security.list_custom_roles(),
             "pairings": state.mobile_security.list_pairings(),
             "devices": state.mobile_security.list_devices(include_revoked=True),
             "events": state.mobile_security.list_security_events(limit=30),
             "active_mobile_reads": state.storage_coord.active_count(),
         }
+
+    def _resolve_role_storage_context(
+        storage_id: int | None, subdir: str | None
+    ) -> tuple[str | None, str | None, Path | None, Any]:
+        if storage_id is None or not (subdir or "").strip():
+            return None, None, None, None
+        with state.db.read() as conn:
+            st_row = conn.execute("SELECT * FROM storages WHERE id = ?", (storage_id,)).fetchone()
+        if not st_row:
+            raise HTTPException(404, detail="지정한 DAS 저장소를 찾을 수 없습니다.")
+        st = dict(st_row)
+        clean_sub = (subdir or "").strip().replace("\\", "/").strip("/")
+        vol_uuid = (st.get("volume_uuid") or "").strip() or None
+        is_online, resolved_root, mount_path = resolve_storage_mount(st)
+        root_p = Path(resolved_root).expanduser()
+        target_abs = (root_p / clean_sub) if (is_online and st.get("status") == "online" and root_p.is_dir()) else None
+        vol_rel = (
+            compute_root_rel_path(str(root_p / clean_sub), mount_path or st.get("last_mount_path") or "")
+            if (mount_path or st.get("last_mount_path"))
+            else clean_sub
+        ) or clean_sub
+
+        def _has_owner_media() -> bool:
+            prefix = clean_sub.rstrip("/")
+            with state.db.read() as conn:
+                hit = conn.execute(
+                    """
+                    SELECT 1 FROM media_items
+                    WHERE storage_id = ? AND is_missing = 0
+                      AND (lower(rel_path) = lower(?) OR lower(rel_path) LIKE lower(?) || '/%')
+                    LIMIT 1
+                    """,
+                    (storage_id, prefix, prefix),
+                ).fetchone()
+            return hit is not None
+
+        return vol_uuid, vol_rel, target_abs, _has_owner_media
+
+    @app.get("/api/mobile-admin/roles", dependencies=[Depends(require_access)])
+    def mobile_admin_list_roles(request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        return {"roles": state.mobile_security.list_custom_roles()}
+
+    @app.post("/api/mobile-admin/roles", dependencies=[Depends(require_access)])
+    def mobile_admin_create_role(req: MobileCustomRoleCreateReq, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        vol_uuid, vol_rel, target_abs, owner_check = _resolve_role_storage_context(
+            req.backup_storage_id if req.allow_backup else None,
+            req.backup_target_subdir if req.allow_backup else None,
+        )
+        try:
+            role = state.mobile_security.create_custom_role(
+                name=req.name,
+                base_preset=req.base_preset,
+                allow_backup=req.allow_backup,
+                backup_storage_id=req.backup_storage_id if req.allow_backup else None,
+                backup_volume_uuid=vol_uuid,
+                backup_volume_rel_path=vol_rel,
+                backup_target_subdir=req.backup_target_subdir if req.allow_backup else None,
+                existing_owner_paths_check=owner_check,
+                target_abs_path=target_abs,
+            )
+            return {"ok": True, "role": role}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/mobile-admin/roles/{role_id}", dependencies=[Depends(require_access)])
+    def mobile_admin_update_role(
+        role_id: str, req: MobileCustomRoleUpdateReq, request: Request
+    ) -> dict[str, Any]:
+        _require_local_admin(request)
+        existing = state.mobile_security.get_custom_role(role_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="커스텀 권한을 찾을 수 없습니다.")
+        eff_allow = existing["allow_backup"] if req.allow_backup is None else req.allow_backup
+        eff_sid = req.backup_storage_id if req.backup_storage_id is not None else existing["backup_storage_id"]
+        eff_sub = req.backup_target_subdir if req.backup_target_subdir is not None else existing["backup_target_subdir"]
+        vol_uuid, vol_rel, target_abs, owner_check = _resolve_role_storage_context(
+            eff_sid if eff_allow else None,
+            eff_sub if eff_allow else None,
+        )
+        try:
+            updated = state.mobile_security.update_custom_role(
+                role_id,
+                name=req.name,
+                base_preset=req.base_preset,
+                allow_backup=req.allow_backup,
+                backup_storage_id=req.backup_storage_id,
+                backup_volume_uuid=vol_uuid if eff_allow else None,
+                backup_volume_rel_path=vol_rel if eff_allow else None,
+                backup_target_subdir=req.backup_target_subdir,
+                existing_owner_paths_check=owner_check,
+                target_abs_path=target_abs,
+            )
+            for dev_id in updated.get("affected_device_ids") or []:
+                state.storage_coord.cancel_device_operations(dev_id)
+            state.workspace_manager.evict_workspace(role_id)
+            return {"ok": True, "role": updated}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mobile-admin/roles/{role_id}", dependencies=[Depends(require_access)])
+    def mobile_admin_delete_role(role_id: str, request: Request) -> dict[str, Any]:
+        _require_local_admin(request)
+        try:
+            res = state.mobile_security.delete_custom_role(role_id)
+            for dev_id in res.get("affected_device_ids") or []:
+                state.storage_coord.cancel_device_operations(dev_id)
+            state.workspace_manager.evict_workspace(role_id)
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/mobile-admin/passphrase", dependencies=[Depends(require_access)])
     def mobile_admin_set_passphrase(req: MobilePassphraseReq, request: Request) -> dict[str, Any]:
@@ -1079,6 +1233,7 @@ def create_app(
                 label=req.label,
                 ttl_seconds=req.ttl_seconds,
                 origin=origin,
+                role_id=req.role_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1095,6 +1250,7 @@ def create_app(
                 preset_override=req.preset if req else None,
                 extra_scopes=req.extra_scopes if req else None,
                 display_name_override=req.display_name if req else None,
+                role_id_override=req.role_id if req else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1114,9 +1270,12 @@ def create_app(
         _require_local_admin(request)
         try:
             updated = state.mobile_security.update_device_scopes(
-                device_id, preset=req.preset, scopes=req.scopes
+                device_id, preset=req.preset, scopes=req.scopes, role_id=req.role_id
             )
-            if updated.get("preset") != "owner" or "upload:append" not in (updated.get("scopes") or []):
+            if (
+                (updated.get("preset") != "owner" and not updated.get("role_id"))
+                or "upload:append" not in (updated.get("scopes") or [])
+            ):
                 state.storage_coord.cancel_device_operations(device_id)
             return updated
         except ValueError as exc:
@@ -1583,6 +1742,9 @@ def create_app(
         state.storage_coord.quiesce_and_wait(
             storage_id=storage_id, volume_uuid=vol_uuid, timeout=5.0, reason="delete_storage"
         )
+        state.workspace_manager.quiesce_for_eject(
+            owner_storage_id=storage_id, volume_key=vol_uuid, timeout=4.0
+        )
         try:
             with state.db.write() as conn:
                 del_ids = [
@@ -1699,13 +1861,19 @@ def create_app(
                 ).fetchone()
                 if st_row and st_row["volume_uuid"]:
                     target_vol_uuid = str(st_row["volume_uuid"])
-        # Drain mobile reads/uploads/SHA BEFORE running indexer safe_eject (which runs WAL checkpoint)
+        # Drain mobile reads/uploads/SHA & personal workspaces BEFORE running indexer safe_eject (which runs WAL checkpoint)
         mobile_drained = state.storage_coord.quiesce_and_wait(
             storage_id=target_storage_id,
             volume_uuid=target_vol_uuid,
             timeout=8.0,
             reason="safe_eject",
         )
+        ws_drained = state.workspace_manager.quiesce_for_eject(
+            owner_storage_id=target_storage_id,
+            volume_key=target_vol_uuid,
+            timeout=6.0,
+        )
+        mobile_drained = mobile_drained and ws_drained
         idx_status = state.indexer.request_safe_eject(wait_timeout=12.0)
         quiesced = bool(idx_status.get("quiesced"))
 
@@ -1858,6 +2026,7 @@ def create_app(
                     detail="다른 앱 인스턴스의 종료 요청이므로 이 서버는 종료 대기 상태로 전환하지 않습니다.",
                 )
         mobile_drained = state.storage_coord.quiesce_and_wait(timeout=5.0, reason="prepare_shutdown")
+        state.workspace_manager.stop_all(timeout=4.0)
         state.mobile_backup.stop()
         stacks_stopped = state.db.stop_background()
         closed_streams = state.broadcaster.close_all()
@@ -4831,6 +5000,7 @@ def create_app(
             state.bootstrap,
             storage_id=storage_id,
             verify_duplicates_sha256=verify_duplicates,
+            excluded_paths_provider=state.get_excluded_owner_paths_for_storage,
         )
 
     @app.post("/api/audit/purge-orphans", dependencies=[Depends(require_access)])
@@ -4868,7 +5038,11 @@ def create_app(
     @app.post("/api/audit/rebuild-missing-thumbs", dependencies=[Depends(require_access)])
     def rebuild_missing_thumbs(storage_id: int | None = None) -> dict[str, Any]:
         audit = run_integrity_audit(
-            state.db, state.bootstrap, storage_id=storage_id, verify_duplicates_sha256=False
+            state.db,
+            state.bootstrap,
+            storage_id=storage_id,
+            verify_duplicates_sha256=False,
+            excluded_paths_provider=state.get_excluded_owner_paths_for_storage,
         )
         ids = [x["id"] for x in audit["missing_thumbs"]]
         if ids:

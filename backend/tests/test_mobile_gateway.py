@@ -103,7 +103,7 @@ def login(env, preset="owner", extra=None):
 
 def test_route_whitelist(env):
     actual = [(method, route.path) for route in env.app.routes for method in route.methods]
-    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 61
+    assert len(actual) == len(MOBILE_ALLOWED_ROUTES) == 62
     assert ("PATCH", API + "/people/{person_id}") in MOBILE_ALLOWED_ROUTES
     assert set(actual) == MOBILE_ALLOWED_ROUTES
     assert all(path.startswith(API + "/") for _, path in actual)

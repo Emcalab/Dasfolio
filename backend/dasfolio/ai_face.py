@@ -74,35 +74,38 @@ class FaceEngine:
         self._loaded_model_id: str | None = None
         self._loaded_providers: list[str] = []
 
+    def _ensure_loaded_locked(self, model_id: str = "buffalo_l") -> Any:
+        if self._app is not None and self._loaded_model_id == model_id:
+            return self._app
+        import onnxruntime as ort
+        from insightface.app import FaceAnalysis
+        from .ai_models import normalize_insightface_model_dir
+
+        normalize_insightface_model_dir(model_id)
+        available = ort.get_available_providers()
+        providers = (
+            ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+            if "CoreMLExecutionProvider" in available
+            else ["CPUExecutionProvider"]
+        )
+        self._loaded_providers = providers
+        try:
+            app = FaceAnalysis(name=model_id, providers=providers)
+        except AssertionError:
+            # InsightFace's antelopev2.zip extracts into `<model_id>/<model_id>/*.onnx` on first download;
+            # flatten automatically and retry cleanly!
+            if normalize_insightface_model_dir(model_id):
+                app = FaceAnalysis(name=model_id, providers=providers)
+            else:
+                raise
+        app.prepare(ctx_id=0, det_size=(640, 640))
+        self._app = app
+        self._loaded_model_id = model_id
+        return self._app
+
     def _ensure_loaded(self, model_id: str = "buffalo_l") -> Any:
         with self._lock:
-            if self._app is not None and self._loaded_model_id == model_id:
-                return self._app
-            import onnxruntime as ort
-            from insightface.app import FaceAnalysis
-            from .ai_models import normalize_insightface_model_dir
-
-            normalize_insightface_model_dir(model_id)
-            available = ort.get_available_providers()
-            providers = (
-                ["CoreMLExecutionProvider", "CPUExecutionProvider"]
-                if "CoreMLExecutionProvider" in available
-                else ["CPUExecutionProvider"]
-            )
-            self._loaded_providers = providers
-            try:
-                app = FaceAnalysis(name=model_id, providers=providers)
-            except AssertionError:
-                # InsightFace's antelopev2.zip extracts into `<model_id>/<model_id>/*.onnx` on first download;
-                # flatten automatically and retry cleanly!
-                if normalize_insightface_model_dir(model_id):
-                    app = FaceAnalysis(name=model_id, providers=providers)
-                else:
-                    raise
-            app.prepare(ctx_id=0, det_size=(640, 640))
-            self._app = app
-            self._loaded_model_id = model_id
-            return self._app
+            return self._ensure_loaded_locked(model_id=model_id)
 
     def detect_faces(
         self, image_path: Path, model_id: str = "buffalo_l"
@@ -120,8 +123,9 @@ class FaceEngine:
         rgb_np = np.asarray(pil_im, dtype=np.uint8)
         bgr_np = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
 
-        app = self._ensure_loaded(model_id=model_id)
-        raw_faces = app.get(bgr_np)
+        with self._lock:
+            app = self._ensure_loaded_locked(model_id=model_id)
+            raw_faces = app.get(bgr_np)
         results: list[DetectedFaceData] = []
 
         for f in raw_faces:
@@ -1332,10 +1336,13 @@ def _match_faces(
 
 
 _FACE_ENGINE: FaceEngine | None = None
+_FACE_ENGINE_LOCK = threading.Lock()
 
 
 def get_face_engine() -> FaceEngine:
     global _FACE_ENGINE
     if _FACE_ENGINE is None:
-        _FACE_ENGINE = FaceEngine()
+        with _FACE_ENGINE_LOCK:
+            if _FACE_ENGINE is None:
+                _FACE_ENGINE = FaceEngine()
     return _FACE_ENGINE

@@ -2,7 +2,7 @@ import React from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import { Image } from 'expo-image'
 import { Check, Cloud, CloudCheck, CloudOff, Flag, Heart, Layers } from 'lucide-react-native'
-import type { MobileMediaItem } from '@contracts/types'
+import type { MobileMediaItem, MobileWorkspaceMode } from '@contracts/types'
 import { formatDuration } from '@contracts/types'
 import { buildMediaImageSource } from '@/api/client'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
@@ -16,6 +16,7 @@ export const MediaTile = React.memo(function MediaTile({
   size,
   selected,
   selectionMode,
+  workspace = 'shared',
   onPress,
   onLongPress,
 }: {
@@ -23,16 +24,18 @@ export const MediaTile = React.memo(function MediaTile({
   size: number
   selected?: boolean
   selectionMode?: boolean
+  workspace?: MobileWorkspaceMode
   onPress: () => void
   onLongPress?: () => void
 }) {
   const { colors } = useTheme()
-  const isOwner = useSessionStore((s) => s.meta?.preset === 'owner')
+  const meta = useSessionStore((s) => s.meta)
+  const isOwner = meta?.preset === 'owner'
   const showBackupBadge = useBackupStore((s) => s.prefs.showBackedUpBadge)
   // Per-media_id granular selector: only this tile re-renders if its own badge changes!
   const backupBadge = useBackupBadgeStore((s) => s.badgesByMediaId[item.id])
 
-  const source = buildMediaImageSource('thumb', item.id, item.updated_at)
+  const source = buildMediaImageSource('thumb', item.id, item.updated_at, workspace, meta?.roleId)
   const durationLabel = item.media_type === 'video' ? formatDuration(item.duration_sec) : ''
   const rawLabel =
     item.media_type === 'raw'
@@ -41,7 +44,12 @@ export const MediaTile = React.memo(function MediaTile({
         ? 'RAW+JPG'
         : ''
 
-  const showBadgePill = isOwner && showBackupBadge && backupBadge && backupBadge.kind !== 'none'
+  const badgeMatchesWorkspace =
+    !meta?.debugImpersonating &&
+    ((workspace === 'shared' && isOwner && !meta?.roleId) ||
+      (workspace === 'personal' && Boolean(meta?.roleId)))
+  const showBadgePill =
+    badgeMatchesWorkspace && showBackupBadge && backupBadge && backupBadge.kind !== 'none'
   const compactTile = size < 108
 
   return (
@@ -63,7 +71,7 @@ export const MediaTile = React.memo(function MediaTile({
         style={styles.img}
         contentFit="cover"
         transition={120}
-        recyclingKey={String(item.id)}
+        recyclingKey={`${workspace}:${meta?.roleId || 'owner'}:${item.id}`}
       />
 
       {rawLabel || (item.stack_count ?? 0) > 1 ? (

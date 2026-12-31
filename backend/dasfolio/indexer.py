@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import json
+import logging
 import os
 import threading
 import time
@@ -12,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import BootstrapConfig, RuntimeSettings, match_folder_tag_rules
 from .db import Database, utcnow_iso
@@ -21,13 +22,18 @@ from .geocoder import get_geocoder
 from .media_utils import (
     classify_media_type,
     compute_fast_hash,
+    dir_has_personal_vault_marker,
     extract_metadata_batch_exiftool,
     generate_webp_image,
+    is_path_under_excluded_prefixes,
     matches_exclude,
+    path_or_ancestor_has_personal_vault_marker,
     build_extracted_metadata,
 )
+
+logger = logging.getLogger(__name__)
 from .mobile_backup import record_presence_event, update_storage_inventory_state
-from .storage_coord import StorageQuiescingError
+from .storage_coord import StorageQuiescingError, canonical_volume_key
 from .volumes import (
     get_storage_backup_dir,
     get_storage_preview_cache_dir,
@@ -140,10 +146,15 @@ class ResumableIndexer:
         db: Database,
         bootstrap: BootstrapConfig,
         broadcaster: EventBroadcaster,
+        *,
+        workspace_id: str = "owner",
+        excluded_paths_provider: Callable[[dict[str, Any]], set[str]] | None = None,
     ) -> None:
         self.db = db
         self.bootstrap = bootstrap
         self.broadcaster = broadcaster
+        self.workspace_id = workspace_id
+        self.excluded_paths_provider = excluded_paths_provider
         self._lock = threading.RLock()
         self._pause_event = threading.Event()
         self._cancel_event = threading.Event()
@@ -593,15 +604,23 @@ class ResumableIndexer:
                         self._interpolate_gps_by_time(
                             st["id"], settings.gps_time_interpolation_hours
                         )
-                    run_folder_location_inference(self.db, storage_id=st["id"])
+                    run_folder_location_inference(
+                        self.db,
+                        storage_id=st["id"],
+                        match_storage_name=(self.workspace_id == "owner"),
+                    )
                     with self.db.write() as conn:
                         conn.execute(
                             "UPDATE storages SET last_synced_at = ?, updated_at = ? WHERE id = ?",
                             (utcnow_iso(), utcnow_iso(), st["id"]),
                         )
 
-                # Automated rotating online SQLite backup to DAS
-                if final_state == "completed" and settings.auto_backup_to_das:
+                # Automated rotating online SQLite backup to DAS (owner workspace only: never overwrite owner backups!)
+                if (
+                    self.workspace_id == "owner"
+                    and final_state == "completed"
+                    and settings.auto_backup_to_das
+                ):
                     with self._lock:
                         self._status.stage_label = "DAS 코어 DB 스냅샷 백업 중..."
                         self._emit_status()
@@ -658,12 +677,24 @@ class ResumableIndexer:
         root = Path(st["root_abs_path"])
         if not root.is_dir():
             return False
+        if self.workspace_id == "owner" and path_or_ancestor_has_personal_vault_marker(root):
+            logger.error("Refusing to index owner storage inside protected personal vault: %s", root)
+            return False
 
         try:
             custom_excludes = json.loads(st.get("exclude_patterns_json") or "[]")
         except Exception:
             custom_excludes = []
         exclude_patterns = list(settings.global_exclude_patterns) + list(custom_excludes)
+
+        excluded_prefixes: set[str] = set()
+        if self.workspace_id == "owner" and self.excluded_paths_provider is not None:
+            try:
+                excluded_prefixes = set(self.excluded_paths_provider(st) or ())
+            except Exception as exc:
+                # Fail-closed: never walk owner storage if protected personal-vault exclusions cannot be read
+                logger.error("Failed to load excluded personal vault paths (fail-closed): %s", exc)
+                return False
 
         # Snapshot existing DB items for this storage
         scan_started_at = utcnow_iso()
@@ -700,14 +731,19 @@ class ResumableIndexer:
             if rel_dir_path == ".":
                 rel_dir_path = ""
 
-            # Filter excluded subdirectories in-place
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if not matches_exclude(
-                    d, f"{rel_dir_path}/{d}".lstrip("/"), exclude_patterns
-                )
-            ]
+            # Filter excluded subdirectories in-place (including personal vault marker & protected prefixes)
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                sub_rel = f"{rel_dir_path}/{d}".lstrip("/")
+                if matches_exclude(d, sub_rel, exclude_patterns):
+                    continue
+                if self.workspace_id == "owner":
+                    if is_path_under_excluded_prefixes(sub_rel, excluded_prefixes):
+                        continue
+                    if dir_has_personal_vault_marker(Path(dirpath) / d):
+                        continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
 
             for fn in filenames:
                 rel_path = f"{rel_dir_path}/{fn}".lstrip("/")
@@ -1280,12 +1316,14 @@ class ResumableIndexer:
                 return {"ran": False, "reason": "storage_not_found", "processed": 0, "ok": 0, "failed": 0}
 
             st = dict(st_row)
-            vol_uuid = (st.get("volume_uuid") or "").strip() or None
-            if coord is not None and coord.is_quiescing(storage_id, vol_uuid):
-                return {"ran": False, "reason": "storage_quiescing", "processed": 0, "ok": 0, "failed": 0}
-
             is_online, resolved_root, _mount_path = resolve_storage_mount(st)
             root_path = Path(resolved_root).expanduser().resolve()
+            vol_key = canonical_volume_key(st.get("volume_uuid"), root_path)
+            if coord is not None and coord.is_quiescing(
+                storage_id, vol_key, workspace_id=self.workspace_id
+            ):
+                return {"ran": False, "reason": "storage_quiescing", "processed": 0, "ok": 0, "failed": 0}
+
             if not is_online or st.get("status") != "online" or not root_path.is_dir():
                 return {"ran": False, "reason": "storage_offline", "processed": 0, "ok": 0, "failed": 0}
 
@@ -1334,7 +1372,10 @@ class ResumableIndexer:
             if coord is not None:
                 try:
                     with coord.track_operation(
-                        storage_id, kind="targeted_index", volume_uuid=vol_uuid
+                        storage_id,
+                        kind="targeted_index",
+                        volume_uuid=vol_key,
+                        workspace_id=self.workspace_id,
                     ) as cancel_ev:
                         if cancel_ev.is_set():
                             return {"ran": False, "reason": "storage_quiescing", "processed": 0, "ok": 0, "failed": 0}
@@ -1502,6 +1543,8 @@ class ResumableIndexer:
     def run_das_backup_for_storage(
         self, st: dict[str, Any], keep_count: int = 5
     ) -> str | None:
+        if self.workspace_id != "owner":
+            return None
         settings = self.db.get_runtime_settings()
         backup_dir = get_storage_backup_dir(
             st, strict_das_readonly=settings.strict_das_readonly

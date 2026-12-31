@@ -14,6 +14,7 @@ import type {
   MobileBackupUploadInitResponse,
   MobileBackupUploadStatusResponse,
   MobileDashboardPayload,
+  MobileDebugRoleOption,
   MobileDirectoryItem,
   MobileFaceProposalItem,
   MobileFaceReviewItem,
@@ -29,6 +30,7 @@ import type {
   MobileStatusPayload,
   MobileTagItem,
   MobileTimelineBucket,
+  MobileWorkspaceMode,
   PairPollResponse,
   PairSubmitResponse,
 } from '@contracts/types'
@@ -52,25 +54,33 @@ type RevokedListener = (reason: string) => void
 
 let sessionQueue = new FaceQueue()
 export const getFaceQueue = () => sessionQueue
+export function resetFaceQueue(): void {
+  sessionQueue = new FaceQueue()
+}
 let _origin = ''
 let _token = ''
 let _serverId = ''
 let _catalogEpoch = 1
+let _debugRole: string | null = null
 let _onRevoked: RevokedListener | null = null
 
 export function configureMobileApi(params: {
-  origin: string
-  token: string
+  origin?: string
+  token?: string
   serverId?: string
   catalogEpoch?: number
+  debugRole?: string | null
   onRevoked?: RevokedListener | null
 }): void {
-  const previous = [_origin, _token, _serverId, _catalogEpoch]
-  _origin = params.origin.trim().replace(/\/+$/, '')
-  _token = params.token.trim()
+  const previous = [_origin, _token, _serverId, _catalogEpoch, _debugRole]
+  if (params.origin !== undefined) _origin = params.origin.trim().replace(/\/+$/, '')
+  if (params.token !== undefined) _token = params.token.trim()
   if (params.serverId !== undefined) _serverId = params.serverId
   if (params.catalogEpoch !== undefined) _catalogEpoch = params.catalogEpoch
-  if ([_origin, _token, _serverId, _catalogEpoch].some((v, i) => previous[i] !== v)) sessionQueue = new FaceQueue()
+  if (params.debugRole !== undefined) _debugRole = params.debugRole ? params.debugRole.trim() : null
+  if ([_origin, _token, _serverId, _catalogEpoch, _debugRole].some((v, i) => previous[i] !== v)) {
+    sessionQueue = new FaceQueue()
+  }
   if (params.onRevoked !== undefined) _onRevoked = params.onRevoked
 }
 
@@ -79,7 +89,26 @@ export function getApiOrigin(): string {
 }
 
 export function getAuthHeaders(): Record<string, string> {
-  return _token ? { Authorization: `Bearer ${_token}` } : {}
+  const headers: Record<string, string> = {}
+  if (_token) headers.Authorization = `Bearer ${_token}`
+  if (_debugRole) headers['X-Dasfolio-Debug-Role'] = _debugRole
+  return headers
+}
+
+export function withWorkspaceQuery(path: string, workspace?: MobileWorkspaceMode): string {
+  if (workspace !== 'personal') return path
+  const sep = path.includes('?') ? '&' : '?'
+  return `${path}${sep}workspace=personal`
+}
+
+export function buildWorkspaceCachePrefix(
+  workspace?: MobileWorkspaceMode,
+  workspaceId?: string | null,
+): string {
+  if (workspace === 'personal') {
+    return `personal:${workspaceId || 'ws'}`
+  }
+  return 'shared'
 }
 
 export function notifyMobileApiRevoked(code: string | undefined, detail: string): void {
@@ -92,30 +121,40 @@ export function buildMediaImageSource(
   kind: 'thumb' | 'preview' | 'face',
   id: number,
   updatedAt?: string,
+  workspace: MobileWorkspaceMode = 'shared',
+  workspaceId?: string | null,
 ) {
   if (isDemoOrigin(_origin)) {
     return buildDemoImageSource(kind, id)
   }
-  const path =
+  const basePath =
     kind === 'face'
       ? `${BASE}/faces/${id}/crop`
       : `${BASE}/media/${id}/${kind}`
+  const path = withWorkspaceQuery(basePath, workspace)
+  const wsScope = buildWorkspaceCachePrefix(workspace, workspaceId)
   return {
     uri: `${_origin}${path}`,
     headers: getAuthHeaders(),
-    cacheKey: `${_serverId}:${_catalogEpoch}:${kind}:${id}:${updatedAt || ''}`,
+    cacheKey: `${_serverId}:${_catalogEpoch}:${wsScope}:${kind}:${id}:${updatedAt || ''}`,
   }
 }
 
-export function buildVideoStreamSource(mediaId: number) {
+export function buildVideoStreamSource(
+  mediaId: number,
+  workspace: MobileWorkspaceMode = 'shared',
+) {
   return {
-    uri: `${_origin}${BASE}/media/${mediaId}/stream`,
+    uri: `${_origin}${withWorkspaceQuery(`${BASE}/media/${mediaId}/stream`, workspace)}`,
     headers: getAuthHeaders(),
   }
 }
 
-export function buildOriginalDownloadUrl(mediaId: number): string {
-  return `${_origin}${BASE}/media/${mediaId}/original`
+export function buildOriginalDownloadUrl(
+  mediaId: number,
+  workspace: MobileWorkspaceMode = 'shared',
+): string {
+  return `${_origin}${withWorkspaceQuery(`${BASE}/media/${mediaId}/original`, workspace)}`
 }
 
 export function buildBackupChunkUrl(uploadId: string, offset: number): string {
@@ -212,8 +251,9 @@ export const mobileApi = {
     return data
   },
 
-  // Authenticated session
+  // Authenticated session & Debug Role Preview
   getSession: () => request<MobileSessionInfo>('/session'),
+  getDebugRoles: () => request<{ roles: MobileDebugRoleOption[] }>('/debug/roles'),
   rotateSession: () =>
     request<{ token: string; token_id: string; expires_at: string }>('/session/rotate', {
       method: 'POST',
@@ -221,9 +261,12 @@ export const mobileApi = {
   logout: () => request<{ ok: boolean }>('/session', { method: 'DELETE' }),
 
   // Library & Browse
-  getDashboard: () => request<MobileDashboardPayload>('/dashboard'),
-  getTimelineBuckets: (filter?: MobileFilter) => {
+  getDashboard: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<MobileDashboardPayload>(withWorkspaceQuery('/dashboard', workspace)),
+  getTimelineBuckets: (filter?: MobileFilter, workspace: MobileWorkspaceMode = 'shared') => {
     const qs = new URLSearchParams()
+    const effWs = filter?.workspace || workspace
+    if (effWs === 'personal') qs.set('workspace', 'personal')
     if (filter) {
       if (filter.q) qs.set('q', filter.q)
       if (filter.media_type) qs.set('media_type', filter.media_type)
@@ -256,10 +299,15 @@ export const mobileApi = {
     const suffix = qs.toString()
     return request<{ buckets: MobileTimelineBucket[] }>(`/timeline/buckets${suffix ? `?${suffix}` : ''}`)
   },
-  getStatus: () => request<MobileStatusPayload>('/status'),
-  getFacets: () => request<MobileFacetsPayload>('/facets'),
-  listTags: (params: { category?: string; q?: string; limit?: number } = {}) => {
+  getStatus: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<MobileStatusPayload>(withWorkspaceQuery('/status', workspace)),
+  getFacets: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<MobileFacetsPayload>(withWorkspaceQuery('/facets', workspace)),
+  listTags: (
+    params: { category?: string; q?: string; limit?: number; workspace?: MobileWorkspaceMode } = {},
+  ) => {
     const qs = new URLSearchParams()
+    if (params.workspace === 'personal') qs.set('workspace', 'personal')
     if (params.category) qs.set('category', params.category)
     if (params.q) qs.set('q', params.q)
     if (params.limit) qs.set('limit', String(params.limit))
@@ -267,6 +315,7 @@ export const mobileApi = {
     return request<{ tags: MobileTagItem[] }>(`/tags${suffix ? `?${suffix}` : ''}`)
   },
   getMapClusters: (params: {
+    workspace?: MobileWorkspaceMode
     north?: number
     south?: number
     east?: number
@@ -287,9 +336,15 @@ export const mobileApi = {
     const suffix = qs.toString()
     return request<MobileMapClustersPayload>(`/map/clusters${suffix ? `?${suffix}` : ''}`)
   },
-  getRawSummary: () => request<MobileRawSummaryPayload>('/raw/summary'),
-  getDirectories: (storageId?: number, albumId?: number) => {
+  getRawSummary: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<MobileRawSummaryPayload>(withWorkspaceQuery('/raw/summary', workspace)),
+  getDirectories: (
+    storageId?: number,
+    albumId?: number,
+    workspace: MobileWorkspaceMode = 'shared',
+  ) => {
     const params = new URLSearchParams()
+    if (workspace === 'personal') params.set('workspace', 'personal')
     if (storageId != null) params.set('storage_id', String(storageId))
     if (albumId != null) params.set('album_id', String(albumId))
     const qs = params.toString()
@@ -303,37 +358,46 @@ export const mobileApi = {
     offset = 0,
     stackSimilar = true,
     signal?: AbortSignal,
-  ) =>
-    request<MobileMediaPage>('/search', {
+    workspace?: MobileWorkspaceMode,
+  ) => {
+    const effWs = workspace || filter.workspace || 'shared'
+    const { workspace: _omitWs, ...cleanFilter } = filter
+    return request<MobileMediaPage>(withWorkspaceQuery('/search', effWs), {
       method: 'POST',
-      body: JSON.stringify({ ...filter, limit, offset, ...(stackSimilar ? { stack_similar: true } : {}) }),
+      body: JSON.stringify({ ...cleanFilter, limit, offset, ...(stackSimilar ? { stack_similar: true } : {}) }),
       signal,
-    }),
+    })
+  },
 
   semanticSearch: (
     q: string,
     limit = 60,
     filters?: MobileFilter,
     signal?: AbortSignal,
-  ) =>
-    request<MobileMediaPage>('/search/semantic', {
+    workspace?: MobileWorkspaceMode,
+  ) => {
+    const effWs = workspace || filters?.workspace || 'shared'
+    return request<MobileMediaPage>(withWorkspaceQuery('/search/semantic', effWs), {
       method: 'POST',
       body: JSON.stringify({ q, limit, filters, stack_similar: true }),
       signal,
-    }),
+    })
+  },
 
-  getPhotoStack: (id: number) =>
+  getPhotoStack: (id: number, workspace: MobileWorkspaceMode = 'shared') =>
     request<{ id: number; filename: string; kind: 'original' | 'exact' | 'similar' }[]>(
-      `/media/${id}/similar`,
+      withWorkspaceQuery(`/media/${id}/similar`, workspace),
     ),
   getMediaDetail: async (
     mediaId: number,
+    workspace: MobileWorkspaceMode = 'shared',
   ): Promise<{ item: MobileMediaDetail; etag: string | null }> => {
+    const path = withWorkspaceQuery(`/media/${mediaId}`, workspace)
     if (isDemoOrigin(_origin)) {
-      const item = await handleDemoRequest<MobileMediaDetail>(`/media/${mediaId}`, {})
+      const item = await handleDemoRequest<MobileMediaDetail>(path, {})
       return { item, etag: null }
     }
-    const { data, etag } = await rawRequest<MobileMediaDetail>(_origin, `/media/${mediaId}`)
+    const { data, etag } = await rawRequest<MobileMediaDetail>(_origin, path)
     return { item: data, etag }
   },
 
@@ -345,108 +409,174 @@ export const mobileApi = {
       pick_flag?: 'none' | 'pick' | 'reject'
     },
     ifMatch?: string | null,
+    workspace: MobileWorkspaceMode = 'shared',
   ) =>
-    request<{ ok: boolean }>(`/media/${mediaId}`, {
+    request<{ ok: boolean }>(withWorkspaceQuery(`/media/${mediaId}`, workspace), {
       method: 'PATCH',
       headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
       body: JSON.stringify(payload),
     }),
 
-  editMetadata: (payload: { media_ids: number[]; capture_date?: string; place_name?: string; write_originals?: boolean }) =>
-    request<{ updated: number }>('/media/metadata', {
+  editMetadata: (
+    payload: { media_ids: number[]; capture_date?: string; place_name?: string; write_originals?: boolean },
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ updated: number }>(withWorkspaceQuery('/media/metadata', workspace), {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  batchMedia: (payload: {
-    media_ids: number[]
-    favorite?: boolean
-    rating?: number
-    pick_flag?: 'none' | 'pick' | 'reject'
-    add_tags?: string[]
-    remove_tag_ids?: number[]
-    add_album_id?: number
-    remove_album_id?: number
-  }) =>
-    request<{ updated: number }>('/media/batch', {
+  batchMedia: (
+    payload: {
+      media_ids: number[]
+      favorite?: boolean
+      rating?: number
+      pick_flag?: 'none' | 'pick' | 'reject'
+      add_tags?: string[]
+      remove_tag_ids?: number[]
+      add_album_id?: number
+      remove_album_id?: number
+    },
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ updated: number }>(withWorkspaceQuery('/media/batch', workspace), {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  dismissAILocation: (mediaId: number) =>
-    request<{ ok: boolean }>(`/media/${mediaId}/ai-location`, { method: 'DELETE' }),
+  dismissAILocation: (mediaId: number, workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ ok: boolean }>(withWorkspaceQuery(`/media/${mediaId}/ai-location`, workspace), {
+      method: 'DELETE',
+    }),
 
   // Albums & Smart Categories
-  listAlbums: () => request<{ albums: MobileAlbumItem[] }>('/albums'),
-  createAlbum: (name: string, description = '', media_ids: number[] = []) =>
-    request<{ album_id: number; added: number }>('/albums', {
+  listAlbums: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ albums: MobileAlbumItem[] }>(withWorkspaceQuery('/albums', workspace)),
+  createAlbum: (
+    name: string,
+    description = '',
+    media_ids: number[] = [],
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ album_id: number; added: number }>(withWorkspaceQuery('/albums', workspace), {
       method: 'POST',
       body: JSON.stringify({ name, description, media_ids }),
     }),
-  saveAlbumFromFilter: (payload: {
-    auto_add?: boolean
-    recursive?: boolean
-    mode: 'create' | 'append'
-    album_id?: number | null
-    name?: string | null
-    description?: string
-    filter?: MobileFilter
-    media_ids?: number[] | null
-  }) =>
-    request<{ album_id: number; added: number }>('/albums/save-from-filter', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  saveAlbumFromFilter: (
+    payload: {
+      auto_add?: boolean
+      recursive?: boolean
+      mode: 'create' | 'append'
+      album_id?: number | null
+      name?: string | null
+      description?: string
+      filter?: MobileFilter
+      media_ids?: number[] | null
+    },
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ album_id: number; added: number }>(
+      withWorkspaceQuery('/albums/save-from-filter', workspace),
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  addToAlbum: (albumId: number, mediaId: number, workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ ok: boolean }>(withWorkspaceQuery(`/albums/${albumId}/items/${mediaId}`, workspace), {
+      method: 'PUT',
     }),
-  addToAlbum: (albumId: number, mediaId: number) =>
-    request<{ ok: boolean }>(`/albums/${albumId}/items/${mediaId}`, { method: 'PUT' }),
-  removeFromAlbum: (albumId: number, mediaId: number) =>
-    request<{ ok: boolean }>(`/albums/${albumId}/items/${mediaId}`, { method: 'DELETE' }),
-  deleteAlbum: (albumId: number) =>
-    request<{ ok: boolean }>(`/albums/${albumId}`, { method: 'DELETE' }),
+  removeFromAlbum: (albumId: number, mediaId: number, workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ ok: boolean }>(withWorkspaceQuery(`/albums/${albumId}/items/${mediaId}`, workspace), {
+      method: 'DELETE',
+    }),
+  deleteAlbum: (albumId: number, workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ ok: boolean }>(withWorkspaceQuery(`/albums/${albumId}`, workspace), {
+      method: 'DELETE',
+    }),
 
-  listSmartCategories: () => request<{ categories: MobileSmartCategoryItem[] }>('/smart-categories'),
-  createSmartCategory: (name: string, filter: MobileFilter, icon = 'sparkles') =>
-    request<{ id: number }>('/smart-categories', {
+  listSmartCategories: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ categories: MobileSmartCategoryItem[] }>(
+      withWorkspaceQuery('/smart-categories', workspace),
+    ),
+  createSmartCategory: (
+    name: string,
+    filter: MobileFilter,
+    icon = 'sparkles',
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ id: number }>(withWorkspaceQuery('/smart-categories', workspace), {
       method: 'POST',
       body: JSON.stringify({ name, filter, icon }),
     }),
-  deleteSmartCategory: (catId: number) =>
-    request<{ ok: boolean }>(`/smart-categories/${catId}`, { method: 'DELETE' }),
+  deleteSmartCategory: (catId: number, workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ ok: boolean }>(withWorkspaceQuery(`/smart-categories/${catId}`, workspace), {
+      method: 'DELETE',
+    }),
 
   // People & Face Review
-  renamePerson: (id: number, name: string, expectedName: string) =>
-    request<{ ok: boolean }>(`/people/${id}`, {
+  renamePerson: (
+    id: number,
+    name: string,
+    expectedName: string,
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ ok: boolean }>(withWorkspaceQuery(`/people/${id}`, workspace), {
       method: 'PATCH',
       body: JSON.stringify({ name, expected_name: expectedName }),
     }),
-  listPeople: () => request<{ people: MobilePersonItem[] }>('/people'),
-  getReIDStatus: () =>
-    request<import('../../../packages/shared/faceQueue').ReIDStatus>('/faces/reid/status'),
-  getFaceProposals: (maxProposals = 100, offset = 0) =>
-    request<{ proposals: MobileFaceProposalItem[]; total?: number; refreshing?: boolean; paused?: boolean }>(`/faces/proposals?cached=true&max_proposals=${maxProposals}&offset=${offset}`),
-  ignoreFaceProposal: (face_ids: number[]) =>
-    request<{ ok: boolean; processed: number; skipped: number }>('/faces/proposals/ignore', {
-      method: 'POST',
-      body: JSON.stringify({ face_ids }),
-    }),
-  getFaceReviewQueue: (limit = 60) =>
-    request<{ items: MobileFaceReviewItem[] }>(`/faces/review-queue?limit=${limit}`),
-  labelFace: (payload: {
-    face_id: number
-    name?: string
-    person_id?: number
-    add_as_prototype?: boolean
-  }) =>
-    request<{ ok: boolean; person_id: number | null }>('/faces/label', {
-      method: 'POST',
-      body: JSON.stringify({ ...payload, background_reid: true }),
-    }),
+  listPeople: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ people: MobilePersonItem[] }>(withWorkspaceQuery('/people', workspace)),
+  getReIDStatus: (workspace: MobileWorkspaceMode = 'shared') =>
+    request<import('../../../packages/shared/faceQueue').ReIDStatus>(
+      withWorkspaceQuery('/faces/reid/status', workspace),
+    ),
+  getFaceProposals: (
+    maxProposals = 100,
+    offset = 0,
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ proposals: MobileFaceProposalItem[]; total?: number; refreshing?: boolean; paused?: boolean }>(
+      withWorkspaceQuery(
+        `/faces/proposals?cached=true&max_proposals=${maxProposals}&offset=${offset}`,
+        workspace,
+      ),
+    ),
+  ignoreFaceProposal: (face_ids: number[], workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ ok: boolean; processed: number; skipped: number }>(
+      withWorkspaceQuery('/faces/proposals/ignore', workspace),
+      {
+        method: 'POST',
+        body: JSON.stringify({ face_ids }),
+      },
+    ),
+  getFaceReviewQueue: (limit = 60, workspace: MobileWorkspaceMode = 'shared') =>
+    request<{ items: MobileFaceReviewItem[] }>(
+      withWorkspaceQuery(`/faces/review-queue?limit=${limit}`, workspace),
+    ),
+  labelFace: (
+    payload: {
+      face_id: number
+      name?: string
+      person_id?: number
+      add_as_prototype?: boolean
+    },
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{ ok: boolean; person_id: number | null }>(
+      withWorkspaceQuery('/faces/label', workspace),
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, background_reid: true }),
+      },
+    ),
   reviewFace: (
     faceId: number,
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
     expected_person_id?: number,
+    workspace: MobileWorkspaceMode = 'shared',
   ) =>
-    request<{ ok: boolean }>(`/faces/${faceId}/review`, {
+    request<{ ok: boolean }>(withWorkspaceQuery(`/faces/${faceId}/review`, workspace), {
       method: 'POST',
       body: JSON.stringify({ action, expected_person_id, background_reid: true }),
     }),
@@ -454,11 +584,15 @@ export const mobileApi = {
     face_ids: number[],
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
     expected_people?: Record<number, number>,
+    workspace: MobileWorkspaceMode = 'shared',
   ) =>
-    request<{ ok: boolean; processed: number }>('/faces/review/batch', {
-      method: 'POST',
-      body: JSON.stringify({ face_ids, action, expected_people, background_reid: true }),
-    }),
+    request<{ ok: boolean; processed: number }>(
+      withWorkspaceQuery('/faces/review/batch', workspace),
+      {
+        method: 'POST',
+        body: JSON.stringify({ face_ids, action, expected_people, background_reid: true }),
+      },
+    ),
 
   // Indexer controls (owner)
   pauseIndexer: () => request<MobileStatusPayload>('/indexer/pause', { method: 'POST' }),

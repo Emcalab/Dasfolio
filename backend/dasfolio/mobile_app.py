@@ -1,4 +1,5 @@
 """Isolated, allowlisted mobile API over the desktop's shared state."""
+import contextvars
 import mimetypes
 import sqlite3
 from contextlib import ExitStack, contextmanager
@@ -42,7 +43,7 @@ BASE = "/api/mobile/v1"
 MOBILE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
     (method, BASE + "/" + path)
     for method, paths in {
-        "GET": """health session dashboard timeline/buckets media media/{media_id}
+        "GET": """health session debug/roles dashboard timeline/buckets media media/{media_id}
             media/{media_id}/similar media/{media_id}/thumb media/{media_id}/preview media/{media_id}/stream
             media/{media_id}/original facets tags map/clusters raw/summary directories albums smart-categories
             people faces/{face_id}/crop faces/proposals faces/review-queue faces/reid/status status audit/summary changes
@@ -219,6 +220,7 @@ class Changes(BaseModel):
 
 class Filters(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    workspace: Literal["shared", "personal"] | None = None
     q: str = Field("", max_length=256, validation_alias=AliasChoices("q", "query"))
     media_type: str | None = None
     raw_ext: str | None = None
@@ -410,17 +412,202 @@ def inside(base, relative):
     return path
 
 
-def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> FastAPI:
+class _AIWorkerWorkspaceProxy:
+    """Routes .reid / queue_reid to the active personal workspace's ReIDQueue while dynamically delegating to owner's ai_worker."""
+
+    def __init__(self, owner_state: AppState, get_ws):
+        self._owner_state = owner_state
+        self._get_ws = get_ws
+
+    @property
+    def _owner_ai(self):
+        return getattr(self._owner_state, "ai_worker", None)
+
+    @property
+    def reid(self):
+        ws = self._get_ws()
+        if ws is not None:
+            return ws.reid_queue
+        ai = self._owner_ai
+        return ai.reid if ai is not None else None
+
+    def queue_reid(self, db=None):
+        ws = self._get_ws()
+        if ws is not None:
+            target_db = db if db is not None else ws.db
+            ai = self._owner_ai
+            analysis = getattr(ai, "_thread", None) if ai is not None else None
+            return ws.reid_queue.enqueue(target_db, analysis)
+        return self._owner_ai.queue_reid(db)
+
+    def __getattr__(self, name: str):
+        ai = self._owner_ai
+        if ai is None:
+            raise AttributeError(name)
+        return getattr(ai, name)
+
+
+class _WorkspaceStateProxy:
+    """Request-scoped proxy over AppState that isolates db/bootstrap/indexer/mobile_backup/reid per workspace."""
+
+    def __init__(self, owner_state: AppState, ws_var: contextvars.ContextVar):
+        self._owner = owner_state
+        self._ws_var = ws_var
+        self._ai_proxy = _AIWorkerWorkspaceProxy(owner_state, ws_var.get)
+
+    @property
+    def workspace_id(self) -> str:
+        ws = self._ws_var.get()
+        return ws.workspace_id if ws is not None else "owner"
+
+    @property
+    def db(self):
+        ws = self._ws_var.get()
+        return ws.db if ws is not None else self._owner.db
+
+    @property
+    def bootstrap(self):
+        ws = self._ws_var.get()
+        return ws.bootstrap if ws is not None else self._owner.bootstrap
+
+    @property
+    def indexer(self):
+        ws = self._ws_var.get()
+        return ws.indexer if ws is not None else self._owner.indexer
+
+    @property
+    def mobile_backup(self):
+        ws = self._ws_var.get()
+        return ws.mobile_backup if ws is not None else self._owner.mobile_backup
+
+    @property
+    def face_admission(self):
+        ws = self._ws_var.get()
+        return ws.face_admission if ws is not None else self._owner.face_admission
+
+    @property
+    def ai_worker(self):
+        if self._ws_var.get() is None and getattr(self._owner, "ai_worker", None) is None:
+            return None
+        return self._ai_proxy
+
+    def __getattr__(self, name: str):
+        return getattr(self._owner, name)
+
+
+def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, redirect_slashes=False,
                   openapi_url=BASE + "/openapi.json" if include_openapi else None)
-    security = state.mobile_security
-    coord = state.storage_coord
-    backup_service = getattr(state, "mobile_backup", None)
+    active_ws_var: contextvars.ContextVar = contextvars.ContextVar("dasfolio_mobile_active_ws", default=None)
+    active_ws_mode_var: contextvars.ContextVar[str] = contextvars.ContextVar("dasfolio_mobile_ws_mode", default="shared")
+    state = _WorkspaceStateProxy(owner_state, active_ws_var)
+    security = owner_state.mobile_security
+    coord = owner_state.storage_coord
+    backup_service = getattr(owner_state, "mobile_backup", None)
     if backup_service is None:
         backup_service = MobileBackupService(
-            state.db, coord, state.indexer, getattr(state, "broadcaster", None)
+            owner_state.db, coord, owner_state.indexer, getattr(owner_state, "broadcaster", None)
         )
-        state.mobile_backup = backup_service
+        owner_state.mobile_backup = backup_service
+
+    def _face_admission_register():
+        yield from state.face_admission.register()
+
+    def _resolve_device_from_headers(authorization: str, debug_role: str | None) -> AuthenticatedDevice:
+        scheme, _, token = (authorization or "").partition(" ")
+        dev = security.authenticate_token(token.strip() if scheme.lower() == "bearer" else "")
+        if debug_role:
+            dev = security.apply_debug_role_override(dev, debug_role)
+        return dev
+
+    @app.middleware("http")
+    async def workspace_and_debug_middleware(request: Request, call_next):
+        path = request.url.path
+        method = request.method.upper()
+        auth_header = request.headers.get("authorization", "")
+        debug_role = request.headers.get("x-dasfolio-debug-role")
+        raw_ws = (request.query_params.get("workspace") or "").strip().lower()
+        if raw_ws and raw_ws not in ("shared", "personal"):
+            return JSONResponse({"detail": "Invalid workspace parameter", "code": "INVALID_WORKSPACE"}, 400)
+
+        # Public unauthenticated routes bypass workspace resolution
+        if not auth_header.strip() or path in (
+            BASE + "/health",
+            BASE + "/pair/submit",
+            BASE + "/pair/poll",
+            BASE + "/openapi.json",
+        ):
+            return await call_next(request)
+
+        try:
+            dev = _resolve_device_from_headers(auth_header, debug_role)
+        except AuthError as err:
+            return JSONResponse({"detail": err.message, "code": err.code}, err.status_code)
+        request.state.dasfolio_device = dev
+
+        # Enforce strict Read-Only mode for owner Debug Role Preview!
+        if dev.debug_impersonating:
+            is_readonly_post = method == "POST" and path in (
+                BASE + "/search",
+                BASE + "/search/semantic",
+            )
+            is_blocked_get = method == "GET" and path == BASE + "/backup/presence/changes"
+            if (method in ("POST", "PUT", "PATCH", "DELETE") and not is_readonly_post) or is_blocked_get:
+                return JSONResponse(
+                    {
+                        "detail": "디버그 미리보기(읽기 전용) 중에는 변경이나 백업 동기화를 실행할 수 없습니다.",
+                        "code": "DEBUG_PREVIEW_READONLY",
+                    },
+                    403,
+                )
+
+        # Determine workspace mode: /backup/* for custom roles is ALWAYS forced to personal!
+        is_backup_route = path.startswith(BASE + "/backup/")
+        if is_backup_route and dev.role_id is not None:
+            if raw_ws == "shared":
+                return JSONResponse(
+                    {
+                        "detail": "커스텀 권한 기기는 개인 백업 워크스페이스만 사용할 수 있습니다.",
+                        "code": "FORBIDDEN",
+                    },
+                    403,
+                )
+            ws_mode = "personal"
+        else:
+            ws_mode = raw_ws or "shared"
+
+        if ws_mode == "personal":
+            if not dev.role_id:
+                return JSONResponse(
+                    {
+                        "detail": "이 계정에는 개인 보관함 워크스페이스가 설정되어 있지 않습니다.",
+                        "code": "NO_PERSONAL_WORKSPACE",
+                    },
+                    403,
+                )
+            wm = getattr(owner_state, "workspace_manager", None)
+            if wm is None:
+                return JSONResponse(
+                    {"detail": "개인 워크스페이스 관리자가 초기화되지 않았습니다.", "code": "WORKSPACE_UNAVAILABLE"},
+                    503,
+                )
+            try:
+                with wm.lease(dev.role_id) as ws_rt:
+                    tok_ws = active_ws_var.set(ws_rt)
+                    tok_mode = active_ws_mode_var.set("personal")
+                    try:
+                        return await call_next(request)
+                    finally:
+                        active_ws_mode_var.reset(tok_mode)
+                        active_ws_var.reset(tok_ws)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, exc.status_code)
+
+        tok_mode = active_ws_mode_var.set("shared")
+        try:
+            return await call_next(request)
+        finally:
+            active_ws_mode_var.reset(tok_mode)
 
     @app.exception_handler(AuthError)
     async def auth_error(request, err):
@@ -438,22 +625,46 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
     async def quiescing(request, err):
         return JSONResponse({"detail": "Storage unavailable"}, 503)
 
-    def authenticate(authorization: str = Header("")) -> AuthenticatedDevice:
-        scheme, _, token = authorization.partition(" ")
-        return security.authenticate_token(token.strip() if scheme.lower() == "bearer" else "")
+    def authenticate(
+        request: Request,
+        authorization: str = Header(""),
+        debug_role: str | None = Header(default=None, alias="X-Dasfolio-Debug-Role"),
+    ) -> AuthenticatedDevice:
+        cached = getattr(request.state, "dasfolio_device", None)
+        dev = cached if cached is not None else _resolve_device_from_headers(authorization, debug_role)
+        ws = active_ws_var.get()
+        if ws is not None and dev.role_id != ws.workspace_id:
+            raise HTTPException(409, "워크스페이스 바인딩이 변경되었습니다.")
+        return dev
 
     def recheck(request, device):
-        # A revoke, preset downgrade, scope change, or catalog swap may have completed while waiting for a lock.
-        current = authenticate(request.headers.get("authorization", ""))
+        # A revoke, preset downgrade, scope change, role change, or catalog swap may have completed while waiting for a lock.
+        current = _resolve_device_from_headers(
+            request.headers.get("authorization", ""),
+            request.headers.get("x-dasfolio-debug-role"),
+        )
         if (
             current.catalog_epoch != device.catalog_epoch
             or current.scopes != device.scopes
             or current.preset != device.preset
+            or current.role_id != device.role_id
+            or current.workspace_id != device.workspace_id
+            or current.pinned_backup_storage_id != device.pinned_backup_storage_id
+            or current.pinned_backup_subdir != device.pinned_backup_subdir
+            or current.debug_impersonating != device.debug_impersonating
         ):
             raise HTTPException(409)
 
     def scoped(scope):
         def check(device=Depends(authenticate)):
+            # Inside a custom role's OWN personal catalog (non-debug), allow curate:write & people:review
+            if (
+                active_ws_mode_var.get() == "personal"
+                and device.role_id is not None
+                and not device.debug_impersonating
+                and scope in ("curate:write", "people:review")
+            ):
+                return device
             require(device, scope)
             return device
         return Depends(check)
@@ -477,7 +688,43 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     @app.get(BASE + "/session")
     def session(device=Depends(authenticate)):
-        return device
+        return {
+            "device_id": device.device_id,
+            "display_name": device.display_name,
+            "platform": device.platform,
+            "preset": device.preset,
+            "scopes": sorted(device.scopes),
+            "token_id": device.token_id,
+            "expires_at": device.expires_at,
+            "server_id": device.server_id,
+            "catalog_epoch": device.catalog_epoch,
+            "role_id": device.role_id,
+            "role_name": device.role_name,
+            "workspace_id": device.workspace_id,
+            "pinned_backup_storage_id": device.pinned_backup_storage_id,
+            "pinned_backup_subdir": device.pinned_backup_subdir,
+            "real_preset": device.real_preset,
+            "debug_impersonating": device.debug_impersonating,
+            "workspace_capabilities": {
+                "shared": {
+                    "can_curate": (not device.debug_impersonating) and ("curate:write" in device.scopes),
+                    "can_review_people": (not device.debug_impersonating) and ("people:review" in device.scopes),
+                    "can_upload": (not device.debug_impersonating) and (device.preset == "owner") and ("upload:append" in device.scopes),
+                },
+                "personal": {
+                    "enabled": device.role_id is not None,
+                    "can_curate": (not device.debug_impersonating) and (device.role_id is not None),
+                    "can_review_people": (not device.debug_impersonating) and (device.role_id is not None),
+                    "can_upload": (not device.debug_impersonating) and (device.role_id is not None) and ("upload:append" in device.scopes),
+                },
+            },
+        }
+
+    @app.get(BASE + "/debug/roles")
+    def debug_roles(device=Depends(authenticate)):
+        if device.real_preset != "owner":
+            raise AuthError("FORBIDDEN", "소유자 기기만 디버그 권한 목록을 조회할 수 있습니다.", 403)
+        return {"roles": security.list_debug_role_options()}
 
     @app.post(BASE + "/session/rotate")
     def rotate(device=Depends(authenticate)):
@@ -519,7 +766,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                         (*args, req.limit, req.offset),
                     )
                 ]
-            if device.preset == "owner":
+            if device.preset == "owner" or active_ws_mode_var.get() == "personal":
                 attach_backup_members(
                     conn,
                     item_dicts,
@@ -561,7 +808,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                 group = groups.get(row["id"])
                 if group:
                     row.update(stack_count=len(group))
-            if device.preset == "owner":
+            if device.preset == "owner" or active_ws_mode_var.get() == "personal":
                 attach_backup_members(
                     conn,
                     found,
@@ -605,7 +852,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             online_ids = online_storage_ids(conn)
             response.headers["ETag"] = etag(device, row)
             row_dict = dict(row)
-            if device.preset == "owner":
+            if device.preset == "owner" or active_ws_mode_var.get() == "personal":
                 attach_backup_members(
                     conn,
                     [row_dict],
@@ -681,7 +928,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         else:
             conn.execute("DELETE FROM album_items WHERE album_id=? AND media_id=?", (aid, mid))
 
-    @app.post(BASE + "/media/metadata", dependencies=[Depends(state.face_admission.register)])
+    @app.post(BASE + "/media/metadata", dependencies=[Depends(_face_admission_register)])
     def edit_metadata(req: MetadataEdit, request: Request, device=curate):
         if not req.capture_date and not req.place_name:
             raise HTTPException(422, "수정할 날짜나 장소명을 입력해 주세요.")
@@ -724,7 +971,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                     sid = row["storage_id"]
                     if sid not in mounts:
                         cancelled = stack.enter_context(
-                            coord.track_read(sid, device.device_id, volume_uuid=storage.get("volume_uuid"))
+                            coord.track_read(sid, device.device_id, workspace_id=state.workspace_id, volume_uuid=storage.get("volume_uuid"))
                         )
                         online, root, _ = resolve_storage_mount(storage)
                         if not online:
@@ -832,7 +1079,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         row, storage = source(media_id)
         if row["thumb_location"] != "das":
             return local_thumb(row, device)
-        with coord.track_read(row["storage_id"], device.device_id, volume_uuid=storage.get("volume_uuid")):
+        with coord.track_read(row["storage_id"], device.device_id, workspace_id=state.workspace_id, volume_uuid=storage.get("volume_uuid")):
             recheck(request, device)
             online, root, mount = resolve_storage_mount(storage)
             if not online:
@@ -843,9 +1090,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
 
     @app.get(BASE + "/media/{media_id}/preview")
     def preview(media_id: int, request: Request, device=scoped("preview:read")):
-        with coord.get_preview_lock(media_id):
+        with coord.get_preview_lock(media_id, workspace_id=state.workspace_id):
             row, storage = source(media_id)
-            with coord.track_read(row["storage_id"], device.device_id, volume_uuid=storage.get("volume_uuid")) as cancelled:
+            with coord.track_read(row["storage_id"], device.device_id, workspace_id=state.workspace_id, volume_uuid=storage.get("volume_uuid")) as cancelled:
                 recheck(request, device)
                 name = f'mobile-{device.catalog_epoch}-{media_id}-{row["mtime_ns"]}.webp'
                 target = inside(state.bootstrap.local_preview_dir, name)
@@ -882,7 +1129,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             raise HTTPException(404)
         with ExitStack() as stack:
             cancelled = stack.enter_context(
-                coord.track_read(row["storage_id"], device.device_id, volume_uuid=storage.get("volume_uuid"))
+                coord.track_read(row["storage_id"], device.device_id, workspace_id=state.workspace_id, volume_uuid=storage.get("volume_uuid"))
             )
             recheck(request, device)
             online, root, _ = resolve_storage_mount(storage)
@@ -1440,7 +1687,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                 raise HTTPException(404)
         return {"ok": True}
 
-    @app.patch(BASE + "/people/{person_id}", dependencies=[Depends(state.face_admission.register)])
+    @app.patch(BASE + "/people/{person_id}", dependencies=[Depends(_face_admission_register)])
     def edit_person(person_id: int, req: PersonRename, request: Request, device=review):
         from .person_edit import rename_person
 
@@ -1570,7 +1817,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
                         result.append((dfid, int(dr["mid"]), dr["person_id"]))
         return result
 
-    @app.post(BASE + "/faces/label", dependencies=[Depends(state.face_admission.register)])
+    @app.post(BASE + "/faces/label", dependencies=[Depends(_face_admission_register)])
     def label(req: FaceLabelReq, device=review):
         db = state.db
         with db.write() as conn:
@@ -1600,7 +1847,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             )
         return res
 
-    @app.post(BASE + "/faces/proposals/ignore", dependencies=[Depends(state.face_admission.register)])
+    @app.post(BASE + "/faces/proposals/ignore", dependencies=[Depends(_face_admission_register)])
     def ignore_proposal(req: IgnoreProposalReq, device=review):
         ids = set(req.face_ids)
         with state.db.write() as conn:
@@ -1614,7 +1861,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             """, [(fid,) for fid in ids]).rowcount
         return {"ok": True, "processed": processed, "skipped": len(ids) - processed}
 
-    @app.post(BASE + "/faces/review/batch", dependencies=[Depends(state.face_admission.register)])
+    @app.post(BASE + "/faces/review/batch", dependencies=[Depends(_face_admission_register)])
     def review_faces_batch(req: FaceBatchReviewReq, device=review):
         processed = 0
         db = state.db
@@ -1643,7 +1890,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             )
         return {"ok": True, "processed": processed}
 
-    @app.post(BASE + "/faces/{face_id}/review", dependencies=[Depends(state.face_admission.register)])
+    @app.post(BASE + "/faces/{face_id}/review", dependencies=[Depends(_face_admission_register)])
     def review_face(face_id: int, req: FaceReviewReq, device=review):
         db = state.db
         with db.write() as conn:
@@ -1708,9 +1955,9 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         return status(device)
 
     def check_storage(storage_id=None):
-        if coord.is_quiescing(storage_id):
+        if coord.is_quiescing(storage_id, workspace_id=state.workspace_id):
             raise StorageQuiescingError()
-        if storage_id is None and any(coord.is_quiescing(r["id"]) for r in rows("SELECT id FROM storages")):
+        if storage_id is None and any(coord.is_quiescing(r["id"], workspace_id=state.workspace_id) for r in rows("SELECT id FROM storages")):
             raise StorageQuiescingError()
 
     @app.post(BASE + "/indexer/resume")
@@ -1732,35 +1979,60 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
             count(full_sha256)-count(DISTINCT full_sha256) duplicate_files
             FROM media_items m WHERE {VISIBLE}""")[0]}
 
-    # -------------------- PER-DEVICE AUTO PHOTO BACKUP (OWNER ONLY) --------------------
+    # -------------------- PER-DEVICE AUTO PHOTO BACKUP (OWNER & CUSTOM BACKUP ROLES) --------------------
 
-    def require_owner(device: AuthenticatedDevice) -> AuthenticatedDevice:
-        if device.preset != "owner":
-            raise AuthError("FORBIDDEN", "소유자 기기만 자동 백업 기능을 사용할 수 있습니다.", 403)
-        return device
+    def require_backup_capable(device: AuthenticatedDevice) -> AuthenticatedDevice:
+        if device.preset == "owner":
+            return device
+        if device.role_id is not None and device.pinned_backup_storage_id is not None and "upload:append" in device.scopes:
+            return device
+        raise AuthError("FORBIDDEN", "백업 권한이 있는 기기만 사진 백업 기능을 사용할 수 있습니다.", 403)
 
-    def owner_library(device=Depends(authenticate)) -> AuthenticatedDevice:
-        require_owner(device)
+    def backup_library(device=Depends(authenticate)) -> AuthenticatedDevice:
+        require_backup_capable(device)
         require(device, "library:read")
         return device
 
-    def owner_upload(device=Depends(authenticate)) -> AuthenticatedDevice:
-        require_owner(device)
+    def backup_upload(device=Depends(authenticate)) -> AuthenticatedDevice:
+        require_backup_capable(device)
         require(device, "library:read")
         require(device, "upload:append")
         return device
 
+    def _resolve_backup_storage_id(device: AuthenticatedDevice, requested_storage_id: int) -> int:
+        if device.role_id is None:
+            return requested_storage_id
+        # Custom role personal DB always stores its pinned vault at storage_id = 1.
+        # Accept either the owner's pinned_backup_storage_id or 1, and reject all other IDs!
+        if requested_storage_id in (1, device.pinned_backup_storage_id):
+            return 1
+        raise AuthError(
+            "PINNED_TARGET_MISMATCH",
+            "서버에서 지정된 개인 백업 저장소로만 백업할 수 있습니다.",
+            403,
+        )
+
     @app.get(BASE + "/backup/targets")
-    def backup_targets(device=Depends(owner_library)):
+    def backup_targets(device=Depends(backup_library)):
         payload = state.mobile_backup.get_targets()
-        payload["can_upload"] = "upload:append" in device.scopes
+        payload["can_upload"] = (not device.debug_impersonating) and ("upload:append" in device.scopes)
+        if device.role_id is not None:
+            payload["pinned_target"] = {
+                "storage_id": device.pinned_backup_storage_id,
+                "personal_storage_id": 1,
+                "target_subdir": device.pinned_backup_subdir,
+                "role_id": device.role_id,
+                "role_name": device.role_name,
+            }
         return payload
 
     @app.get(BASE + "/backup/folders")
     def backup_folders(
         storage_id: int = Query(..., gt=0),
-        device=Depends(owner_library),
+        device=Depends(backup_library),
     ):
+        if device.role_id is not None:
+            raise AuthError("FORBIDDEN", "서버에서 지정한 개인 백업 폴더만 사용할 수 있습니다.", 403)
         return state.mobile_backup.list_backup_folders(
             storage_id=storage_id,
             device_id=device.device_id,
@@ -1770,8 +2042,10 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
     def backup_folder_create(
         req: BackupFolderCreateReq,
         request: Request,
-        device=Depends(owner_upload),
+        device=Depends(backup_upload),
     ):
+        if device.role_id is not None:
+            raise AuthError("FORBIDDEN", "서버에서 지정한 개인 백업 폴더 외에는 폴더를 생성할 수 없습니다.", 403)
         return state.mobile_backup.create_backup_folder(
             storage_id=req.storage_id,
             folder_name=req.folder_name,
@@ -1780,7 +2054,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         )
 
     @app.post(BASE + "/backup/check")
-    def backup_check(req: BackupCheckReq, device=Depends(owner_library)):
+    def backup_check(req: BackupCheckReq, device=Depends(backup_library)):
         if req.mode == "backup":
             require(device, "upload:append")
         return state.mobile_backup.check_batch(
@@ -1790,13 +2064,14 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         )
 
     @app.post(BASE + "/backup/uploads/init")
-    def backup_upload_init(req: BackupUploadInitReq, device=Depends(owner_upload)):
+    def backup_upload_init(req: BackupUploadInitReq, device=Depends(backup_upload)):
+        eff_storage_id = _resolve_backup_storage_id(device, req.storage_id)
         return state.mobile_backup.init_upload(
             device_id=device.device_id,
-            principal_id=getattr(device, "principal_id", None) or device.preset,
+            principal_id=device.workspace_id,
             catalog_epoch=device.catalog_epoch,
-            storage_id=req.storage_id,
-            target_subdir=req.target_subdir,
+            storage_id=eff_storage_id,
+            target_subdir="" if device.role_id is not None else req.target_subdir,
             filename=req.filename,
             file_size=req.file_size,
             sha256=req.sha256,
@@ -1808,10 +2083,11 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         )
 
     @app.get(BASE + "/backup/uploads/{upload_id}")
-    def backup_upload_status(upload_id: str, device=Depends(owner_upload)):
+    def backup_upload_status(upload_id: str, request: Request, device=Depends(backup_upload)):
         return state.mobile_backup.get_upload_status(
             upload_id=upload_id,
             device_id=device.device_id,
+            recheck_auth=lambda: recheck(request, device),
         )
 
     @app.put(BASE + "/backup/uploads/{upload_id}/chunk")
@@ -1820,7 +2096,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         request: Request,
         offset: int = Query(..., ge=0),
         lease_generation: int = Header(..., alias="X-Lease-Generation", ge=1),
-        device=Depends(owner_upload),
+        device=Depends(backup_upload),
     ):
         chunks = bytearray()
         async for piece in request.stream():
@@ -1843,7 +2119,7 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         upload_id: str,
         req: BackupUploadCompleteReq,
         request: Request,
-        device=Depends(owner_upload),
+        device=Depends(backup_upload),
     ):
         return state.mobile_backup.complete_upload(
             upload_id=upload_id,
@@ -1854,18 +2130,19 @@ def create_mobile_app(state: AppState, *, include_openapi: bool = False) -> Fast
         )
 
     @app.delete(BASE + "/backup/uploads/{upload_id}")
-    def backup_upload_abort(upload_id: str, device=Depends(owner_upload)):
+    def backup_upload_abort(upload_id: str, request: Request, device=Depends(backup_upload)):
         return state.mobile_backup.abort_upload(
             upload_id=upload_id,
             device_id=device.device_id,
             catalog_epoch=device.catalog_epoch,
+            recheck_auth=lambda: recheck(request, device),
         )
 
     @app.get(BASE + "/backup/presence/changes")
     def backup_presence_changes(
         since_revision: int = Query(0, ge=0),
         limit: int = Query(500, ge=1, le=1000),
-        device=Depends(owner_library),
+        device=Depends(backup_library),
     ):
         res = state.mobile_backup.get_presence_changes(
             since_revision=since_revision,

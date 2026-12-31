@@ -1,4 +1,30 @@
 export type MobilePreset = 'owner' | 'friend_curate' | 'friend_readonly'
+export type MobileWorkspaceMode = 'shared' | 'personal'
+
+export interface MobileWorkspaceCapabilities {
+  shared: {
+    can_curate: boolean
+    can_review_people: boolean
+    can_upload: boolean
+  }
+  personal: {
+    enabled: boolean
+    can_curate: boolean
+    can_review_people: boolean
+    can_upload: boolean
+  }
+}
+
+export interface MobileDebugRoleOption {
+  debug_role: string
+  label: string
+  kind: 'preset' | 'custom_role'
+  base_preset: 'friend_readonly' | 'friend_curate'
+  allow_backup: boolean
+  role_id: string | null
+  backup_storage_id?: number | null
+  backup_target_subdir?: string | null
+}
 
 export interface MobileBackupMember {
   id: number
@@ -79,6 +105,7 @@ export interface MobileMediaPage {
 export type SingleMediaType = 'photo' | 'raw' | 'video'
 
 export interface MobileFilter {
+  workspace?: MobileWorkspaceMode
   q?: string
   media_type?: string
   raw_ext?: string
@@ -472,6 +499,11 @@ export interface PairPollResponse {
   device_id?: string
   display_name?: string
   preset?: MobilePreset
+  role_id?: string | null
+  role_name?: string | null
+  workspace_id?: string
+  pinned_backup_storage_id?: number | null
+  pinned_backup_subdir?: string | null
   scopes?: string[]
   server_id?: string
   catalog_epoch?: number
@@ -487,6 +519,14 @@ export interface MobileSessionInfo {
   expires_at: string
   server_id: string
   catalog_epoch: number
+  role_id?: string | null
+  role_name?: string | null
+  workspace_id?: string
+  pinned_backup_storage_id?: number | null
+  pinned_backup_subdir?: string | null
+  real_preset?: MobilePreset
+  debug_impersonating?: boolean
+  workspace_capabilities?: MobileWorkspaceCapabilities
 }
 
 export interface FilterChipDescriptor {

@@ -107,6 +107,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -142,6 +158,76 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mobile/v1/debug/roles": {
+      "get": {
+        "summary": "Debug Roles",
+        "operationId": "debug_roles_api_mobile_v1_debug_roles_get",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -181,6 +267,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -210,6 +312,26 @@
         "summary": "Media",
         "operationId": "media_api_mobile_v1_media_get",
         "parameters": [
+          {
+            "name": "workspace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "shared",
+                    "personal"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workspace"
+            }
+          },
           {
             "name": "q",
             "in": "query",
@@ -716,6 +838,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -755,6 +893,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -805,6 +959,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -888,6 +1058,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -936,6 +1122,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -989,6 +1191,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -1053,6 +1271,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "requestBody": {
@@ -1101,6 +1335,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "requestBody": {
@@ -1148,6 +1398,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -1206,6 +1472,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -1252,6 +1534,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -1300,6 +1598,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -1347,6 +1661,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -1393,6 +1723,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -1606,6 +1952,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -1644,6 +2006,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -1673,6 +2051,26 @@
         "summary": "Timeline",
         "operationId": "timeline_api_mobile_v1_timeline_buckets_get",
         "parameters": [
+          {
+            "name": "workspace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "shared",
+                    "personal"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workspace"
+            }
+          },
           {
             "name": "q",
             "in": "query",
@@ -2146,6 +2544,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2183,6 +2597,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -2260,6 +2690,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2297,6 +2743,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -2368,6 +2830,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2406,6 +2884,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2441,6 +2935,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -2489,6 +2999,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -2556,6 +3082,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2610,6 +3152,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2657,6 +3215,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2695,6 +3269,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2730,6 +3320,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -2788,6 +3394,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2834,6 +3456,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -2883,6 +3521,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2930,6 +3584,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -2967,6 +3637,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3039,6 +3725,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3089,6 +3791,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3126,6 +3844,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3175,6 +3909,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "requestBody": {
@@ -3222,6 +3972,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3280,6 +4046,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "requestBody": {
@@ -3328,6 +4110,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3366,6 +4164,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3403,6 +4217,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3458,6 +4288,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3496,6 +4342,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3533,6 +4395,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3582,6 +4460,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3617,6 +4511,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3666,6 +4576,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "requestBody": {
@@ -3713,6 +4639,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3771,6 +4713,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3815,6 +4773,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -3883,6 +4857,22 @@
               "default": "",
               "title": "Authorization"
             }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
+            }
           }
         ],
         "responses": {
@@ -3929,6 +4919,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -4000,6 +5006,22 @@
               "type": "string",
               "default": "",
               "title": "Authorization"
+            }
+          },
+          {
+            "name": "X-Dasfolio-Debug-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Dasfolio-Debug-Role"
             }
           }
         ],
@@ -4447,6 +5469,17 @@
             ],
             "title": "Hidden"
           },
+          "exclude_from_cover": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude From Cover"
+          },
           "add_tags": {
             "items": {
               "type": "string"
@@ -4592,6 +5625,17 @@
             ],
             "title": "Person Id"
           },
+          "expected_person_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Person Id"
+          },
           "add_as_prototype": {
             "type": "boolean",
             "title": "Add As Prototype",
@@ -4627,6 +5671,11 @@
             ],
             "title": "Expected Person Id"
           },
+          "expand_duplicates": {
+            "type": "boolean",
+            "title": "Expand Duplicates",
+            "default": true
+          },
           "action": {
             "type": "string",
             "enum": [
@@ -4646,6 +5695,21 @@
       },
       "Filters": {
         "properties": {
+          "workspace": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "shared",
+                  "personal"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace"
+          },
           "q": {
             "type": "string",
             "maxLength": 256,
@@ -5801,6 +6865,17 @@
               }
             ],
             "title": "Hidden"
+          },
+          "exclude_from_cover": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude From Cover"
           }
         },
         "type": "object",
@@ -5968,6 +7043,21 @@
       },
       "Search": {
         "properties": {
+          "workspace": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "shared",
+                  "personal"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace"
+          },
           "q": {
             "type": "string",
             "maxLength": 256,

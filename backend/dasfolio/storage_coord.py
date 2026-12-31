@@ -2,11 +2,27 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterator
+
+
+def canonical_volume_key(volume_uuid: str | None, root_path: Path | str | None = None) -> str | None:
+    """Return canonical physical volume identifier: volume_uuid if available, else OS st_dev key."""
+    norm = (volume_uuid or "").strip()
+    if norm:
+        return norm
+    if root_path is not None:
+        try:
+            st = os.stat(str(root_path))
+            return f"dev:{st.st_dev}"
+        except OSError:
+            return None
+    return None
 
 
 class StorageQuiescingError(RuntimeError):
@@ -74,6 +90,7 @@ def parse_http_range(
 class _ActiveOp:
     op_id: int
     storage_id: int
+    workspace_id: str = "owner"
     kind: str = "read"
     device_id: str | None = None
     volume_uuid: str | None = None
@@ -93,24 +110,30 @@ class StorageOperationCoordinator:
         self._quiesce_all = False
         self._quiesce_reason: str | None = None
         self._quiesce_since_mono: float | None = None
-        self._quiesced_storages: set[int] = set()
+        self._quiesced_storages: set[tuple[str, int]] = set()
         self._quiesced_volumes: set[str] = set()
-        self._quiesce_reasons_by_storage: dict[int, str] = {}
+        self._quiesce_reasons_by_storage: dict[tuple[str, int], str] = {}
         self._quiesce_reasons_by_volume: dict[str, str] = {}
         self._preview_stripes: list[threading.Lock] = [threading.Lock() for _ in range(128)]
 
-    def get_preview_lock(self, media_id: int) -> threading.Lock:
-        return self._preview_stripes[int(media_id) % len(self._preview_stripes)]
+    def get_preview_lock(self, media_id: int, workspace_id: str = "owner") -> threading.Lock:
+        stripe_idx = (hash((workspace_id, int(media_id))) & 0x7FFFFFFF) % len(self._preview_stripes)
+        return self._preview_stripes[stripe_idx]
 
     def is_quiescing(
-        self, storage_id: int | None = None, volume_uuid: str | None = None
+        self,
+        storage_id: int | None = None,
+        volume_uuid: str | None = None,
+        *,
+        workspace_id: str = "owner",
     ) -> bool:
+        norm_vol = (volume_uuid or "").strip() or None
         with self._lock:
             if self._quiesce_all:
                 return True
-            if storage_id is not None and storage_id in self._quiesced_storages:
+            if storage_id is not None and (workspace_id, storage_id) in self._quiesced_storages:
                 return True
-            if volume_uuid and volume_uuid in self._quiesced_volumes:
+            if norm_vol and norm_vol in self._quiesced_volumes:
                 return True
             return False
 
@@ -126,9 +149,17 @@ class StorageOperationCoordinator:
                 "quiesce_all": self._quiesce_all,
                 "quiesce_reason": self._quiesce_reason,
                 "quiesce_age_sec": age_sec,
-                "quiesced_storages": sorted(self._quiesced_storages),
+                "quiesced_storages": sorted(
+                    sid for ws, sid in self._quiesced_storages if ws == "owner"
+                ),
+                "quiesced_workspace_storages": sorted(
+                    f"{ws}:{sid}" for ws, sid in self._quiesced_storages
+                ),
                 "quiesced_volumes": sorted(self._quiesced_volumes),
-                "quiesce_reasons_by_storage": dict(self._quiesce_reasons_by_storage),
+                "quiesce_reasons_by_storage": {
+                    (sid if ws == "owner" else f"{ws}:{sid}"): r
+                    for (ws, sid), r in self._quiesce_reasons_by_storage.items()
+                },
                 "quiesce_reasons_by_volume": dict(self._quiesce_reasons_by_volume),
                 "active_ops": len(self._active),
             }
@@ -138,18 +169,21 @@ class StorageOperationCoordinator:
         self,
         storage_id: int,
         *,
+        workspace_id: str = "owner",
         kind: str = "read",
         device_id: str | None = None,
         volume_uuid: str | None = None,
     ) -> Iterator[threading.Event]:
         """Register an in-flight storage operation; yields cancel_event set on quiesce or device revoke."""
         norm_vol = (volume_uuid or "").strip() or None
+        ws_key = (workspace_id, storage_id)
         # Allocate Event and _ActiveOp BEFORE acquiring self._lock so allocation-triggered GC
         # cannot run generator finalizers while holding the coordinator lock.
         cancel_ev = threading.Event()
         op = _ActiveOp(
             op_id=0,
             storage_id=storage_id,
+            workspace_id=workspace_id,
             kind=kind,
             device_id=device_id,
             volume_uuid=norm_vol,
@@ -158,7 +192,7 @@ class StorageOperationCoordinator:
         with self._lock:
             if (
                 self._quiesce_all
-                or storage_id in self._quiesced_storages
+                or ws_key in self._quiesced_storages
                 or (norm_vol is not None and norm_vol in self._quiesced_volumes)
             ):
                 raise StorageQuiescingError("DAS 안전 분리 또는 종료 중이라 저장소 작업이 일시 중단되었습니다.")
@@ -179,15 +213,26 @@ class StorageOperationCoordinator:
         storage_id: int,
         device_id: str | None = None,
         *,
+        workspace_id: str = "owner",
         volume_uuid: str | None = None,
     ) -> Iterator[threading.Event]:
         """Backward-compatible wrapper for read operations."""
         with self.track_operation(
-            storage_id, kind="read", device_id=device_id, volume_uuid=volume_uuid
+            storage_id,
+            workspace_id=workspace_id,
+            kind="read",
+            device_id=device_id,
+            volume_uuid=volume_uuid,
         ) as cancel_event:
             yield cancel_event
 
-    def active_count(self, storage_id: int | None = None, volume_uuid: str | None = None) -> int:
+    def active_count(
+        self,
+        storage_id: int | None = None,
+        volume_uuid: str | None = None,
+        *,
+        workspace_id: str = "owner",
+    ) -> int:
         norm_vol = (volume_uuid or "").strip() or None
         with self._lock:
             if storage_id is None and norm_vol is None:
@@ -195,7 +240,7 @@ class StorageOperationCoordinator:
             return sum(
                 1
                 for op in self._active.values()
-                if (storage_id is not None and op.storage_id == storage_id)
+                if (storage_id is not None and op.workspace_id == workspace_id and op.storage_id == storage_id)
                 or (norm_vol is not None and op.volume_uuid == norm_vol)
             )
 
@@ -217,6 +262,7 @@ class StorageOperationCoordinator:
         storage_id: int | None = None,
         timeout: float = 8.0,
         *,
+        workspace_id: str = "owner",
         volume_uuid: str | None = None,
         reason: str = "unspecified",
     ) -> bool:
@@ -224,15 +270,16 @@ class StorageOperationCoordinator:
         deadline = time.monotonic() + max(0.1, timeout)
         norm_vol = (volume_uuid or "").strip() or None
         clean_reason = (reason or "unspecified").strip() or "unspecified"
+        ws_key = (workspace_id, storage_id) if storage_id is not None else None
         with self._cond:
             if storage_id is None and norm_vol is None:
                 self._quiesce_all = True
                 self._quiesce_reason = clean_reason
                 self._quiesce_since_mono = time.monotonic()
             else:
-                if storage_id is not None:
-                    self._quiesced_storages.add(storage_id)
-                    self._quiesce_reasons_by_storage[storage_id] = clean_reason
+                if ws_key is not None:
+                    self._quiesced_storages.add(ws_key)
+                    self._quiesce_reasons_by_storage[ws_key] = clean_reason
                 if norm_vol is not None:
                     self._quiesced_volumes.add(norm_vol)
                     self._quiesce_reasons_by_volume[norm_vol] = clean_reason
@@ -240,7 +287,7 @@ class StorageOperationCoordinator:
             def _matches(op: _ActiveOp) -> bool:
                 if storage_id is None and norm_vol is None:
                     return True
-                if storage_id is not None and op.storage_id == storage_id:
+                if storage_id is not None and op.workspace_id == workspace_id and op.storage_id == storage_id:
                     return True
                 if norm_vol is not None and op.volume_uuid == norm_vol:
                     return True
@@ -259,7 +306,13 @@ class StorageOperationCoordinator:
                     return False
                 self._cond.wait(timeout=min(0.25, wait_left))
 
-    def resume(self, storage_id: int | None = None, *, volume_uuid: str | None = None) -> None:
+    def resume(
+        self,
+        storage_id: int | None = None,
+        *,
+        workspace_id: str = "owner",
+        volume_uuid: str | None = None,
+    ) -> None:
         """Allow storage operations again after quiesce finishes or storage reconnects."""
         norm_vol = (volume_uuid or "").strip() or None
         with self._lock:
@@ -273,8 +326,9 @@ class StorageOperationCoordinator:
                 self._quiesce_reasons_by_volume.clear()
             else:
                 if storage_id is not None:
-                    self._quiesced_storages.discard(storage_id)
-                    self._quiesce_reasons_by_storage.pop(storage_id, None)
+                    ws_key = (workspace_id, storage_id)
+                    self._quiesced_storages.discard(ws_key)
+                    self._quiesce_reasons_by_storage.pop(ws_key, None)
                 if norm_vol is not None:
                     self._quiesced_volumes.discard(norm_vol)
                     self._quiesce_reasons_by_volume.pop(norm_vol, None)

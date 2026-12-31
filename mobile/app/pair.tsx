@@ -131,8 +131,14 @@ export default function PairScreen() {
             deviceId: res.device_id,
             displayName: res.display_name || deviceName,
             preset: res.preset || 'friend_readonly',
+            realPreset: res.preset || 'friend_readonly',
             scopes: res.scopes || [],
             expiresAt: res.expires_at || '',
+            roleId: res.role_id ?? null,
+            roleName: res.role_name ?? null,
+            workspaceId: res.workspace_id ?? 'owner',
+            pinnedBackupStorageId: res.pinned_backup_storage_id ?? null,
+            pinnedBackupSubdir: res.pinned_backup_subdir ?? null,
           })
           return
         }
