@@ -391,6 +391,12 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  rotateMedia: (id: number, degrees: 90 | -90 | 180 | 270) =>
+    publicShareMutate<{ ok: boolean; degrees: number; cache_refreshed?: boolean; item: MediaItem }>(
+      `/api/media/${id}/rotate`,
+      'POST',
+      { degrees },
+    ),
   dismissAILocation: (id: number) =>
     apiFetch<{ ok: boolean; media_id: number; cleared_source?: string }>(
       `/api/media/${id}/ai-location`,

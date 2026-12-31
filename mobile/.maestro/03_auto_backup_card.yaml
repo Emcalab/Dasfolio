@@ -6,22 +6,31 @@ tags:
   - android
 ---
 - launchApp:
-    clearState: false
-- runFlow:
-    when:
-      visible: "Dasfolio"
-    commands:
-      - scrollUntilVisible:
-          element:
-            text: "서버 없이 데모 모드로 체험하기"
-          direction: DOWN
-          timeout: 8000
-      - tapOn: "서버 없이 데모 모드로 체험하기"
+    clearState: true
+- tapOn:
+    text: "확인"
+    optional: true
+- scrollUntilVisible:
+    element:
+      text: "서버 없이 데모 모드로 체험하기"
+    direction: DOWN
+    timeout: 8000
+- tapOn: "서버 없이 데모 모드로 체험하기"
+- extendedWaitUntil:
+    visible: "2026 여행 하이라이트"
+    timeout: 10000
 - tapOn: "개요.*"
 - scrollUntilVisible:
     element:
-      text: "자동 사진 백업.*"
+      text: "사진 백업 \\(이 기기\\)"
     direction: DOWN
     timeout: 10000
-- assertVisible: "자동 사진 백업.*"
+- assertVisible: "사진 백업 \\(이 기기\\)"
+- scrollUntilVisible:
+    element:
+      text: "자동 전체 백업"
+    direction: DOWN
+    timeout: 8000
+- assertVisible: "선택 사진 백업"
+- assertVisible: "자동 전체 백업"
 - takeScreenshot: "03_auto_backup_card"

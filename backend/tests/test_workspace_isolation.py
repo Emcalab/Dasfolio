@@ -281,7 +281,11 @@ def test_indexer_and_audit_fail_closed_personal_vault_isolation(tmp_path: Path) 
             ("MyDAS", str(das_root), str(das_root)),
         )
         st_id = int(cur.lastrowid)
-    bootstrap = BootstrapConfig(db_path=str(app_dir / "dasfolio.db"), cache_dir=str(app_dir / "cache"))
+    bootstrap = BootstrapConfig(
+        db_path=str(app_dir / "dasfolio.db"),
+        local_thumb_dir=str(app_dir / "cache" / "thumbs"),
+        local_preview_dir=str(app_dir / "cache" / "previews"),
+    )
     broadcaster = EventBroadcaster()
 
     excluded_set = {normalize_rel_path_folded("MobileBackup/Mom")}

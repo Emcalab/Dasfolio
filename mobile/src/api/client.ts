@@ -133,8 +133,10 @@ export function buildMediaImageSource(
       : `${BASE}/media/${id}/${kind}`
   const path = withWorkspaceQuery(basePath, workspace)
   const wsScope = buildWorkspaceCachePrefix(workspace, workspaceId)
+  const sep = path.includes('?') ? '&' : '?'
+  const qs = updatedAt ? `${sep}v=${encodeURIComponent(updatedAt)}` : ''
   return {
-    uri: `${_origin}${path}`,
+    uri: `${_origin}${path}${qs}`,
     headers: getAuthHeaders(),
     cacheKey: `${_serverId}:${_catalogEpoch}:${wsScope}:${kind}:${id}:${updatedAt || ''}`,
   }
@@ -143,9 +145,13 @@ export function buildMediaImageSource(
 export function buildVideoStreamSource(
   mediaId: number,
   workspace: MobileWorkspaceMode = 'shared',
+  updatedAt?: string,
 ) {
+  const path = withWorkspaceQuery(`${BASE}/media/${mediaId}/stream`, workspace)
+  const sep = path.includes('?') ? '&' : '?'
+  const qs = updatedAt ? `${sep}v=${encodeURIComponent(updatedAt)}` : ''
   return {
-    uri: `${_origin}${withWorkspaceQuery(`${BASE}/media/${mediaId}/stream`, workspace)}`,
+    uri: `${_origin}${path}${qs}`,
     headers: getAuthHeaders(),
   }
 }
@@ -415,6 +421,24 @@ export const mobileApi = {
       method: 'PATCH',
       headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
       body: JSON.stringify(payload),
+    }),
+
+  rotateMedia: (
+    mediaId: number,
+    degrees: 90 | -90 | 180 | 270,
+    workspace: MobileWorkspaceMode = 'shared',
+  ) =>
+    request<{
+      ok: boolean
+      media_id: number
+      width: number | null
+      height: number | null
+      file_size: number
+      updated_at: string
+      degrees: number
+    }>(withWorkspaceQuery(`/media/${mediaId}/rotate`, workspace), {
+      method: 'POST',
+      body: JSON.stringify({ degrees }),
     }),
 
   editMetadata: (

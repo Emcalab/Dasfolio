@@ -485,3 +485,92 @@ it('ignores out-of-order listPeople responses so older results never overwrite n
   expect(listbox).not.toHaveTextContent('최신오래된값')
   vi.restoreAllMocks()
 })
+
+it('rotates supported original photos via toolbar buttons and R / Shift+R while ignoring Cmd+R and blocking RAW', async () => {
+  vi.spyOn(api, 'getPhotoStack').mockResolvedValue([])
+  vi.spyOn(api, 'getMediaDetail').mockResolvedValue({ ...AI_GEO_MEDIA, ext: '.jpg', width: 4000, height: 3000 })
+  const rotateSpy = vi.spyOn(api, 'rotateMedia').mockResolvedValue({
+    ok: true,
+    degrees: 90,
+    item: {
+      ...AI_GEO_MEDIA,
+      ext: '.jpg',
+      width: 3000,
+      height: 4000,
+      preview_url: '/api/media/77/preview?v=rot1',
+      thumb_url: '/api/media/77/thumb?v=rot1',
+    },
+  })
+  const onUpdated = vi.fn()
+  const onNotify = vi.fn()
+
+  const { rerender } = render(
+    <DetailModal
+      mediaId={77}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={onUpdated}
+      onNotify={onNotify}
+      isLocalClient
+    />,
+  )
+
+  const rotRight = await screen.findByRole('button', { name: '오른쪽 90도 회전' })
+  const rotLeft = screen.getByRole('button', { name: '왼쪽 90도 회전' })
+  expect(rotRight).toBeEnabled()
+  expect(rotLeft).toBeEnabled()
+
+  // Click rotate right -> calls rotateMedia(77, 90) and refreshes preview_url
+  fireEvent.click(rotRight)
+  await waitFor(() => expect(rotateSpy).toHaveBeenCalledWith(77, 90))
+  await waitFor(() => expect(onUpdated).toHaveBeenCalledTimes(1))
+  expect(screen.getByAltText(AI_GEO_MEDIA.filename)).toHaveAttribute('src', '/api/media/77/preview?v=rot1')
+
+  // Cmd+R and held-key repeat R must NOT trigger rotation
+  rotateSpy.mockClear()
+  fireEvent.keyDown(window, { key: 'r', metaKey: true })
+  fireEvent.keyDown(window, { key: 'r', repeat: true })
+  expect(rotateSpy).not.toHaveBeenCalled()
+
+  // Shift+R triggers CCW (-90) rotation
+  fireEvent.keyDown(window, { key: 'R', shiftKey: true })
+  await waitFor(() => expect(rotateSpy).toHaveBeenCalledWith(77, -90))
+
+  // Unsupported RAW and PNG disable rotate buttons (lossless metadata-only guard)
+  vi.spyOn(api, 'getMediaDetail').mockResolvedValue({
+    ...AI_GEO_MEDIA,
+    id: 78,
+    media_type: 'raw',
+    ext: '.cr3',
+    filename: 'IMG_78.CR3',
+  })
+  rerender(
+    <DetailModal
+      mediaId={78}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={onUpdated}
+      onNotify={onNotify}
+      isLocalClient
+    />,
+  )
+  await waitFor(() => expect(screen.getByText('IMG_78.CR3')).toBeInTheDocument())
+  expect(screen.getByRole('button', { name: '오른쪽 90도 회전' })).toBeDisabled()
+
+  // Non-local web client hides desktop rotate controls
+  rerender(
+    <DetailModal
+      mediaId={78}
+      onClose={vi.fn()}
+      onNavigate={vi.fn()}
+      onSelectId={vi.fn()}
+      onUpdated={onUpdated}
+      onNotify={onNotify}
+      isLocalClient={false}
+    />,
+  )
+  expect(screen.queryByRole('button', { name: '오른쪽 90도 회전' })).not.toBeInTheDocument()
+  vi.restoreAllMocks()
+})

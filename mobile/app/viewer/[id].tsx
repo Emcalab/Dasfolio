@@ -46,6 +46,8 @@ import {
   Pause,
   Play,
   Plus,
+  RotateCcw,
+  RotateCw,
   Share2,
   Star,
   Trash2,
@@ -75,6 +77,20 @@ const SPRING_SETTLE = {
   mass: 0.85,
   overshootClamping: true,
 } as const
+
+const ROTATABLE_PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.webp'])
+const ROTATABLE_VIDEO_EXTS = new Set(['.mp4', '.mov', '.m4v'])
+
+function isRotatableOriginalItem(
+  item: { media_type?: string; ext?: string; filename?: string } | null | undefined,
+): boolean {
+  if (!item) return false
+  const rawExt = (item.ext || '').toLowerCase()
+  const ext = rawExt || (item.filename ? `.${item.filename.split('.').pop()?.toLowerCase() || ''}` : '')
+  if (item.media_type === 'photo') return ROTATABLE_PHOTO_EXTS.has(ext)
+  if (item.media_type === 'video') return ROTATABLE_VIDEO_EXTS.has(ext)
+  return false
+}
 
 function clock(seconds: number) {
   const t = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0
@@ -130,8 +146,9 @@ const NeighborImageSlot = memo(function NeighborImageSlot({
   )
 })
 
-function VideoLightboxPlayer({ mediaId, visible, pausedByGesture, workspace = 'shared' }: {
+function VideoLightboxPlayer({ mediaId, updatedAt, visible, pausedByGesture, workspace = 'shared' }: {
   mediaId: number
+  updatedAt?: string
   visible: boolean
   pausedByGesture: boolean
   workspace?: MobileWorkspaceMode
@@ -140,7 +157,7 @@ function VideoLightboxPlayer({ mediaId, visible, pausedByGesture, workspace = 's
     return (
       <View style={[styles.fullMedia, { alignItems: 'center', justifyContent: 'center' }]}>
         <Image
-          source={buildMediaImageSource('preview', mediaId, undefined, workspace)}
+          source={buildMediaImageSource('preview', mediaId, updatedAt, workspace)}
           style={styles.fullMedia}
           contentFit="contain"
         />
@@ -168,6 +185,7 @@ function VideoLightboxPlayer({ mediaId, visible, pausedByGesture, workspace = 's
   return (
     <LiveVideoLightboxPlayer
       mediaId={mediaId}
+      updatedAt={updatedAt}
       visible={visible}
       pausedByGesture={pausedByGesture}
       workspace={workspace}
@@ -175,13 +193,14 @@ function VideoLightboxPlayer({ mediaId, visible, pausedByGesture, workspace = 's
   )
 }
 
-function LiveVideoLightboxPlayer({ mediaId, visible, pausedByGesture, workspace = 'shared' }: {
+function LiveVideoLightboxPlayer({ mediaId, updatedAt, visible, pausedByGesture, workspace = 'shared' }: {
   mediaId: number
+  updatedAt?: string
   visible: boolean
   pausedByGesture: boolean
   workspace?: MobileWorkspaceMode
 }) {
-  const source = useMemo(() => buildVideoStreamSource(mediaId, workspace), [mediaId, workspace])
+  const source = useMemo(() => buildVideoStreamSource(mediaId, workspace, updatedAt), [mediaId, workspace, updatedAt])
   const view = React.useRef<VideoView>(null)
   const trackWidth = React.useRef(0)
   const insets = useSafeAreaInsets()
@@ -294,8 +313,19 @@ export default function MediaViewerScreen() {
   const detailItem = detailQuery.data?.item
   // Strict sync guard: never let edits/downloads target a stale photo during rapid swiping
   const item = detailItem && detailItem.id === currentId ? detailItem : undefined
+  const [rotating, setRotating] = useState(false)
+  const rotatingRef = useRef(false)
+  const currentIdRef = useRef(currentId)
+  currentIdRef.current = currentId
   const etag = item ? (detailQuery.data?.etag ?? null) : null
   const isOwner = useSessionStore((s) => s.meta?.preset === 'owner')
+  const canWriteOriginals = useSessionStore(
+    (s) =>
+      workspace === 'shared' &&
+      !s.meta?.debugImpersonating &&
+      s.meta?.preset === 'owner' &&
+      (s.meta?.scopes ?? []).includes('metadata:write'),
+  )
   const showBackupBadge = useBackupStore((s) => s.prefs.showBackedUpBadge)
   const backupPermission = useBackupStore((s) => s.permission)
   const resolveDetailBadge = useBackupStore((s) => s.resolveDetailBadge)
@@ -669,6 +699,45 @@ export default function MediaViewerScreen() {
     }
   }
 
+  async function handleRotate(degrees: 90 | -90) {
+    if (!item || !canWriteOriginals || !canCurate || rotatingRef.current) return
+    if (!item.is_online) {
+      Alert.alert('회전 불가', 'DAS가 온라인 연결 상태일 때만 원본을 회전할 수 있습니다.')
+      return
+    }
+    if (!isRotatableOriginalItem(item)) {
+      Alert.alert(
+        '지원하지 않는 형식',
+        '원본 무손실 회전은 JPEG·WebP 사진과 MP4·MOV 동영상을 지원합니다.',
+      )
+      return
+    }
+    const targetId = item.id
+    rotatingRef.current = true
+    setRotating(true)
+    void Haptics.selectionAsync()
+    try {
+      await mobileApi.rotateMedia(targetId, degrees, workspace)
+      if (currentIdRef.current === targetId) {
+        resetZoomImmediate()
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', workspaceScope, targetId] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-photo-stack', workspaceScope] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-timeline'] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-albums'] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-dashboard'] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-people'] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-faces'] }),
+      ])
+    } catch (e) {
+      Alert.alert('회전 실패', e instanceof Error ? e.message : '원본 회전에 실패했습니다.')
+    } finally {
+      rotatingRef.current = false
+      setRotating(false)
+    }
+  }
+
   async function handleAddTag() {
     if (!item || !newTag.trim() || !canCurate) return
     try {
@@ -841,8 +910,9 @@ export default function MediaViewerScreen() {
             >
               {isActiveVideo ? (
                 <VideoLightboxPlayer
-                  key={`vid-${workspaceScope}-${currentId}`}
+                  key={`vid-${workspaceScope}-${currentId}-${item?.updated_at ?? ''}`}
                   mediaId={currentId}
+                  updatedAt={item?.updated_at}
                   visible={menus}
                   pausedByGesture={pausedByGesture}
                   workspace={workspace}
@@ -918,7 +988,17 @@ export default function MediaViewerScreen() {
                 accessibilityState={{ selected: photo.id === currentId }}
                 onPress={() => { resetZoomImmediate(); setCurrentId(photo.id) }}
                 style={[styles.stackItem, photo.id === currentId && { borderColor: '#0A84FF' }]}>
-                <Image source={buildMediaImageSource('thumb', photo.id, undefined, workspace, roleId)} style={styles.fullMedia} contentFit="cover" />
+                <Image
+                  source={buildMediaImageSource(
+                    'thumb',
+                    photo.id,
+                    photo.id === item?.id ? item.updated_at : undefined,
+                    workspace,
+                    roleId,
+                  )}
+                  style={styles.fullMedia}
+                  contentFit="cover"
+                />
                 <Text style={styles.badge}>{photo.kind === 'original' ? '기준' : photo.kind === 'exact' ? '동일' : '유사'}</Text>
               </Pressable>
             ))}
@@ -951,6 +1031,36 @@ export default function MediaViewerScreen() {
                 color={item.pick_flag === 'pick' ? '#30D158' : '#FFFFFF'}
                 fill={item.pick_flag === 'pick' ? '#30D158' : 'transparent'}
               />
+            </Pressable>
+          </>
+        ) : null}
+
+        {canWriteOriginals &&
+        canCurate &&
+        item &&
+        item.is_online &&
+        isRotatableOriginalItem(item) &&
+        !isDemoOrigin(getApiOrigin()) ? (
+          <>
+            <Pressable
+              disabled={rotating}
+              accessibilityLabel="왼쪽 90도 회전"
+              onPress={() => void handleRotate(-90)}
+              style={styles.actionBtn}
+            >
+              {rotating ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <RotateCcw size={19} color="#FFFFFF" />
+              )}
+            </Pressable>
+            <Pressable
+              disabled={rotating}
+              accessibilityLabel="오른쪽 90도 회전"
+              onPress={() => void handleRotate(90)}
+              style={styles.actionBtn}
+            >
+              <RotateCw size={19} color="#FFFFFF" />
             </Pressable>
           </>
         ) : null}

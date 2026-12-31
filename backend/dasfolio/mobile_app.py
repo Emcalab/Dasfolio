@@ -21,7 +21,8 @@ from .ai_face import (
 )
 from .ai_scene import semantic_search_db
 from .app import (AlbumCreateReq, AlbumSaveFromFilterReq, AppState, BatchMediaReq,
-                  FaceBatchReviewReq, FaceLabelReq, FaceReviewReq, IgnoreProposalReq, MediaUpdateReq, SmartCategoryReq)
+                  FaceBatchReviewReq, FaceLabelReq, FaceReviewReq, IgnoreProposalReq, MediaUpdateReq,
+                  RotateMediaReq, SmartCategoryReq)
 from .album_rules import (
     BEST_SHOT_SCORE_SQL,
     add_rules,
@@ -48,7 +49,7 @@ MOBILE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
             media/{media_id}/original facets tags map/clusters raw/summary directories albums smart-categories
             people faces/{face_id}/crop faces/proposals faces/review-queue faces/reid/status status audit/summary changes
             backup/targets backup/folders backup/uploads/{upload_id} backup/presence/changes""",
-        "POST": """pair/submit pair/poll session/rotate media/batch media/metadata search search/semantic
+        "POST": """pair/submit pair/poll session/rotate media/batch media/metadata media/{media_id}/rotate search search/semantic
             albums albums/save-from-filter smart-categories faces/label faces/proposals/ignore faces/review/batch faces/{face_id}/review
             indexer/pause indexer/resume indexer/sync
             backup/folders backup/check backup/uploads/init backup/uploads/{upload_id}/complete""",
@@ -915,6 +916,38 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 raise HTTPException(412)
             update(conn, media_id, req)
         return {"ok": True}
+
+    @app.post(BASE + "/media/{media_id}/rotate")
+    def rotate_media(media_id: int, req: RotateMediaReq, request: Request, device=curate):
+        from .original_rotation import rotate_media_original
+
+        def _verify_owner() -> None:
+            recheck(request, device)
+            if (
+                device.debug_impersonating
+                or active_ws_mode_var.get() != "shared"
+                or device.preset != "owner"
+                or "metadata:write" not in device.scopes
+            ):
+                raise HTTPException(403, "원본 회전 권한이 없습니다.")
+
+        res = rotate_media_original(
+            state,
+            media_id,
+            req.degrees,
+            client_id=device.device_id,
+            verify_access=_verify_owner,
+            load_row=visible,
+        )
+        return {
+            "ok": True,
+            "media_id": media_id,
+            "width": res["width"],
+            "height": res["height"],
+            "file_size": res["file_size"],
+            "updated_at": res["updated_at"],
+            "degrees": res["cw_degrees"],
+        }
 
     def check_album(conn, aid):
         one(conn, f"""SELECT a.id FROM albums a WHERE a.id=? AND (
