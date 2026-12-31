@@ -46,6 +46,7 @@ class SelfDiagnosticMonitor:
         self._last_heal_at: str | None = None
         self._last_heal_summary: str | None = None
         self._wal_heal_cooldown_until: float = 0.0
+        self._wal_auto_attempt_cooldown_until: float = 0.0
 
     def record_incident(
         self,
@@ -210,14 +211,23 @@ class SelfDiagnosticMonitor:
             wal_path = Path(str(state.db.db_path) + "-wal")
             if wal_path.exists():
                 wal_bytes = wal_path.stat().st_size
-            if wal_bytes > 256 * 1024 * 1024 and time.monotonic() >= self._wal_heal_cooldown_until:
-                # Try a silent non-blocking PASSIVE checkpoint first so routine bulk AI/Re-ID writes
-                # don't trigger a false-positive recovery modal when the WAL can simply be reclaimed.
-                if hasattr(state.db, "checkpoint_wal_passive"):
-                    state.db.checkpoint_wal_passive()
-                    if wal_path.exists():
-                        wal_bytes = wal_path.stat().st_size
-                if wal_bytes > 256 * 1024 * 1024:
+            now_mono = time.monotonic()
+            if wal_bytes > 256 * 1024 * 1024 and now_mono >= self._wal_heal_cooldown_until:
+                # Try a silent short-timeout TRUNCATE checkpoint at most once per 60s so
+                # /api/health never stalls behind a long reader or pops up false recovery modals.
+                should_try_auto = False
+                with self._lock:
+                    if now_mono >= self._wal_auto_attempt_cooldown_until:
+                        self._wal_auto_attempt_cooldown_until = now_mono + 60.0
+                        should_try_auto = True
+                if should_try_auto:
+                    if hasattr(state.db, "checkpoint_wal_truncate"):
+                        state.db.checkpoint_wal_truncate(timeout_ms=250, skip_if_busy=True)
+                    elif hasattr(state.db, "checkpoint_wal_passive"):
+                        state.db.checkpoint_wal_passive()
+                wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+                # Only alert the user if the WAL remains genuinely huge (>1 GB) after auto-truncate
+                if wal_bytes > 1024 * 1024 * 1024:
                     issues.append(
                         {
                             "code": "sqlite_wal_bloated",

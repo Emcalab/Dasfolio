@@ -84,14 +84,14 @@ def _bbox_iou(
     return inter / union if union > 1e-9 else 0.0
 
 
-DEFAULT_REID_IDLE_DELAY_SEC = 45.0
+DEFAULT_REID_IDLE_DELAY_SEC = 600.0
 
 
 class ReIDQueue:
     """Quiet-window idle batch Re-ID queue with instant manual flush.
 
     Face labels/confirmations accumulate without blocking or hammering SQLite;
-    once the user stops labeling for `idle_delay_sec` (default 45s) OR clicks
+    once the user stops labeling for `idle_delay_sec` (default 10m / 600s) OR clicks
     "인물 일괄 매칭" (`flush_now`), a single background pass runs across all
     pending changes.
     """
@@ -324,7 +324,7 @@ class ReIDQueue:
                     margin_threshold=settings.face_reid_margin_threshold,
                     on_progress=progress,
                 )
-                db.checkpoint_wal_passive()
+                db.checkpoint_wal_truncate()
                 result = "completed"
             except Exception:
                 logging.getLogger(__name__).exception("Background face matching failed")
@@ -462,7 +462,7 @@ class ResumableAIWorker:
                 margin_threshold=margin_threshold,
                 on_progress=_on_progress,
             )
-            self.db.checkpoint_wal_passive()
+            self.db.checkpoint_wal_truncate()
             self.reid.finish_sync_run("completed", reid_rev, db=self.db, analysis=self._get_analysis_thread())
             with self._lock:
                 self._status.state = "completed"
@@ -1225,7 +1225,7 @@ class ResumableAIWorker:
                         review_threshold=settings.face_reid_review_threshold,
                         margin_threshold=settings.face_reid_margin_threshold,
                     )
-            run_db.checkpoint_wal_passive()
+            run_db.checkpoint_wal_truncate()
 
         except Exception as exc:
             final_state = "error"

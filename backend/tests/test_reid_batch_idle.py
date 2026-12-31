@@ -185,8 +185,25 @@ def test_streaming_chunked_reid_matches_and_checkpoints_wal(tmp_path):
             ).fetchall()
         ]
     assert tagged == [2, 3]
-    res = db.checkpoint_wal_passive()
-    assert res is not None and len(res) == 3
+    assert DEFAULT_REID_IDLE_DELAY_SEC == 600.0
+    res = db.checkpoint_wal_truncate()
+    assert res is not None and len(res) == 3 and res[0] == 0
+    wal_path = tmp_path / "reid_batch.db-wal"
+    if wal_path.exists():
+        assert wal_path.stat().st_size == 0
+
+    # Pinned-reader contention: checkpoint_wal_truncate must return promptly without raising
+    with db.read() as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM media_items").fetchone()
+        with db.write() as conn:
+            conn.execute("UPDATE people SET name = 'Alice2' WHERE name = 'Alice'")
+        t0 = time.monotonic()
+        busy_res = db.checkpoint_wal_truncate(timeout_ms=100, skip_if_busy=True)
+        elapsed = time.monotonic() - t0
+        reader.rollback()
+    assert elapsed < 1.0
+    assert busy_res is None or busy_res[0] == 1
 
 
 def test_reid_group_matches_second_face_in_same_photo_alongside_confirmed_member(tmp_path):

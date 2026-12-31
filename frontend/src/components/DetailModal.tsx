@@ -218,7 +218,7 @@ export function DetailModal({
         await api.labelFace({
           face_id: faceId, name: faceNameInput.trim(), add_as_prototype: true, background_reid: true,
         })
-        onNotify('이름을 저장했습니다. (45초 후 자동 일괄 매칭 · 즉시 실행 가능)')
+        onNotify('이름을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 즉시 실행 가능)')
         if (currentMedia.current === mediaId) {
           setEditingFace((prev) => prev?.id === faceId ? null : prev)
           await loadDetail(mediaId)
