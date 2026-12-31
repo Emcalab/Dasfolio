@@ -137,11 +137,11 @@ export function deriveBackupUiSummary(input: BackupUiPolicyInput): BackupUiSumma
     }
     return {
       code: 'disabled',
-      label: '꺼짐',
+      label: '수동 모드',
       detail:
         prefs.showBackedUpBadge && permission !== 'denied'
-          ? '자동 업로드는 꺼져 있으며 사진 탭 백업 배지만 표시 중입니다.'
-          : '이 기기의 사진 자동 백업이 비활성화되어 있습니다.',
+          ? '자동 백업은 꺼져 있습니다. 원할 때 선택 사진 백업으로 바로 업로드할 수 있습니다.'
+          : '자동 백업이 꺼져 있습니다. 아래에서 원하는 사진만 골라 백업하거나 자동 백업을 켤 수 있습니다.',
       tone: 'muted',
     }
   }

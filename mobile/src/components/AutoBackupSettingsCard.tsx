@@ -512,7 +512,7 @@ export function AutoBackupSettingsCard() {
         <View style={styles.row}>
           <View style={styles.titleRow}>
             <CloudCheck size={18} color={toneColor} />
-            <Text style={[styles.heading, { color: colors.text }]}>자동 사진 백업 (이 기기)</Text>
+            <Text style={[styles.heading, { color: colors.text }]}>사진 백업 (이 기기)</Text>
           </View>
           <View style={[styles.statusBadge, { borderColor: toneColor }]}>
             <Text style={[styles.statusBadgeText, { color: toneColor }]}>{summary.label}</Text>
@@ -554,24 +554,17 @@ export function AutoBackupSettingsCard() {
                 />
               </View>
             ) : null}
+            <View style={styles.actionsRow}>
+              <FilterPill
+                label="백업 중지"
+                active
+                onPress={() => void abortCurrentSync()}
+              />
+            </View>
           </View>
         ) : null}
 
-        {/* Master Toggle */}
-        <View style={[styles.row, styles.divider, { borderTopColor: colors.borderStrong }]}>
-          <Text style={[styles.label, { color: colors.text, fontWeight: '600' }]}>자동 백업 사용</Text>
-          <Switch
-            accessibilityLabel="자동 백업 사용"
-            value={prefs.enabled}
-            disabled={busy}
-            thumbColor="#FFFFFF"
-            ios_backgroundColor="#3A3A3C"
-            trackColor={{ false: '#3A3A3C', true: colors.positive }}
-            onValueChange={(v) => void handleToggleEnabled(v)}
-          />
-        </View>
-
-        {/* Destination Folder Row */}
+        {/* Tier 1: Shared Destination Folder (used by both Selective & Auto Backup) */}
         <Pressable
           onPress={() => void openFolderModal()}
           style={[styles.destBox, { backgroundColor: colors.surfaceElevated, borderColor: colors.border }]}
@@ -579,7 +572,9 @@ export function AutoBackupSettingsCard() {
           <View style={styles.row}>
             <View style={styles.titleRow}>
               <FolderSync size={15} color={colors.textSecondary} />
-              <Text style={[styles.label, { color: colors.text }]}>백업 대상 폴더</Text>
+              <Text style={[styles.label, { color: colors.text, fontWeight: '600' }]}>
+                백업 대상 폴더 (공통)
+              </Text>
             </View>
             <Text style={[styles.linkText, { color: colors.accent }]}>
               {prefs.storageId && prefs.targetSubdir ? '폴더 변경' : '폴더 선택'}
@@ -592,41 +587,107 @@ export function AutoBackupSettingsCard() {
           </Text>
         </Pressable>
 
-        {/* Sub-toggles */}
-        <View style={styles.row}>
-          <Text style={[styles.label, { color: colors.text }]}>Wi-Fi에서만 백업</Text>
-          <Switch
-            accessibilityLabel="Wi-Fi에서만 백업"
-            value={prefs.wifiOnly}
-            thumbColor="#FFFFFF"
-            ios_backgroundColor="#3A3A3C"
-            trackColor={{ false: '#3A3A3C', true: colors.positive }}
-            onValueChange={(v) => void updateBackupPrefs({ wifiOnly: v })}
-          />
+        {/* Tier 2: Backup Modes (Selective Manual vs Automatic Full) */}
+        <View style={[styles.sectionBlock, styles.divider, { borderTopColor: colors.borderStrong }]}>
+          <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>백업 실행</Text>
+
+          {/* 2-A. Selective Manual Backup */}
+          <View style={[styles.modeBox, { backgroundColor: colors.surfaceElevated, borderColor: colors.border }]}>
+            <View style={styles.modeHeader}>
+              <Text style={[styles.label, { color: colors.text, fontWeight: '600' }]}>
+                선택 사진 백업
+              </Text>
+              <Text style={[styles.detailSmall, { color: colors.textSecondary }]}>
+                자동 백업과 별개로 원하는 사진·동영상만 골라 바로 업로드합니다.
+              </Text>
+            </View>
+            <View style={styles.actionsRow}>
+              <FilterPill
+                label="사진 골라 백업하기"
+                active={!progress.running}
+                onPress={() => {
+                  if (!progress.running) void openSelectiveModal()
+                }}
+              />
+            </View>
+          </View>
+
+          {/* 2-B. Automatic Full Backup */}
+          <View style={[styles.modeBox, { backgroundColor: colors.surfaceElevated, borderColor: colors.border }]}>
+            <View style={styles.row}>
+              <View style={styles.modeHeader}>
+                <Text style={[styles.label, { color: colors.text, fontWeight: '600' }]}>
+                  자동 전체 백업
+                </Text>
+                <Text style={[styles.detailSmall, { color: colors.textSecondary }]}>
+                  새 사진을 감지해 지정된 폴더로 자동 백업합니다.
+                </Text>
+              </View>
+              <Switch
+                accessibilityLabel="자동 전체 백업"
+                value={prefs.enabled}
+                disabled={busy}
+                thumbColor="#FFFFFF"
+                ios_backgroundColor="#3A3A3C"
+                trackColor={{ false: '#3A3A3C', true: colors.positive }}
+                onValueChange={(v) => void handleToggleEnabled(v)}
+              />
+            </View>
+
+            {prefs.enabled ? (
+              <View style={[styles.subSection, { borderTopColor: colors.border }]}>
+                <View style={styles.row}>
+                  <Text style={[styles.label, { color: colors.text }]}>동영상 포함</Text>
+                  <Switch
+                    accessibilityLabel="동영상 포함"
+                    value={prefs.includeVideos}
+                    thumbColor="#FFFFFF"
+                    ios_backgroundColor="#3A3A3C"
+                    trackColor={{ false: '#3A3A3C', true: colors.positive }}
+                    onValueChange={(v) => void updateBackupPrefs({ includeVideos: v })}
+                  />
+                </View>
+                {!progress.running ? (
+                  <View style={styles.actionsRow}>
+                    <FilterPill
+                      label="지금 전체 백업"
+                      active
+                      onPress={() => void triggerSyncNow()}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
         </View>
 
-        <View style={styles.row}>
-          <Text style={[styles.label, { color: colors.text }]}>동영상 포함</Text>
-          <Switch
-            accessibilityLabel="동영상 포함"
-            value={prefs.includeVideos}
-            thumbColor="#FFFFFF"
-            ios_backgroundColor="#3A3A3C"
-            trackColor={{ false: '#3A3A3C', true: colors.positive }}
-            onValueChange={(v) => void updateBackupPrefs({ includeVideos: v })}
-          />
-        </View>
+        {/* Tier 3: Shared Options & Status */}
+        <View style={[styles.sectionBlock, styles.divider, { borderTopColor: colors.borderStrong }]}>
+          <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>공통 옵션</Text>
 
-        <View style={styles.row}>
-          <Text style={[styles.label, { color: colors.text }]}>사진 탭 ‘백업됨’ 배지 표시</Text>
-          <Switch
-            accessibilityLabel="사진 탭 백업됨 배지 표시"
-            value={prefs.showBackedUpBadge}
-            thumbColor="#FFFFFF"
-            ios_backgroundColor="#3A3A3C"
-            trackColor={{ false: '#3A3A3C', true: colors.positive }}
-            onValueChange={(v) => void updateBackupPrefs({ showBackedUpBadge: v })}
-          />
+          <View style={styles.row}>
+            <Text style={[styles.label, { color: colors.text }]}>Wi-Fi에서만 백업</Text>
+            <Switch
+              accessibilityLabel="Wi-Fi에서만 백업"
+              value={prefs.wifiOnly}
+              thumbColor="#FFFFFF"
+              ios_backgroundColor="#3A3A3C"
+              trackColor={{ false: '#3A3A3C', true: colors.positive }}
+              onValueChange={(v) => void updateBackupPrefs({ wifiOnly: v })}
+            />
+          </View>
+
+          <View style={styles.row}>
+            <Text style={[styles.label, { color: colors.text }]}>사진 탭 ‘백업됨’ 배지 표시</Text>
+            <Switch
+              accessibilityLabel="사진 탭 백업됨 배지 표시"
+              value={prefs.showBackedUpBadge}
+              thumbColor="#FFFFFF"
+              ios_backgroundColor="#3A3A3C"
+              trackColor={{ false: '#3A3A3C', true: colors.positive }}
+              onValueChange={(v) => void updateBackupPrefs({ showBackedUpBadge: v })}
+            />
+          </View>
         </View>
 
         {/* Server SHA Backfill Progress */}
@@ -650,48 +711,24 @@ export function AutoBackupSettingsCard() {
           </Text>
         ) : null}
 
-        {/* Action Pills */}
-        <View style={[styles.actionsRow, styles.divider, { borderTopColor: colors.borderStrong }]}>
-          {progress.running ? (
-            <FilterPill
-              label="백업 중지"
-              active
-              onPress={() => void abortCurrentSync()}
-            />
-          ) : (
-            <>
+        {/* Status / Permission Utility Pills */}
+        {attentionCount > 0 || permission === 'denied' || permission === 'limited' ? (
+          <View style={styles.actionsRow}>
+            {attentionCount > 0 ? (
               <FilterPill
-                label="선택 사진 백업"
-                active
-                onPress={() => void openSelectiveModal()}
+                label={`대기·실패 (${attentionCount})`}
+                onPress={() => void openAttentionModal()}
               />
+            ) : null}
+
+            {permission === 'denied' || permission === 'limited' ? (
               <FilterPill
-                label={prefs.enabled ? '전체 백업 시작' : '자동 백업 켜기'}
-                onPress={() => {
-                  if (prefs.enabled) {
-                    void triggerSyncNow()
-                  } else {
-                    void handleToggleEnabled(true)
-                  }
-                }}
+                label={permission === 'denied' ? '사진 권한 허용' : '허용 사진 변경'}
+                onPress={() => void Linking.openSettings()}
               />
-            </>
-          )}
-
-          {attentionCount > 0 ? (
-            <FilterPill
-              label={`대기·실패 (${attentionCount})`}
-              onPress={() => void openAttentionModal()}
-            />
-          ) : null}
-
-          {permission === 'denied' || permission === 'limited' ? (
-            <FilterPill
-              label={permission === 'denied' ? '사진 권한 허용' : '허용 사진 변경'}
-              onPress={() => void Linking.openSettings()}
-            />
-          ) : null}
-        </View>
+            ) : null}
+          </View>
+        ) : null}
 
         <Text style={[styles.footnote, { color: colors.textMuted }]}>
           이 설정은 이 기기에만 저장됩니다. 핸드폰에서 사진을 삭제해도 DAS 원본은 삭제되지 않으며,
@@ -1132,6 +1169,20 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     padding: 12,
     gap: 4,
+  },
+  sectionBlock: { gap: 10 },
+  sectionLabel: { fontSize: 12, fontWeight: '700', letterSpacing: 0.2 },
+  modeBox: {
+    borderRadius: RADII.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 12,
+    gap: 10,
+  },
+  modeHeader: { flex: 1, gap: 2 },
+  subSection: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 10,
+    gap: 10,
   },
   linkText: { fontSize: 13, fontWeight: '600' },
   progressBox: {
