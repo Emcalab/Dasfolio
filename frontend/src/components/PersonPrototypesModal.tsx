@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ArrowRight, ExternalLink, Loader2, Trash2, Users, X } from 'lucide-react'
+import { AlertTriangle, ArrowRight, Check, ExternalLink, Loader2, Trash2, Users, X } from 'lucide-react'
 import { api } from '../api'
 import { compareKoreanNames } from '../utils/koSort'
 import type { PersonItem, PersonPrototypeItem, PersonPrototypesResponse } from '../types'
@@ -33,8 +33,13 @@ export function PersonPrototypesModal({
   const [error, setError] = useState<string | null>(null)
   const [onlyOutliers, setOnlyOutliers] = useState(false)
   const [busyFaceId, setBusyFaceId] = useState<number | null>(null)
+  const [bulkConfirming, setBulkConfirming] = useState(false)
   const [reassignTargets, setReassignTargets] = useState<Record<number, string>>({})
   const reqSeqRef = useRef(0)
+  const mutatingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const reidRunningRef = useRef(reidRunning)
+  reidRunningRef.current = reidRunning
 
   const otherPeople = useMemo(
     () =>
@@ -44,25 +49,33 @@ export function PersonPrototypesModal({
     [allPeople, personId],
   )
 
-  async function load() {
+  async function load(opts?: { silentOnError?: boolean }) {
     const seq = ++reqSeqRef.current
     setLoading(true)
-    setError(null)
+    if (!opts?.silentOnError) setError(null)
     try {
       const res = await api.getPersonPrototypes(personId)
-      if (seq !== reqSeqRef.current) return
+      if (!mountedRef.current || seq !== reqSeqRef.current) return
       setData(res)
+      setError(null)
     } catch (e) {
-      if (seq !== reqSeqRef.current) return
-      setError(e instanceof Error ? e.message : '대표 얼굴 목록을 불러오지 못했습니다.')
+      if (!mountedRef.current || seq !== reqSeqRef.current) return
+      const msg = e instanceof Error ? e.message : '대표 얼굴 목록을 불러오지 못했습니다.'
+      if (opts?.silentOnError) {
+        onNotify(msg)
+      } else {
+        setError(msg)
+      }
     } finally {
-      if (seq === reqSeqRef.current) setLoading(false)
+      if (mountedRef.current && seq === reqSeqRef.current) setLoading(false)
     }
   }
 
   useEffect(() => {
+    mountedRef.current = true
     void load()
     return () => {
+      mountedRef.current = false
       reqSeqRef.current += 1
     }
   }, [personId])
@@ -95,8 +108,65 @@ export function PersonPrototypesModal({
     [visibleItems],
   )
 
+  async function handleConfirmSelf(item: PersonPrototypeItem) {
+    if (mutatingRef.current || busyFaceId !== null || bulkConfirming || reidRunning || !data) return
+    mutatingRef.current = true
+    setBusyFaceId(item.face_id)
+    try {
+      await api.confirmPersonPrototypeOutlier(data.person.id, item.face_id)
+      onNotify(
+        `'${item.filename}'을(를) '${data.person.name}' 본인 특징으로 확정했습니다. (일괄 매칭 시 이 각도·시기도 함께 분류됩니다)`,
+      )
+      await load({ silentOnError: true })
+      onChanged()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '본인 확정 실패')
+    } finally {
+      mutatingRef.current = false
+      if (mountedRef.current) setBusyFaceId(null)
+    }
+  }
+
+  async function handleConfirmAllOutliers() {
+    if (mutatingRef.current || busyFaceId !== null || bulkConfirming || reidRunning || !data) return
+    const targets = data.prototypes.filter((x) => x.is_outlier)
+    if (targets.length === 0) return
+    mutatingRef.current = true
+    setBulkConfirming(true)
+    let ok = 0
+    let failed = 0
+    try {
+      for (const item of targets) {
+        if (!mountedRef.current || reidRunningRef.current) break
+        try {
+          await api.confirmPersonPrototypeOutlier(data.person.id, item.face_id)
+          ok += 1
+        } catch {
+          failed += 1
+        }
+      }
+      if (failed > 0 && ok > 0) {
+        onNotify(`${ok}건 본인 확정 완료, ${failed}건 실패했습니다.`)
+      } else if (failed > 0) {
+        onNotify(`본인 확정에 실패했습니다. (${failed}건)`)
+      } else if (ok > 0) {
+        onNotify(
+          `의심 ${ok}건을 모두 '${data.person.name}' 본인 특징으로 확정했습니다. (일괄 매칭 시 적극 반영됩니다)`,
+        )
+      }
+      if (mountedRef.current) {
+        await load({ silentOnError: true })
+      }
+      if (ok > 0) onChanged()
+    } finally {
+      mutatingRef.current = false
+      if (mountedRef.current) setBulkConfirming(false)
+    }
+  }
+
   async function handleReassign(item: PersonPrototypeItem, targetPersonId: number, targetName: string) {
-    if (busyFaceId !== null || reidRunning || !data) return
+    if (mutatingRef.current || busyFaceId !== null || bulkConfirming || reidRunning || !data) return
+    mutatingRef.current = true
     setBusyFaceId(item.face_id)
     try {
       await api.labelFace({
@@ -107,27 +177,30 @@ export function PersonPrototypesModal({
         background_reid: true,
       })
       onNotify(`'${item.filename}' 얼굴을 '${targetName}'(으)로 이동했습니다. (작업 내역에서 되돌리기 가능)`)
-      await load()
+      await load({ silentOnError: true })
       onChanged()
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '인물 변경 실패')
     } finally {
-      setBusyFaceId(null)
+      mutatingRef.current = false
+      if (mountedRef.current) setBusyFaceId(null)
     }
   }
 
   async function handleRemovePrototype(item: PersonPrototypeItem) {
-    if (busyFaceId !== null || reidRunning || !data) return
+    if (mutatingRef.current || busyFaceId !== null || bulkConfirming || reidRunning || !data) return
+    mutatingRef.current = true
     setBusyFaceId(item.face_id)
     try {
       await api.reviewFace(item.face_id, 'reject', data.person.id, false)
       onNotify(`'${item.filename}' 대표 얼굴 지정을 해제했습니다. (작업 내역에서 되돌리기 가능)`)
-      await load()
+      await load({ silentOnError: true })
       onChanged()
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '대표 얼굴 해제 실패')
     } finally {
-      setBusyFaceId(null)
+      mutatingRef.current = false
+      if (mountedRef.current) setBusyFaceId(null)
     }
   }
 
@@ -167,7 +240,7 @@ export function PersonPrototypesModal({
               )}
             </div>
             <p className="text-[11px] text-[#98989D]">
-              평균 유사도가 낮은 얼굴부터 맨 위에 표시됩니다. 잘못 지정된 얼굴은 다른 인물로 바로 옮기거나 해제할 수 있습니다.
+              평균 유사도가 낮은 얼굴부터 맨 위에 표시됩니다. 본인이 맞다면 <strong className="text-[#30D158]">본인 맞음</strong>을 눌러 이 특징도 적극 학습시키고, 잘못 지정된 얼굴은 다른 인물로 옮기거나 해제하세요.
             </p>
           </div>
           <button
@@ -181,7 +254,7 @@ export function PersonPrototypesModal({
         </header>
 
         {data && data.outlier_count > 0 && (
-          <div className="px-5 py-2.5 border-b border-white/[0.06] bg-white/[0.02] flex items-center justify-between gap-2 text-xs">
+          <div className="px-5 py-2.5 border-b border-white/[0.06] bg-white/[0.02] flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="inline-flex rounded-lg bg-white/[0.06] p-0.5">
               <button
                 type="button"
@@ -202,11 +275,24 @@ export function PersonPrototypesModal({
                 의심 얼굴만 ({data.outlier_count})
               </button>
             </div>
-            {reidRunning && (
-              <span className="text-[11px] text-[#64D2FF] inline-flex items-center gap-1">
-                <Loader2 className="w-3 h-3 animate-spin" /> 일괄 매칭 중에는 수정이 잠시 잠깁니다
-              </span>
-            )}
+            <div className="flex items-center gap-2">
+              {data.outlier_count >= 2 && (
+                <button
+                  type="button"
+                  disabled={busyFaceId !== null || bulkConfirming || reidRunning}
+                  onClick={() => void handleConfirmAllOutliers()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#30D158]/20 border border-[#30D158]/40 hover:bg-[#30D158]/30 disabled:opacity-45 text-[#30D158] text-[11px] font-medium transition"
+                >
+                  {bulkConfirming ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                  의심 {data.outlier_count}건 모두 본인 맞음
+                </button>
+              )}
+              {reidRunning && (
+                <span className="text-[11px] text-[#64D2FF] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" /> 일괄 매칭 중에는 수정이 잠시 잠깁니다
+                </span>
+              )}
+            </div>
           </div>
         )}
 
@@ -224,7 +310,7 @@ export function PersonPrototypesModal({
           ) : (
             visibleItems.map((item) => {
               const isBusy = busyFaceId === item.face_id
-              const disabled = busyFaceId !== null || reidRunning
+              const disabled = busyFaceId !== null || bulkConfirming || reidRunning
               const selectedTarget = reassignTargets[item.face_id] || ''
               const selectedPerson = selectedTarget
                 ? otherPeople.find((p) => String(p.id) === selectedTarget)
@@ -272,6 +358,11 @@ export function PersonPrototypesModal({
                             <AlertTriangle className="w-2.5 h-2.5" /> 다른 인물 의심
                           </span>
                         )}
+                        {item.outlier_dismissed && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#30D158]/20 text-[10px] font-medium text-[#30D158]">
+                            <Check className="w-2.5 h-2.5" /> 본인 확정 (특징 반영)
+                          </span>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#98989D] tabular-nums">
                         <span>
@@ -315,6 +406,18 @@ export function PersonPrototypesModal({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {item.is_outlier && (
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => void handleConfirmSelf(item)}
+                        title="이 얼굴이 본인 맞음을 확정합니다. 의심 표시가 사라지고 이 각도·시기의 특징도 인물 분류에 적극 반영됩니다."
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#30D158]/20 border border-[#30D158]/40 hover:bg-[#30D158]/30 disabled:opacity-45 text-[11px] font-medium text-[#30D158] transition"
+                      >
+                        {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                        본인 맞음
+                      </button>
+                    )}
                     {otherPeople.length > 0 && (
                       <div className="inline-flex items-center gap-1">
                         <select

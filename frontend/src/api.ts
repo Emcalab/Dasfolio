@@ -598,6 +598,16 @@ export const api = {
   listPeople: () => apiFetch<{ people: PersonItem[] }>('/api/ai/people'),
   getPersonPrototypes: (id: number) =>
     apiFetch<import('./types').PersonPrototypesResponse>(`/api/ai/people/${id}/prototypes`),
+  confirmPersonPrototypeOutlier: (personId: number, faceId: number) =>
+    apiFetch<{
+      ok: boolean
+      person_id: number
+      face_id: number
+      reid?: import('../../packages/shared/faceQueue').ReIDStatus
+    }>(
+      `/api/ai/people/${personId}/prototypes/${faceId}/confirm`,
+      { method: 'POST' },
+    ),
   updatePerson: (
     id: number,
     payload: { name?: string; expected_name?: string; cover_face_id?: number; is_group?: boolean },

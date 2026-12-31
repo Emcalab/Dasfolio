@@ -914,6 +914,178 @@ def test_reid_allows_same_person_collage_and_photobooth_while_blocking_lookalike
     assert m5 == ["auto_confirmed", "unassigned"]
 
 
+def test_confirm_prototype_outlier_boosts_distinct_appearance_reid_and_supports_undo(tmp_path):
+    """Confirming an outlier prototype clears outlier count, boosts Re-ID for matching distinct-era faces (0.90*best+0.10*centroid), and undoes cleanly."""
+    import os
+    from fastapi.testclient import TestClient
+    from dasfolio.ai_face import count_prototype_outliers, inspect_person_prototypes
+    from dasfolio.app import create_app
+    from dasfolio.config import BootstrapConfig, save_bootstrap_config
+
+    old_cfg = os.environ.get("DASFOLIO_CONFIG_DIR")
+    old_kc = os.environ.get("DASFOLIO_DISABLE_KEYCHAIN")
+    os.environ["DASFOLIO_CONFIG_DIR"] = str(tmp_path / "cfg")
+    os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = "1"
+    try:
+        save_bootstrap_config(
+            BootstrapConfig(
+                db_path=str(tmp_path / "confirm_outlier.db"),
+                local_thumb_dir=str(tmp_path / "thumbs"),
+                local_preview_dir=str(tmp_path / "previews"),
+                auth_mode="none",
+            )
+        )
+        app = create_app(enable_mount_watcher=False)
+        state = app.state.dasfolio
+        now = utcnow_iso()
+
+        def unit_vec(axis: int, mix_axis: int | None = None, mix_w: float = 0.0) -> bytes:
+            v = np.zeros(512, dtype=np.float32)
+            v[axis] = 1.0
+            if mix_axis is not None:
+                v[mix_axis] = mix_w
+            v /= np.linalg.norm(v)
+            return embedding_to_blob(v)
+
+        with state.db.write() as conn:
+            conn.execute(
+                "INSERT INTO storages (name, root_abs_path, last_mount_path, thumb_location, status, created_at, updated_at) VALUES ('S', ?, ?, 'local', 'online', ?, ?)",
+                (str(tmp_path), str(tmp_path), now, now),
+            )
+            sid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            mids = []
+            for idx in range(1, 6):
+                conn.execute(
+                    """
+                    INSERT INTO media_items (storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                                             file_size, mtime_ns, is_missing, index_stage, hidden, created_at, updated_at)
+                    VALUES (?, ?, '', ?, ?, '.jpg', 'photo', 1000, 1, 0, 'geocoded', 0, ?, ?)
+                    """,
+                    (sid, f"f{idx}.jpg", f"f{idx}.jpg", f"f{idx}", now, now),
+                )
+                mids.append(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+            conn.execute(
+                "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('울아부지', 0, 0, ?, ?)",
+                (now, now),
+            )
+            p_dad = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+            # 3 normal prototypes (axis 10)
+            for idx in range(3):
+                conn.execute(
+                    """
+                    INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                                 person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                    VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                    """,
+                    (mids[idx], p_dad, unit_vec(10, 11 + idx, 0.1), now),
+                )
+                fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                    (p_dad, fid, now),
+                )
+
+            # 1 distinct-angle/era prototype (axis 40, cosine ~0.0 to axis 10 -> flagged as outlier)
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (mids[3], p_dad, unit_vec(40), now),
+            )
+            distinct_fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_dad, distinct_fid, now),
+            )
+
+            # 1 unassigned target photo matching the distinct-era prototype at cosine ~0.78
+            # Before confirmation: 0.72 * 0.78 + 0.28 * 0.24 = 0.629 < 0.65 (only needs_review)
+            # After confirmation: 0.90 * 0.78 + 0.10 * 0.24 = 0.726 >= 0.65 (auto_confirmed!)
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, embedding_blob, created_at)
+                VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.98, 1, NULL, 'unassigned', ?, ?)
+                """,
+                (mids[4], unit_vec(40, 41, 0.80), now),  # cosine ~0.781 with axis 40
+            )
+            target_fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+        # Before confirming outlier: flagged as 1 outlier, and target photo fails 0.65 auto threshold
+        with state.db.read() as conn:
+            assert count_prototype_outliers(conn) == {p_dad: 1}
+        run_high_precision_reid(state.db, auto_threshold=0.65, review_threshold=0.45, margin_threshold=0.08)
+        with state.db.read() as conn:
+            before_state = conn.execute("SELECT match_state FROM face_detections WHERE id = ?", (target_fid,)).fetchone()[0]
+        assert before_state == "needs_review"
+
+        # Confirm '본인 맞음' via API -> outlier count drops to 0, Re-ID now auto-confirms target photo!
+        client = TestClient(app)
+        resp = client.post(f"/api/ai/people/{p_dad}/prototypes/{distinct_fid}/confirm")
+        assert resp.status_code == 200
+        with state.db.read() as conn:
+            assert count_prototype_outliers(conn) == {}
+            insp = inspect_person_prototypes(conn, p_dad)
+            assert insp is not None and insp["outlier_count"] == 0
+            distinct_item = next(x for x in insp["prototypes"] if x["face_id"] == distinct_fid)
+            assert distinct_item["outlier_dismissed"] is True
+            assert distinct_item["is_outlier"] is False
+            hist_id = conn.execute("SELECT MAX(id) FROM face_action_history").fetchone()[0]
+
+        run_high_precision_reid(state.db, auto_threshold=0.65, review_threshold=0.45, margin_threshold=0.08)
+        with state.db.read() as conn:
+            after_state = conn.execute("SELECT match_state FROM face_detections WHERE id = ?", (target_fid,)).fetchone()[0]
+        assert after_state == "auto_confirmed"
+
+        # Undo restores outlier_dismissed = 0 cleanly
+        r_undo = client.post(f"/api/ai/faces/history/{hist_id}/undo")
+        assert r_undo.status_code == 200
+        with state.db.read() as conn:
+            assert count_prototype_outliers(conn) == {p_dad: 1}
+
+        # Re-confirm and verify merge_people preserves outlier_dismissed=1 on merged target
+        assert client.post(f"/api/ai/people/{p_dad}/prototypes/{distinct_fid}/confirm").status_code == 200
+        with state.db.write() as conn:
+            conn.execute(
+                "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('아부지병합대상', 0, 0, ?, ?)",
+                (now, now),
+            )
+            p_target = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('그룹테스트', 1, 0, ?, ?)",
+                (now, now),
+            )
+            p_grp = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_grp, distinct_fid, now),
+            )
+        assert client.post(f"/api/ai/people/{p_grp}/prototypes/{distinct_fid}/confirm").status_code == 400
+        assert client.post(
+            "/api/ai/people/merge",
+            json={"source_person_id": p_dad, "target_person_id": p_target},
+        ).status_code == 200
+        with state.db.read() as conn:
+            merged_flag = conn.execute(
+                "SELECT outlier_dismissed FROM face_prototypes WHERE person_id = ? AND face_id = ?",
+                (p_target, distinct_fid),
+            ).fetchone()[0]
+        assert merged_flag == 1
+    finally:
+        if old_cfg is None:
+            os.environ.pop("DASFOLIO_CONFIG_DIR", None)
+        else:
+            os.environ["DASFOLIO_CONFIG_DIR"] = old_cfg
+        if old_kc is None:
+            os.environ.pop("DASFOLIO_DISABLE_KEYCHAIN", None)
+        else:
+            os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = old_kc
+
+
 
 
 

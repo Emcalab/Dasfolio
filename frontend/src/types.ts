@@ -212,6 +212,7 @@ export interface PersonPrototypeItem {
   sim_to_centroid: number | null
   nearest_sim: number | null
   is_outlier: boolean
+  outlier_dismissed?: boolean
   suggested_person_id: number | null
   suggested_person_name: string | null
   suggested_person_sim: number | null
@@ -269,6 +270,7 @@ export interface FaceHistoryItem {
     | 'proposal_ignore'
     | 'rename'
     | 'group_toggle'
+    | 'confirm_prototype_outlier'
     | string
   person_id: number | null
   person_name: string

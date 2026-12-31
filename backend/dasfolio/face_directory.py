@@ -27,7 +27,7 @@ for table, columns in (
     ("face_detections", "media_id,match_state,person_id,embedding_blob,quality_pass,det_score,"
                         "blur_score,pose_yaw,bbox_x,bbox_y,bbox_w,bbox_h"),
     ("people", "name,cover_face_id,hidden,is_group,updated_at"),
-    ("face_prototypes", "person_id,face_id"),
+    ("face_prototypes", "person_id,face_id,outlier_dismissed"),
     ("media_items", "is_missing,hidden,index_stage,index_error,filename,file_size"),
 ):
     for event in ("INSERT", "DELETE", "UPDATE"):

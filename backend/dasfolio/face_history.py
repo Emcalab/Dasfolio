@@ -116,7 +116,7 @@ def snapshot_faces_before(conn: sqlite3.Connection, face_ids: list[int]) -> list
     proto_map: dict[int, list[int]] = {}
     proto_rows_map: dict[int, list[dict[str, Any]]] = {}
     for r in conn.execute(
-        f"SELECT face_id, person_id, is_primary, added_by, created_at FROM face_prototypes WHERE face_id IN ({ph})",
+        f"SELECT face_id, person_id, is_primary, added_by, COALESCE(outlier_dismissed, 0) AS outlier_dismissed, created_at FROM face_prototypes WHERE face_id IN ({ph})",
         ordered_ids,
     ).fetchall():
         fid = int(r["face_id"])
@@ -126,6 +126,7 @@ def snapshot_faces_before(conn: sqlite3.Connection, face_ids: list[int]) -> list
                 "person_id": int(r["person_id"]),
                 "is_primary": int(r["is_primary"] or 0),
                 "added_by": str(r["added_by"] or "user"),
+                "outlier_dismissed": int(r["outlier_dismissed"] or 0),
                 "created_at": str(r["created_at"] or ""),
             }
         )
@@ -331,6 +332,20 @@ def undo_face_action(
         if cur.rowcount == 0:
             raise KeyError("대상 인물이 이미 삭제되어 되돌릴 수 없습니다.")
         needs_reid = True
+    elif action_type == "confirm_prototype_outlier":
+        pid = int(before["person_id"])
+        fid = int(before["face_id"])
+        prev_val = 1 if before.get("prev_outlier_dismissed") else 0
+        if not conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (pid,)).fetchone():
+            raise KeyError("대상 인물이 이미 삭제되어 되돌릴 수 없습니다.")
+        cur = conn.execute(
+            "UPDATE face_prototypes SET outlier_dismissed = ? WHERE person_id = ? AND face_id = ?",
+            (prev_val, pid, fid),
+        )
+        if cur.rowcount == 0:
+            raise KeyError("대상 대표 얼굴이 이미 변경되어 되돌릴 수 없습니다.")
+        conn.execute("UPDATE face_directory_state SET dirty = 1 WHERE id = 1")
+        needs_reid = True
     else:
         face_snaps: list[dict[str, Any]] = before.get("faces") or []
         for snap in face_snaps:
@@ -383,14 +398,15 @@ def undo_face_action(
                     if conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (ppid,)).fetchone():
                         conn.execute(
                             """
-                            INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
-                            VALUES (?, ?, ?, ?, ?)
+                            INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, outlier_dismissed, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 ppid,
                                 fid,
                                 int(pr.get("is_primary", 1)),
                                 str(pr.get("added_by") or "user"),
+                                int(pr.get("outlier_dismissed") or 0),
                                 str(pr.get("created_at") or now),
                             ),
                         )
