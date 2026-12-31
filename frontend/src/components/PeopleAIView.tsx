@@ -27,6 +27,8 @@ import { isImeComposing } from '../utils/keyboard'
 import type {
   AIReadiness,
   AIWorkerStatus,
+  EntityFilter,
+  EntityType,
   FaceHistoryItem,
   FaceProposal,
   FaceReviewItem,
@@ -34,6 +36,19 @@ import type {
   PersonItem,
   StorageItem,
 } from '../types'
+
+function matchesEntityFilter(entityType: EntityType | undefined, filter: EntityFilter): boolean {
+  const et = entityType || 'person'
+  if (filter === 'all') return true
+  if (filter === 'pet') return et === 'cat' || et === 'dog'
+  return et === filter
+}
+
+function entityBadgeLabel(entityType: EntityType | undefined): string | null {
+  if (entityType === 'cat') return '🐱 고양이'
+  if (entityType === 'dog') return '🐶 강아지'
+  return null
+}
 
 export interface PeopleSnapshot {
   size?: number
@@ -43,15 +58,18 @@ export interface PeopleSnapshot {
   proposals: FaceProposal[]
   reviewItems: FaceReviewItem[]
   subTab: SubTab
+  entityFilter?: EntityFilter
 }
 
 interface Props {
   snapshot?: { current?: PeopleSnapshot }
   aiStatus: AIWorkerStatus
   aiReadiness: AIReadiness
+  petEnabled?: boolean
   storages: StorageItem[]
   onRefreshAI: () => void
   onOpenInstallProgress: () => void
+  onOpenSettings?: () => void
   onJumpToPerson: (filter: MediaFilter, personName?: string) => void
   onOpenPhoto: (mediaId: number, poolIds?: number[]) => void
   onNotify: (msg: string) => void
@@ -109,13 +127,18 @@ export function PeopleAIView({
   snapshot,
   aiStatus,
   aiReadiness,
+  petEnabled = false,
   storages,
   onRefreshAI,
   onOpenInstallProgress,
+  onOpenSettings,
   onJumpToPerson,
   onOpenPhoto,
   onNotify,
 }: Props) {
+  const [entityFilter, setEntityFilter] = useState<EntityFilter>(
+    snapshot?.current?.entityFilter ?? 'all',
+  )
   const [subTab, setSubTab] = useState<SubTab>(() => {
     if (snapshot?.current?.subTab) return snapshot.current.subTab
     try {
@@ -186,13 +209,43 @@ export function PeopleAIView({
     }
   })
   const peopleSortedByName = useMemo(() => [...people].sort(comparePersonNames), [people])
+  const filteredPeople = useMemo(
+    () => people.filter((p) => matchesEntityFilter(p.entity_type, entityFilter)),
+    [people, entityFilter],
+  )
+  const filteredPeopleSortedByName = useMemo(
+    () => [...filteredPeople].sort(comparePersonNames),
+    [filteredPeople],
+  )
   const displayedPeople = useMemo(() => {
-    if (peopleSort === 'name') return peopleSortedByName
-    return [...people].sort((a, b) => {
+    if (peopleSort === 'name') return filteredPeopleSortedByName
+    return [...filteredPeople].sort((a, b) => {
       if (b.photo_count !== a.photo_count) return b.photo_count - a.photo_count
       return comparePersonNames(a, b)
     })
-  }, [people, peopleSort, peopleSortedByName])
+  }, [filteredPeople, peopleSort, filteredPeopleSortedByName])
+  const hasAnyPets = useMemo(
+    () =>
+      petEnabled ||
+      (aiStatus.total_pets ?? 0) > 0 ||
+      (aiStatus.named_pets_count ?? 0) > 0 ||
+      people.some((p) => p.entity_type === 'cat' || p.entity_type === 'dog'),
+    [petEnabled, aiStatus.total_pets, aiStatus.named_pets_count, people],
+  )
+  const mergeSourceEntityType = useMemo(() => {
+    if (!mergeSource) return null
+    const found = people.find((p) => String(p.id) === mergeSource)
+    return found ? (found.entity_type || 'person') : null
+  }, [mergeSource, people])
+  const mergeTargetCandidates = useMemo(
+    () =>
+      mergeSourceEntityType
+        ? filteredPeopleSortedByName.filter(
+            (p) => (p.entity_type || 'person') === mergeSourceEntityType && String(p.id) !== mergeSource,
+          )
+        : filteredPeopleSortedByName,
+    [filteredPeopleSortedByName, mergeSourceEntityType, mergeSource],
+  )
 
   const changePeopleSort = (mode: 'count' | 'name') => {
     setPeopleSort(mode)
@@ -203,6 +256,7 @@ export function PeopleAIView({
     }
   }
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
+  const [reviewLoading, setReviewLoading] = useState(false)
   const [dismissedGroupIds, setDismissedGroupIds] = useState<Set<number>>(new Set())
   const [inspectingPersonId, setInspectingPersonId] = useState<number | null>(null)
   const batchReviewing = operation?.startsWith('batch:') ?? false
@@ -218,7 +272,7 @@ export function PeopleAIView({
   const [historyPersonFilter, setHistoryPersonFilter] = useState<string>('')
   const [hideUndoneHistory, setHideUndoneHistory] = useState(false)
 
-  const [runMode, setRunMode] = useState<'both' | 'face' | 'scene'>('both')
+  const [runMode, setRunMode] = useState<'both' | 'face' | 'scene' | 'pet'>('both')
   const [scopeStorageId, setScopeStorageId] = useState<string>('')
   const [scopeYear, setScopeYear] = useState<string>('')
 
@@ -227,13 +281,28 @@ export function PeopleAIView({
   const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => {
-    if (snapshot) snapshot.current = { people, proposals, reviewItems, subTab, size, page, total }
+    if (snapshot) snapshot.current = { people, proposals, reviewItems, subTab, size, page, total, entityFilter }
     try {
       window.sessionStorage.setItem('dasfolio_people_subtab_v1', subTab)
     } catch {
       // ignore storage errors
     }
-  }, [snapshot, people, proposals, reviewItems, subTab, size, page, total])
+  }, [snapshot, people, proposals, reviewItems, subTab, size, page, total, entityFilter])
+
+  function changeEntityFilter(next: EntityFilter) {
+    if (next === entityFilter || operation !== null || labeling) return
+    loadVersion.current++
+    setLoading(true)
+    setReviewLoading(true)
+    setProposals([])
+    setProposalsStale(false)
+    setReviewItems([])
+    setSelectedReviewIds(new Set())
+    setPage(0)
+    setMergeSource('')
+    setMergeTarget('')
+    setEntityFilter(next)
+  }
 
   useEffect(() => () => {
     loadVersion.current++
@@ -246,9 +315,13 @@ export function PeopleAIView({
     const version = ++loadVersion.current
     const current = () => version === loadVersion.current && !faceQueue.getSnapshot().length
     if (includeProposals) setLoading(true)
+    setReviewLoading(true)
     let retries = 0
     async function loadProposals() {
-      const result = await api.getFaceProposals(0.56, size, page * size)
+      const result =
+        entityFilter === 'all'
+          ? await api.getFaceProposals(0.56, size, page * size)
+          : await api.getFaceProposals(0.56, size, page * size, entityFilter)
       if (!current()) return
       proposalsLoadedRef.current = true
       setProposalsStale(false)
@@ -279,12 +352,12 @@ export function PeopleAIView({
     try {
       // Render each tab as soon as its response arrives.
       const [peopleResult, proposalResult] = await Promise.all([
-        api.listPeople().then((result) => {
+        api.listPeople('all').then((result) => {
           if (current()) setPeople(result.people)
           return result
         }),
         includeProposals ? loadProposals() : Promise.resolve(undefined),
-        api.getFaceReviewQueue().then(({ items }) => {
+        api.getFaceReviewQueue(entityFilter).then(({ items }) => {
           if (!current()) return
           setReviewItems(items)
           const valid = new Set(items.map((r) => r.face_id))
@@ -298,7 +371,10 @@ export function PeopleAIView({
     } catch {
       if (current()) onNotify('인물 목록을 새로 불러오지 못했습니다.')
     } finally {
-      if (includeProposals && version === loadVersion.current) setLoading(false)
+      if (version === loadVersion.current) {
+        if (includeProposals) setLoading(false)
+        setReviewLoading(false)
+      }
     }
   }
 
@@ -340,7 +416,7 @@ export function PeopleAIView({
 
   useEffect(() => {
     if (queued || labelLock.current) return
-    const pageKey = `${size}:${page}`
+    const pageKey = `${size}:${page}:${entityFilter}`
     const pageOrInitial = !proposalsLoadedRef.current || lastPageKeyRef.current !== pageKey
     lastPageKeyRef.current = pageKey
     if (pageOrInitial) {
@@ -350,7 +426,7 @@ export function PeopleAIView({
       setProposalsStale(true)
       void loadAll({ includeProposals: false })
     }
-  }, [queued, size, page, aiStatus.state, aiStatus.named_people_count,
+  }, [queued, size, page, entityFilter, aiStatus.state, aiStatus.named_people_count, aiStatus.named_pets_count,
     aiStatus.reid?.state === 'completed' ? aiStatus.reid.revision : 0])
   const reidRunning = aiStatus.reid?.state === 'running'
   const reidQueued = aiStatus.reid?.state === 'queued'
@@ -368,7 +444,9 @@ export function PeopleAIView({
       ? aiReadiness.all_ready
       : runMode === 'face'
         ? aiReadiness.face.ready
-        : aiReadiness.scene.ready)
+        : runMode === 'pet'
+          ? Boolean(aiReadiness.pet?.ready && petEnabled)
+          : aiReadiness.scene.ready)
 
   function queueFace(id: number, action: string, work: () => Promise<void>) {
     if (labelLock.current) return
@@ -623,9 +701,14 @@ export function PeopleAIView({
             className="w-16 h-16 rounded-full object-cover bg-[#111113] border border-white/[0.12] cursor-pointer hover:opacity-90 transition shrink-0"
           />
           <div className="min-w-0 flex-1 space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-[#F5F5F7]">
-                유사 얼굴 {prop.count}건
+            <div className="flex items-center justify-between text-xs gap-1.5">
+              <span className="font-semibold text-[#F5F5F7] inline-flex items-center gap-1.5">
+                {entityBadgeLabel(prop.entity_type) && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#FF9F0A]/15 text-[#FFD60A] text-[10px] font-medium">
+                    {entityBadgeLabel(prop.entity_type)}
+                  </span>
+                )}
+                유사 {prop.entity_type === 'cat' || prop.entity_type === 'dog' ? '개체' : '얼굴'} {prop.count}건
               </span>
               <span className="text-[11px] text-[#636366] tabular-nums">
                 품질 {(prop.quality_score * 100).toFixed(0)}
@@ -647,18 +730,22 @@ export function PeopleAIView({
 
         <div className="space-y-2">
           {(() => {
+            const propEntityType = prop.entity_type || 'person'
+            const sameSpeciesPeople = peopleSortedByName.filter(
+              (p) => (p.entity_type || 'person') === propEntityType,
+            )
             const rawInput = nameInputs[fid] || ''
             const trimmedQuery = rawInput.trim().toLowerCase()
             const linkedPerson = linkPersonIds[fid]
-              ? people.find((p) => String(p.id) === linkPersonIds[fid])
+              ? sameSpeciesPeople.find((p) => String(p.id) === linkPersonIds[fid])
               : undefined
             const suggestions =
               focusedProposalFaceId === fid && trimmedQuery.length > 0 && !linkedPerson
                 ? [
-                    ...peopleSortedByName.filter((p) =>
+                    ...sameSpeciesPeople.filter((p) =>
                       p.name.toLowerCase().startsWith(trimmedQuery),
                     ),
-                    ...peopleSortedByName.filter(
+                    ...sameSpeciesPeople.filter(
                       (p) =>
                         !p.name.toLowerCase().startsWith(trimmedQuery) &&
                         p.name.toLowerCase().includes(trimmedQuery),
@@ -794,28 +881,39 @@ export function PeopleAIView({
               </div>
             )
           })()}
-          {people.length > 0 && (
-            <select
-              disabled={pending || reidRunning}
-              value={linkPersonIds[fid] || ''}
-              onChange={(e) => {
-                const nextId = e.target.value
-                setLinkPersonIds((m) => ({ ...m, [fid]: nextId }))
-                if (nextId) {
-                  const found = people.find((p) => String(p.id) === nextId)
-                  setNameInputs((m) => ({ ...m, [fid]: found ? found.name : '' }))
-                }
-              }}
-              className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
-            >
-              <option value="">또는 기존 인물 대표 얼굴로 추가...</option>
-              {peopleSortedByName.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} (대표 {p.prototype_count})
+          {(() => {
+            const propEntityType = prop.entity_type || 'person'
+            const sameSpeciesPeople = peopleSortedByName.filter(
+              (p) => (p.entity_type || 'person') === propEntityType,
+            )
+            if (sameSpeciesPeople.length === 0) return null
+            return (
+              <select
+                disabled={pending || reidRunning}
+                value={linkPersonIds[fid] || ''}
+                onChange={(e) => {
+                  const nextId = e.target.value
+                  setLinkPersonIds((m) => ({ ...m, [fid]: nextId }))
+                  if (nextId) {
+                    const found = sameSpeciesPeople.find((p) => String(p.id) === nextId)
+                    setNameInputs((m) => ({ ...m, [fid]: found ? found.name : '' }))
+                  }
+                }}
+                className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1.5 text-xs text-[#D1D1D6]"
+              >
+                <option value="">
+                  {propEntityType === 'person'
+                    ? '또는 기존 인물 대표 얼굴로 추가...'
+                    : '또는 기존 반려동물 대표 사진으로 추가...'}
                 </option>
-              ))}
-            </select>
-          )}
+                {sameSpeciesPeople.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} (대표 {p.prototype_count})
+                  </option>
+                ))}
+              </select>
+            )
+          })()}
           <div className="flex gap-1.5">
             <button
               disabled={pending || reidRunning}
@@ -923,7 +1021,7 @@ export function PeopleAIView({
             </>
           )}
           <button
-            disabled={labeling || matching || !aiReadiness.face.ready || aiReadiness.any_busy}
+            disabled={labeling || matching || !(aiReadiness.face.ready || Boolean(aiReadiness.pet?.ready)) || aiReadiness.any_busy}
             onClick={() => void handleFlushReID()}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg disabled:opacity-35 disabled:cursor-not-allowed text-xs font-medium transition ${
               reidQueued
@@ -1067,34 +1165,69 @@ export function PeopleAIView({
         </div>
       )}
 
-      {/* macOS Segmented Sub-Tabs */}
-      <div className="inline-flex flex-wrap items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
-        {(
-          [
-            ['people', `등록된 인물 (${people.length})`],
-            ['proposals', `대표 얼굴 제안 (${total.toLocaleString()})`],
-            ['review', `확인 필요 (${reviewItems.length})`],
-            ['history', '작업 내역'],
-            ['engine', '분석 범위 · 제어'],
-          ] as const
-        ).map(([k, lbl]) => (
-          <button
-            key={k}
-            onClick={() => {
-              setSubTab(k)
-              if (k === 'proposals' && proposalsStale && !queued && !labelLock.current) {
-                void loadAll({ includeProposals: true })
-              }
-            }}
-            className={`px-3 py-1.5 rounded-[6px] transition ${
-              subTab === k
-                ? 'bg-white/[0.14] text-white font-medium shadow-sm'
-                : 'text-[#98989D] hover:text-[#F5F5F7]'
-            }`}
+      {/* macOS Segmented Sub-Tabs + Entity Filter */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center rounded-lg bg-white/[0.06] p-[2px] text-xs">
+          {(
+            [
+              ['people', `등록된 ${entityFilter === 'pet' ? '반려동물' : '인물'} (${filteredPeople.length})`],
+              ['proposals', `${entityFilter === 'pet' ? '대표 반려동물 제안' : '대표 얼굴 제안'} (${total.toLocaleString()})`],
+              ['review', `확인 필요 (${reviewItems.length})`],
+              ['history', '작업 내역'],
+              ['engine', '분석 범위 · 제어'],
+            ] as const
+          ).map(([k, lbl]) => (
+            <button
+              key={k}
+              onClick={() => {
+                setSubTab(k)
+                if (k === 'proposals' && proposalsStale && !queued && !labelLock.current) {
+                  void loadAll({ includeProposals: true })
+                }
+              }}
+              className={`px-3 py-1.5 rounded-[6px] transition ${
+                subTab === k
+                  ? 'bg-white/[0.14] text-white font-medium shadow-sm'
+                  : 'text-[#98989D] hover:text-[#F5F5F7]'
+              }`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+
+        {hasAnyPets && (
+          <div
+            role="group"
+            aria-label="인물·반려동물 필터"
+            className="inline-flex items-center rounded-lg bg-white/[0.05] border border-white/[0.08] p-[2px] text-xs"
           >
-            {lbl}
-          </button>
-        ))}
+            {(
+              [
+                ['all', '전체'],
+                ['person', '사람'],
+                ['pet', '🐾 반려동물'],
+              ] as const
+            ).map(([fk, flbl]) => (
+              <button
+                key={fk}
+                type="button"
+                aria-pressed={entityFilter === fk}
+                disabled={operation !== null || labeling}
+                onClick={() => changeEntityFilter(fk)}
+                className={`px-2.5 py-1 rounded-[6px] transition disabled:opacity-45 disabled:cursor-not-allowed ${
+                  entityFilter === fk
+                    ? fk === 'pet'
+                      ? 'bg-[#FF9F0A]/25 text-[#FFD60A] font-medium'
+                      : 'bg-[#0A84FF] text-white font-medium'
+                    : 'text-[#98989D] hover:text-white'
+                }`}
+              >
+                {flbl}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Proposals */}
@@ -1149,21 +1282,32 @@ export function PeopleAIView({
       {/* People Grid (Apple Photos People Circles) */}
       {subTab === 'people' && (
         <section className="space-y-5">
-          {people.length > 0 && (
+          {filteredPeople.length > 0 && (
             <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-              {people.length >= 2 ? (
+              {filteredPeople.length >= 2 ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <GitMerge className="w-3.5 h-3.5 text-[#98989D]" />
-                  <span className="text-[#98989D]">인물 병합</span>
+                  <span className="text-[#98989D]">동일 개체 병합</span>
                   <select
                     aria-label="합칠 인물"
                     value={mergeSource}
-                    onChange={(e) => setMergeSource(e.target.value)}
+                    onChange={(e) => {
+                      const nextSrc = e.target.value
+                      setMergeSource(nextSrc)
+                      if (nextSrc && mergeTarget) {
+                        const s = people.find((p) => String(p.id) === nextSrc)
+                        const t = people.find((p) => String(p.id) === mergeTarget)
+                        if (s && t && (s.entity_type || 'person') !== (t.entity_type || 'person')) {
+                          setMergeTarget('')
+                        }
+                      }
+                    }}
                     className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
                   >
-                    <option value="">합칠 인물...</option>
-                    {peopleSortedByName.map((p) => (
+                    <option value="">합칠 대상...</option>
+                    {filteredPeopleSortedByName.map((p) => (
                       <option key={p.id} value={p.id}>
+                        {p.entity_type === 'cat' ? '🐱 ' : p.entity_type === 'dog' ? '🐶 ' : ''}
                         {p.name} ({p.photo_count})
                       </option>
                     ))}
@@ -1175,9 +1319,10 @@ export function PeopleAIView({
                     onChange={(e) => setMergeTarget(e.target.value)}
                     className="rounded-lg bg-[#111113] border border-white/[0.09] px-2.5 py-1 text-[#F5F5F7]"
                   >
-                    <option value="">대상 인물...</option>
-                    {peopleSortedByName.map((p) => (
+                    <option value="">대상 선택...</option>
+                    {mergeTargetCandidates.map((p) => (
                       <option key={p.id} value={p.id}>
+                        {p.entity_type === 'cat' ? '🐱 ' : p.entity_type === 'dog' ? '🐶 ' : ''}
                         {p.name} ({p.photo_count})
                       </option>
                     ))}
@@ -1223,9 +1368,11 @@ export function PeopleAIView({
             </div>
           )}
 
-          {people.length === 0 ? (
+          {filteredPeople.length === 0 ? (
             <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] p-10 text-center text-xs text-[#636366]">
-              등록된 인물이 없습니다. 「대표 얼굴 제안」에서 이름을 지정해 주세요.
+              {entityFilter === 'pet'
+                ? '등록된 반려동물이 없습니다. 설정에서 고양이/강아지 인식을 켜고 분석한 뒤 「대표 제안」에서 이름을 지정해 주세요.'
+                : '등록된 인물이 없습니다. 「대표 제안」에서 이름을 지정해 주세요.'}
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-6 pt-2">
@@ -1233,7 +1380,11 @@ export function PeopleAIView({
                 <div key={p.id} className="group flex flex-col items-center text-center gap-2">
                   <div
                     onClick={() => onJumpToPerson({ person_id: p.id, stack_pairs: true }, p.name)}
-                    className="w-28 h-28 rounded-full overflow-hidden bg-[#1C1C20] border border-white/[0.1] group-hover:border-[#0A84FF] cursor-pointer transition"
+                    className={`relative w-28 h-28 rounded-full overflow-hidden bg-[#1C1C20] border cursor-pointer transition ${
+                      p.entity_type === 'cat' || p.entity_type === 'dog'
+                        ? 'border-[#FF9F0A]/45 group-hover:border-[#FFD60A]'
+                        : 'border-white/[0.1] group-hover:border-[#0A84FF]'
+                    }`}
                   >
                     {p.crop_url ? (
                       <img loading="lazy" decoding="async" src={p.crop_url} alt={p.name} className="w-full h-full object-cover" />
@@ -1241,6 +1392,11 @@ export function PeopleAIView({
                       <div className="w-full h-full flex items-center justify-center text-[#636366]">
                         <Users className="w-8 h-8" />
                       </div>
+                    )}
+                    {entityBadgeLabel(p.entity_type) && (
+                      <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-full bg-black/75 backdrop-blur-sm text-[9px] text-[#FFD60A] font-medium">
+                        {p.entity_type === 'cat' ? '🐱' : '🐶'}
+                      </span>
                     )}
                   </div>
                   <div className="min-w-0 w-full">
@@ -1301,35 +1457,37 @@ export function PeopleAIView({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-1.5">
-                    <button
-                      type="button"
-                      aria-pressed={Boolean(p.is_group)}
-                      disabled={labeling || reidRunning || editingPersonId === p.id}
-                      onClick={() => togglePersonGroup(p)}
-                      title={
-                        p.is_group
-                          ? '그룹(여러 명) 모드 켜짐 — 클릭하면 일반 1인 모드로 전환합니다.'
-                          : p.suggest_group_mode
-                            ? '서로 다른 여러 명의 얼굴이 감지되었습니다 — 클릭해 그룹(여러 명) 모드로 전환하세요.'
-                            : '현재 1인 모드 — 여러 사람을 한 이름에 묶는 경우 클릭해 그룹 모드로 전환하세요.'
-                      }
-                      className={`flex items-center gap-1 px-2 py-1 rounded text-xs transition disabled:opacity-50 ${
-                        p.is_group
-                          ? 'bg-[#0A84FF]/20 border border-[#0A84FF]/45 text-[#64B5FF] hover:bg-[#0A84FF]/30'
-                          : p.suggest_group_mode
-                            ? 'bg-[#FF9F0A]/20 border border-[#FF9F0A]/45 text-[#FFD60A] hover:bg-[#FF9F0A]/30'
-                            : 'bg-white/[0.06] text-[#98989D] hover:text-white hover:bg-white/[0.12]'
-                      }`}
-                    >
-                      {operation === `group:${p.id}` ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : p.is_group ? (
-                        <Check className="w-3.5 h-3.5" />
-                      ) : (
-                        <Users className="w-3.5 h-3.5" />
-                      )}
-                      {p.is_group ? '그룹' : p.suggest_group_mode ? '그룹 추천' : '1인'}
-                    </button>
+                    {(p.entity_type || 'person') === 'person' && (
+                      <button
+                        type="button"
+                        aria-pressed={Boolean(p.is_group)}
+                        disabled={labeling || reidRunning || editingPersonId === p.id}
+                        onClick={() => togglePersonGroup(p)}
+                        title={
+                          p.is_group
+                            ? '그룹(여러 명) 모드 켜짐 — 클릭하면 일반 1인 모드로 전환합니다.'
+                            : p.suggest_group_mode
+                              ? '서로 다른 여러 명의 얼굴이 감지되었습니다 — 클릭해 그룹(여러 명) 모드로 전환하세요.'
+                              : '현재 1인 모드 — 여러 사람을 한 이름에 묶는 경우 클릭해 그룹 모드로 전환하세요.'
+                        }
+                        className={`flex items-center gap-1 px-2 py-1 rounded text-xs transition disabled:opacity-50 ${
+                          p.is_group
+                            ? 'bg-[#0A84FF]/20 border border-[#0A84FF]/45 text-[#64B5FF] hover:bg-[#0A84FF]/30'
+                            : p.suggest_group_mode
+                              ? 'bg-[#FF9F0A]/20 border border-[#FF9F0A]/45 text-[#FFD60A] hover:bg-[#FF9F0A]/30'
+                              : 'bg-white/[0.06] text-[#98989D] hover:text-white hover:bg-white/[0.12]'
+                        }`}
+                      >
+                        {operation === `group:${p.id}` ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : p.is_group ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Users className="w-3.5 h-3.5" />
+                        )}
+                        {p.is_group ? '그룹' : p.suggest_group_mode ? '그룹 추천' : '1인'}
+                      </button>
+                    )}
                     <button
                       disabled={labeling || reidRunning}
                       onClick={() => {
@@ -1405,7 +1563,7 @@ export function PeopleAIView({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={selectedReviewIds.size === 0 || labeling}
+                    disabled={selectedReviewIds.size === 0 || labeling || reviewLoading}
                     onClick={() => handleBatchReviewAction('confirm')}
                     className="px-2.5 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-35 text-white text-xs font-medium inline-flex items-center gap-1 transition"
                   >
@@ -1414,7 +1572,7 @@ export function PeopleAIView({
                   </button>
                   <button
                     type="button"
-                    disabled={selectedReviewIds.size === 0 || labeling}
+                    disabled={selectedReviewIds.size === 0 || labeling || reviewLoading}
                     onClick={() => handleBatchReviewAction('confirm_as_prototype')}
                     className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-35 text-[#F5F5F7] text-xs inline-flex items-center gap-1 transition"
                   >
@@ -1423,7 +1581,7 @@ export function PeopleAIView({
                   </button>
                   <button
                     type="button"
-                    disabled={selectedReviewIds.size === 0 || labeling}
+                    disabled={selectedReviewIds.size === 0 || labeling || reviewLoading}
                     onClick={() => handleBatchReviewAction('reject')}
                     className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-35 text-[#98989D] hover:text-white text-xs inline-flex items-center gap-1 transition"
                   >
@@ -1432,7 +1590,7 @@ export function PeopleAIView({
                   </button>
                   <button
                     type="button"
-                    disabled={selectedReviewIds.size === 0 || labeling}
+                    disabled={selectedReviewIds.size === 0 || labeling || reviewLoading}
                     onClick={() => handleBatchReviewAction('ignore')}
                     className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-35 text-[#636366] hover:text-white text-xs inline-flex items-center gap-1 transition"
                   >
@@ -1485,6 +1643,11 @@ export function PeopleAIView({
                         )}
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
+                            {(it.entity_type === 'cat' || it.entity_type === 'dog') && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#FF9F0A]/20 border border-[#FF9F0A]/35 text-[10px] text-[#FFD60A] shrink-0">
+                                {entityBadgeLabel(it.entity_type)}
+                              </span>
+                            )}
                             <span className="font-semibold text-[13px] text-[#F5F5F7] truncate">
                               {it.person_name}?
                             </span>
@@ -1700,12 +1863,13 @@ export function PeopleAIView({
               <span className="text-[#98989D]">분석 엔진</span>
               <select
                 value={runMode}
-                onChange={(e) => setRunMode(e.target.value as 'both' | 'face' | 'scene')}
+                onChange={(e) => setRunMode(e.target.value as 'both' | 'face' | 'scene' | 'pet')}
                 className="w-full rounded-lg bg-[#111113] border border-white/[0.09] px-3 py-2 text-[#F5F5F7]"
               >
                 <option value="both">얼굴 Re-ID + SigLIP 2 함께</option>
                 <option value="face">얼굴 Re-ID만</option>
                 <option value="scene">SigLIP 2 장면 · 피처만</option>
+                <option value="pet">🐾 반려동물 감지 · 개체 Re-ID만</option>
               </select>
             </label>
             <label className="space-y-1">
@@ -1733,25 +1897,36 @@ export function PeopleAIView({
               />
             </label>
           </div>
-          <button
-            disabled={isRunning || loading || !canRunSelectedMode}
-            onClick={() =>
-              api
-                .startAI({
-                  mode: runMode,
-                  storage_id: scopeStorageId ? Number(scopeStorageId) : null,
-                  year: scopeYear ? Number(scopeYear) : null,
-                })
-                .then(() => {
-                  onNotify('선택 범위로 AI 분석을 시작했습니다.')
-                  onRefreshAI()
-                })
-                .catch((e) => onNotify(e instanceof Error ? e.message : 'AI 시작 실패'))
-            }
-            className="px-4 py-2 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-35 disabled:cursor-not-allowed text-white font-medium"
-          >
-            이 조건으로 실행
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              disabled={isRunning || loading || !canRunSelectedMode}
+              onClick={() =>
+                api
+                  .startAI({
+                    mode: runMode,
+                    storage_id: scopeStorageId ? Number(scopeStorageId) : null,
+                    year: scopeYear ? Number(scopeYear) : null,
+                  })
+                  .then(() => {
+                    onNotify('선택 범위로 AI 분석을 시작했습니다.')
+                    onRefreshAI()
+                  })
+                  .catch((e) => onNotify(e instanceof Error ? e.message : 'AI 시작 실패'))
+              }
+              className="px-4 py-2 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-35 disabled:cursor-not-allowed text-white font-medium"
+            >
+              이 조건으로 실행
+            </button>
+            {runMode === 'pet' && !petEnabled && onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="px-3 py-2 rounded-lg bg-[#FF9F0A]/15 hover:bg-[#FF9F0A]/25 border border-[#FF9F0A]/35 text-[#FFD60A] font-medium"
+              >
+                설정에서 고양이·강아지 선택하기 →
+              </button>
+            )}
+          </div>
         </section>
       )}
       {confirmDialog}

@@ -169,8 +169,14 @@ export interface MediaItem {
   ai_score?: number
 }
 
+export type EntityType = 'person' | 'cat' | 'dog'
+export type EntityFilter = 'all' | 'person' | 'pet' | 'cat' | 'dog'
+
 export interface FaceDetection {
   id: number
+  entity_type?: EntityType
+  crop_source?: 'face' | 'pet_head' | 'pet_body' | string
+  has_landmarks?: number
   bbox_x: number
   bbox_y: number
   bbox_w: number
@@ -190,6 +196,7 @@ export interface FaceDetection {
 export interface PersonItem {
   id: number
   name: string
+  entity_type?: EntityType
   is_group?: boolean
   suggest_group_mode?: boolean
   suggest_group_reason?: 'same_photo_multi_face' | 'divergent_prototypes' | null
@@ -222,6 +229,7 @@ export interface PersonPrototypesResponse {
   person: {
     id: number
     name: string
+    entity_type?: EntityType
     is_group: boolean
     cover_face_id: number | null
   }
@@ -232,6 +240,7 @@ export interface PersonPrototypesResponse {
 
 export interface FaceProposal {
   cluster_id: string
+  entity_type?: EntityType
   representative_face_id: number
   representative_media_id: number
   crop_url: string
@@ -246,6 +255,7 @@ export interface FaceReviewItem {
   face_id: number
   media_id: number
   person_id: number
+  entity_type?: EntityType
   person_name: string
   match_score: number
   margin_score: number | null
@@ -287,12 +297,13 @@ export interface FaceHistoryItem {
 export interface AIWorkerStatus {
   reid?: import('../../packages/shared/faceQueue').ReIDStatus
   state: 'idle' | 'loading_models' | 'running' | 'pausing' | 'paused' | 'completed' | 'error'
-  mode: 'both' | 'face' | 'scene' | 'geo' | 'all'
+  mode: 'both' | 'face' | 'scene' | 'geo' | 'pet' | 'all'
   stage_label: string
   total: number
   processed: number
   failed: number
   faces_found: number
+  pets_found?: number
   tags_added: number
   places_estimated?: number
   percent: number
@@ -306,13 +317,17 @@ export interface AIWorkerStatus {
   geo_eligible?: number
   geo_done_count?: number
   geo_estimated_count?: number
+  pet_done_count?: number
   total_faces: number
   named_people_count: number
+  total_pets?: number
+  named_pets_count?: number
   needs_review_count: number
   hardware?: {
     face: { available: boolean; accelerator: string; coreml_enabled: boolean }
     scene: { available: boolean; model_id: string; device: string; accelerator: string }
     geo?: { available: boolean; model_id: string; device: string; accelerator: string }
+    pet?: { available: boolean; vision_available: boolean; device: string; accelerator: string }
   }
   readiness?: AIReadiness
 }
@@ -326,7 +341,7 @@ export interface AIInstallStep {
 
 export interface AIInstallLogEntry {
   ts: string
-  kind: 'face' | 'scene' | 'geo' | 'system'
+  kind: 'face' | 'scene' | 'geo' | 'pet' | 'system'
   level: 'step' | 'info' | 'success' | 'error'
   text: string
 }
@@ -351,6 +366,7 @@ export interface AIReadiness {
   face: AIModelReadinessItem
   scene: AIModelReadinessItem
   geo?: AIModelReadinessItem
+  pet?: AIModelReadinessItem
   any_ready: boolean
   all_ready: boolean
   any_busy: boolean
@@ -360,7 +376,7 @@ export interface AIReadiness {
 
 export interface AIModelSpec {
   id: string
-  kind: 'face' | 'scene' | 'geo'
+  kind: 'face' | 'scene' | 'geo' | 'pet'
   name: string
   tier_label: string
   recommended: boolean
@@ -383,16 +399,17 @@ export interface AIModelSpec {
 }
 
 export interface AIModelCatalogPayload {
-  active: { face_model_id: string; scene_model_id: string; geo_model_id?: string }
+  active: { face_model_id: string; scene_model_id: string; geo_model_id?: string; pet_model_id?: string }
   readiness: AIReadiness
-  affected_counts: { face: number; scene: number; geo?: number }
+  affected_counts: { face: number; scene: number; geo?: number; pet?: number }
   face_models: AIModelSpec[]
   scene_models: AIModelSpec[]
   geo_models?: AIModelSpec[]
+  pet_models?: AIModelSpec[]
 }
 
 export interface AIModelComparison {
-  kind: 'face' | 'scene' | 'geo'
+  kind: 'face' | 'scene' | 'geo' | 'pet'
   current: AIModelSpec
   target: AIModelSpec
   deltas: {
@@ -643,6 +660,7 @@ export interface SettingsPayload {
     auto_self_heal?: boolean
     scene_model_id: string
     geo_model_id?: string
+    pet_model_id?: string
     ai_feature_tags_enabled: boolean
     ai_feature_confidence_threshold: number
     ai_geoclip_enabled: boolean
@@ -650,6 +668,14 @@ export interface SettingsPayload {
     face_reid_auto_threshold: number
     face_reid_review_threshold: number
     face_reid_margin_threshold: number
+    pet_detect_cat?: boolean
+    pet_detect_dog?: boolean
+    pet_min_det_confidence?: number
+    pet_min_box_ratio?: number
+    pet_auto_confirm_enabled?: boolean
+    pet_reid_auto_threshold?: number
+    pet_reid_review_threshold?: number
+    pet_reid_margin_threshold?: number
     finder_integration_enabled: boolean
   }
   is_local_client: boolean

@@ -10,9 +10,12 @@ from typing import Any, Callable, Literal
 from .media_utils import compute_dir_size_bytes
 
 
-ModelKind = Literal["face", "scene", "geo"]
+ModelKind = Literal["face", "scene", "geo", "pet"]
 DEFAULT_GEO_MODEL_ID = "VicenteVivanco/geoclip-geolocation"
 GEOCLIP_BACKBONE_ID = "openai/clip-vit-large-patch14"
+DEFAULT_PET_MODEL_ID = "facebook/dinov2-with-registers-base"
+PET_EMBEDDING_PREPROC_VERSION = "pad_cls_patch_v1"
+FACE_EMBEDDING_VERSION = "v1"
 
 
 @dataclass(frozen=True)
@@ -217,12 +220,107 @@ GEO_MODELS: list[ModelSpec] = [
 ]
 
 
+PET_MODELS: list[ModelSpec] = [
+    ModelSpec(
+        id="facebook/dinov2-with-registers-small",
+        kind="pet",
+        name="DINOv2-Reg Small (경량·고속 · Apache 2.0)",
+        tier_label="경량",
+        recommended=False,
+        architecture="Apple Vision (Cat/Dog) + DINOv2-with-Registers ViT-S/14 (384-d)",
+        embedding_dim=384,
+        download_size_mb=88,
+        ram_gb=0.3,
+        accuracy_score=83,
+        speed_score=95,
+        specialty_score=82,
+        specialty_label="무늬·얼굴 개체 구분",
+        relative_speed_text="표준 대비 약 2.0배 빠름",
+        strengths=(
+            "약 88MB 초경량 다운로드와 매우 낮은 메모리 점유로 부담 없이 시작 가능",
+            "서로 다른 털 색·무늬를 가진 반려동물 구분에 빠르고 충분한 정확도",
+        ),
+        tradeoffs=(
+            "비슷한 품종이나 단색(검은 고양이·치즈 태비 등) 개체 구분 정밀도는 Base/Large 대비 다소 낮음",
+        ),
+        recommended_for="저장 공간과 메모리를 최소화하며 반려동물 분류를 가볍게 써보고 싶을 때",
+    ),
+    ModelSpec(
+        id=DEFAULT_PET_MODEL_ID,
+        kind="pet",
+        name="DINOv2-Reg Base (표준·균형 · Apache 2.0)",
+        tier_label="표준 · 추천",
+        recommended=True,
+        architecture="Apple Vision (Cat/Dog) + DINOv2-with-Registers ViT-B/14 (768-d)",
+        embedding_dim=768,
+        download_size_mb=345,
+        ram_gb=0.5,
+        accuracy_score=91,
+        speed_score=82,
+        specialty_score=90,
+        specialty_label="무늬·얼굴 개체 구분",
+        relative_speed_text="기준 속도 (1.0x)",
+        strengths=(
+            "레지스터 토큰으로 배경 노이즈를 억제해 얼굴·귀·털 무늬 특징을 또렷하게 추출",
+            "Apache 2.0 무로그인 로컬 실행과 Apple Silicon MPS 속도·정확도의 최적 균형",
+        ),
+        tradeoffs=(
+            "조명이 크게 다르거나 얼굴이 완전히 가려진 뒷모습 사진은 검토 필요(Review) 큐로 분류될 수 있음",
+        ),
+        recommended_for="대부분의 반려묘·반려견 사진 아카이브 개체 Re-ID (기본 추천)",
+    ),
+    ModelSpec(
+        id="facebook/dinov2-with-registers-large",
+        kind="pet",
+        name="DINOv2-Reg Large (초고정밀 · Apache 2.0)",
+        tier_label="초고정밀",
+        recommended=False,
+        architecture="Apple Vision (Cat/Dog) + DINOv2-with-Registers ViT-L/14 (1024-d)",
+        embedding_dim=1024,
+        download_size_mb=1200,
+        ram_gb=1.1,
+        accuracy_score=96,
+        speed_score=58,
+        specialty_score=96,
+        specialty_label="무늬·얼굴 개체 구분",
+        relative_speed_text="표준 대비 약 2.2배 시간 소요",
+        strengths=(
+            "1024차원 고밀도 특징으로 닮은 품종·형제 반려동물 간 미세한 얼굴·털 패턴 차이까지 정밀 분리",
+            "다양한 각도·실내 저조도 환경에서도 높은 대표 유사도 일관성 유지",
+        ),
+        tradeoffs=(
+            "디스크 ~1.2GB · RAM ~1.1GB 필요, 대량 반려동물 사진 임베딩 시 처리 시간 증가",
+        ),
+        recommended_for="닮은 고양이·강아지 여러 마리를 최고 정밀도로 구분하고 싶을 때",
+    ),
+]
+
+
+def embedding_space_for_model(kind: Literal["face", "pet"], model_id: str) -> str:
+    if kind == "face":
+        return f"face:{model_id}:{FACE_EMBEDDING_VERSION}"
+    if kind == "pet":
+        return f"pet:{model_id}:{PET_EMBEDDING_PREPROC_VERSION}"
+    raise ValueError(f"임베딩 공간을 지원하지 않는 모델 종류입니다: {kind}")
+
+
+def expected_embedding_dim(kind: Literal["face", "pet"], model_id: str) -> int:
+    spec = get_model_spec(kind, model_id)
+    if spec is None:
+        raise ValueError(f"지원하지 않는 모델 ID입니다: {kind}/{model_id}")
+    return int(spec.embedding_dim)
+
+
 def get_catalog(kind: ModelKind) -> list[ModelSpec]:
     if kind == "face":
         return FACE_MODELS
+    if kind == "scene":
+        return SCENE_MODELS
     if kind == "geo":
         return GEO_MODELS
-    return SCENE_MODELS
+    if kind == "pet":
+        return PET_MODELS
+    raise ValueError(f"지원하지 않는 모델 종류입니다: {kind}")
 
 
 def get_model_spec(kind: ModelKind, model_id: str) -> ModelSpec | None:
@@ -240,16 +338,25 @@ def _hf_cache_dir(repo_id: str) -> Path:
 def get_model_cache_path(kind: ModelKind, model_id: str) -> Path:
     if kind == "face":
         return Path.home() / ".insightface" / "models" / model_id
-    return _hf_cache_dir(model_id)
+    if kind in ("scene", "geo", "pet"):
+        return _hf_cache_dir(model_id)
+    raise ValueError(f"지원하지 않는 모델 종류입니다: {kind}")
 
 
 def get_model_cache_paths(kind: ModelKind, model_id: str) -> list[Path]:
     if kind == "geo":
         return [_hf_cache_dir(model_id), _hf_cache_dir(GEOCLIP_BACKBONE_ID)]
-    return [get_model_cache_path(kind, model_id)]
+    if kind in ("face", "scene", "pet"):
+        return [get_model_cache_path(kind, model_id)]
+    raise ValueError(f"지원하지 않는 모델 종류입니다: {kind}")
 
 
-def _has_hf_weights(cache_dir: Path, min_weight_bytes: int, require_csv: bool = False) -> bool:
+def _has_hf_weights(
+    cache_dir: Path,
+    min_weight_bytes: int,
+    require_csv: bool = False,
+    require_preprocessor: bool = False,
+) -> bool:
     snaps = cache_dir / "snapshots"
     if not snaps.is_dir():
         return False
@@ -257,6 +364,7 @@ def _has_hf_weights(cache_dir: Path, min_weight_bytes: int, require_csv: bool = 
         if not snap.is_dir():
             continue
         has_cfg = (snap / "config.json").is_file()
+        has_preproc = (not require_preprocessor) or (snap / "preprocessor_config.json").is_file()
         has_weights = any(
             (p.is_file() or p.is_symlink())
             and p.exists()
@@ -265,7 +373,7 @@ def _has_hf_weights(cache_dir: Path, min_weight_bytes: int, require_csv: bool = 
             for p in snap.glob(pat)
         )
         has_csv = (not require_csv) or any(snap.glob("*.csv"))
-        if has_cfg and has_weights and has_csv:
+        if has_cfg and has_preproc and has_weights and has_csv:
             return True
     return False
 
@@ -313,8 +421,16 @@ def inspect_local_model(kind: ModelKind, model_id: str) -> dict[str, Any]:
         head_ok = _has_hf_weights(cache_dir, min_weight_bytes=5_000_000, require_csv=True)
         backbone_ok = _has_hf_weights(_hf_cache_dir(GEOCLIP_BACKBONE_ID), min_weight_bytes=100_000_000)
         downloaded = head_ok and backbone_ok
-    else:
+    elif kind == "pet":
+        downloaded = _has_hf_weights(
+            cache_dir,
+            min_weight_bytes=50_000_000,
+            require_preprocessor=True,
+        )
+    elif kind == "scene":
         downloaded = _has_hf_weights(cache_dir, min_weight_bytes=10_000_000)
+    else:
+        raise ValueError(f"지원하지 않는 모델 종류입니다: {kind}")
     if downloaded:
         disk_bytes = sum(compute_dir_size_bytes(p) for p in get_model_cache_paths(kind, model_id))
     else:
@@ -421,6 +537,7 @@ class AIModelLifecycleManager:
             "face": self._empty_op(),
             "scene": self._empty_op(),
             "geo": self._empty_op(),
+            "pet": self._empty_op(),
         }
         self._logs: list[dict[str, Any]] = []
 
@@ -548,22 +665,27 @@ class AIModelLifecycleManager:
         face_model_id: str,
         scene_model_id: str,
         geo_model_id: str = DEFAULT_GEO_MODEL_ID,
+        pet_model_id: str = DEFAULT_PET_MODEL_ID,
     ) -> dict[str, Any]:
         with self._lock:
             face_local = inspect_local_model("face", face_model_id)
             scene_local = inspect_local_model("scene", scene_model_id)
             geo_local = inspect_local_model("geo", geo_model_id)
+            pet_local = inspect_local_model("pet", pet_model_id)
             f_op = {**self._ops["face"], "steps": [dict(s) for s in self._ops["face"]["steps"]]}
             s_op = {**self._ops["scene"], "steps": [dict(s) for s in self._ops["scene"]["steps"]]}
             g_op = {**self._ops["geo"], "steps": [dict(s) for s in self._ops["geo"]["steps"]]}
+            p_op = {**self._ops["pet"], "steps": [dict(s) for s in self._ops["pet"]["steps"]]}
             logs = [dict(l) for l in self._logs]
 
         face_busy = f_op["op_state"] in ("installing", "updating")
         scene_busy = s_op["op_state"] in ("installing", "updating")
         geo_busy = g_op["op_state"] in ("installing", "updating")
+        pet_busy = p_op["op_state"] in ("installing", "updating")
         face_ready = bool(face_local["downloaded"]) and not face_busy
         scene_ready = bool(scene_local["downloaded"]) and not scene_busy
         geo_ready = bool(geo_local["downloaded"]) and not geo_busy
+        pet_ready = bool(pet_local["downloaded"]) and not pet_busy
 
         return {
             "face": {
@@ -611,13 +733,29 @@ class AIModelLifecycleManager:
                 "steps": g_op["steps"],
                 "ready": geo_ready,
             },
-            "any_ready": face_ready or scene_ready or geo_ready,
+            "pet": {
+                "model_id": pet_model_id,
+                "installed": bool(pet_local["downloaded"]),
+                "disk_bytes": int(pet_local["disk_bytes"]),
+                "op_state": p_op["op_state"],
+                "target_model_id": p_op["target_model_id"],
+                "target_model_name": p_op["target_model_name"],
+                "message": p_op["message"],
+                "percent": 100.0 if pet_ready and p_op["op_state"] == "idle" else p_op["percent"],
+                "downloaded_mb": p_op["downloaded_mb"],
+                "expected_mb": p_op["expected_mb"],
+                "current_step": p_op["current_step"],
+                "steps": p_op["steps"],
+                "ready": pet_ready,
+            },
+            "any_ready": face_ready or scene_ready or geo_ready or pet_ready,
             "all_ready": face_ready and scene_ready,
-            "any_busy": face_busy or scene_busy or geo_busy,
+            "any_busy": face_busy or scene_busy or geo_busy or pet_busy,
             "has_error": (
                 f_op["op_state"] == "error"
                 or s_op["op_state"] == "error"
                 or g_op["op_state"] == "error"
+                or p_op["op_state"] == "error"
             ),
             "logs": logs,
         }
@@ -627,8 +765,14 @@ class AIModelLifecycleManager:
         face_model_id: str,
         scene_model_id: str,
         geo_model_id: str = DEFAULT_GEO_MODEL_ID,
+        pet_model_id: str = DEFAULT_PET_MODEL_ID,
     ) -> dict[str, Any]:
-        payload = self.get_readiness(face_model_id, scene_model_id, geo_model_id)
+        payload = self.get_readiness(
+            face_model_id,
+            scene_model_id,
+            geo_model_id,
+            pet_model_id,
+        )
         if self._emit_cb is not None:
             self._emit_cb(payload)
         return payload

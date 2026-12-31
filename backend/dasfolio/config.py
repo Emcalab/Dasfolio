@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 APP_NAME = "Dasfolio"
@@ -164,17 +164,44 @@ class RuntimeSettings(BaseModel):
     face_model_id: str = "buffalo_l"
     scene_model_id: str = "google/siglip2-base-patch16-256"
     geo_model_id: str = "VicenteVivanco/geoclip-geolocation"
+    pet_model_id: str = "facebook/dinov2-with-registers-base"
     ai_feature_tags_enabled: bool = True
     ai_feature_confidence_threshold: float = 0.78
     ai_geoclip_enabled: bool = False
     ai_geoclip_confidence_threshold: float = 0.85
-    face_reid_auto_threshold: float = 0.65
-    face_reid_review_threshold: float = 0.45
-    face_reid_margin_threshold: float = 0.08
+    face_reid_auto_threshold: float = Field(default=0.65, ge=0.40, le=0.95)
+    face_reid_review_threshold: float = Field(default=0.45, ge=0.25, le=0.90)
+    face_reid_margin_threshold: float = Field(default=0.08, ge=0.01, le=0.30)
+
+    # Opt-in Pet (Cat/Dog) recognition & individual Re-ID
+    pet_detect_cat: bool = False
+    pet_detect_dog: bool = False
+    pet_min_det_confidence: float = Field(default=0.72, ge=0.50, le=0.95)
+    pet_min_box_ratio: float = Field(default=0.08, ge=0.02, le=0.40)
+    pet_auto_confirm_enabled: bool = False
+    pet_reid_auto_threshold: float = Field(default=0.84, ge=0.55, le=0.98)
+    pet_reid_review_threshold: float = Field(default=0.66, ge=0.40, le=0.95)
+    pet_reid_margin_threshold: float = Field(default=0.08, ge=0.01, le=0.30)
 
     # System & Finder
     auto_self_heal: bool = False
     finder_integration_enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_threshold_ordering(self) -> "RuntimeSettings":
+        if self.face_reid_review_threshold > self.face_reid_auto_threshold:
+            self.face_reid_review_threshold = self.face_reid_auto_threshold
+        if self.pet_reid_review_threshold > self.pet_reid_auto_threshold:
+            self.pet_reid_review_threshold = self.pet_reid_auto_threshold
+        return self
+
+    def enabled_pet_species(self) -> tuple[str, ...]:
+        species: list[str] = []
+        if self.pet_detect_cat:
+            species.append("cat")
+        if self.pet_detect_dog:
+            species.append("dog")
+        return tuple(species)
 
 
 def load_bootstrap_config() -> BootstrapConfig:

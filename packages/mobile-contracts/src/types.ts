@@ -81,6 +81,7 @@ export interface MobileMediaAlbumRef {
 
 export interface MobileMediaFace {
   id: number
+  entity_type?: 'person' | 'cat' | 'dog' | string
   bbox_x: number
   bbox_y: number
   bbox_w: number
@@ -274,12 +275,14 @@ export interface MobileSmartCategoryItem {
 export interface MobilePersonItem {
   id: number
   name: string
+  entity_type?: 'person' | 'cat' | 'dog' | string
   photo_count: number
   cover_face_id: number | null
 }
 
 export interface MobileFaceProposalItem {
   cluster_id: string
+  entity_type?: 'person' | 'cat' | 'dog' | string
   representative_face_id: number
   representative_media_id: number
   crop_url: string
@@ -294,6 +297,7 @@ export interface MobileFaceReviewItem {
   face_id: number
   media_id: number
   person_id: number
+  entity_type?: 'person' | 'cat' | 'dog' | string
   person_name: string
   cover_face_id?: number | null
   match_score: number
@@ -318,6 +322,7 @@ export interface MobileStatusPayload {
     stage_label: string
     percent: number
     needs_review_count: number
+    pet_needs_review_count?: number
     scene_ready: boolean
     face_ready: boolean
   }

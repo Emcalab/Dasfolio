@@ -21,7 +21,12 @@ from .ai_geo import (
     get_geo_engine,
     get_geo_runtime_info,
 )
-from .ai_models import inspect_local_model
+from .ai_models import embedding_space_for_model, expected_embedding_dim, inspect_local_model
+from .ai_pet import (
+    close_pet_vision_worker,
+    get_pet_embedding_engine,
+    get_pet_runtime_info,
+)
 from .ai_scene import (
     get_scene_engine,
     get_scene_runtime_info,
@@ -40,12 +45,13 @@ from .volumes import (
 @dataclass
 class AIWorkerStatus:
     state: str = "idle"  # idle | loading_models | running | pausing | paused | completed | error
-    mode: str = "both"  # face | scene | both | geo | all
+    mode: str = "both"  # face | scene | both | geo | pet | all
     stage_label: str = "AI 분석 대기 중"
     total: int = 0
     processed: int = 0
     failed: int = 0
     faces_found: int = 0
+    pets_found: int = 0
     tags_added: int = 0
     places_estimated: int = 0
     percent: float = 0.0
@@ -60,8 +66,11 @@ class AIWorkerStatus:
     geo_eligible: int = 0
     geo_done_count: int = 0
     geo_estimated_count: int = 0
+    pet_done_count: int = 0
     total_faces: int = 0
     named_people_count: int = 0
+    total_pets: int = 0
+    named_pets_count: int = 0
     needs_review_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -121,6 +130,7 @@ class ReIDQueue:
         self._shutdown_requested = False
         self._sync_active_count = 0
         self._sync_owner_rev = 0
+        self._pending_entity_types: set[str] = set()
         self._status: dict[str, Any] = {
             "state": "idle",
             "percent": 0,
@@ -162,11 +172,15 @@ class ReIDQueue:
             )
             self._thread.start()
 
-    def enqueue(self, db, analysis) -> int:
+    def enqueue(self, db, analysis, entity_types: tuple[str, ...] | None = None) -> int:
         with self._lock:
             self._shutdown_requested = False
             self._requested += 1
             self._pending_changes += 1
+            if entity_types:
+                self._pending_entity_types.update(entity_types)
+            else:
+                self._pending_entity_types.add("person")
             now_mono = time.monotonic()
             self._deadline = now_mono + self._idle_delay_sec
             self._auto_run_at = time.time() + self._idle_delay_sec
@@ -183,12 +197,14 @@ class ReIDQueue:
                 self._wake.set()
             return self._requested
 
-    def flush_now(self, db, analysis) -> dict[str, Any]:
+    def flush_now(self, db, analysis, entity_types: tuple[str, ...] | None = None) -> dict[str, Any]:
         """Start a queued Re-ID pass immediately (0s delay), or start a fresh one if idle."""
         with self._lock:
             self._shutdown_requested = False
             self._deadline = 0.0
             self._auto_run_at = None
+            if entity_types:
+                self._pending_entity_types.update(entity_types)
             if self._sync_active_count > 0:
                 # Synchronous run is already active; ensure any queued changes run right after
                 return self._status.copy()
@@ -300,6 +316,8 @@ class ReIDQueue:
                             pass  # wait outside lock below, then recheck
                         else:
                             revision = self._requested
+                            run_entities = tuple(sorted(self._pending_entity_types)) if self._pending_entity_types else None
+                            self._pending_entity_types.clear()
                             self._pending_changes = 0
                             self._auto_run_at = None
                             self._publish("running", 0, revision)
@@ -326,6 +344,11 @@ class ReIDQueue:
                     review_threshold=settings.face_reid_review_threshold,
                     margin_threshold=settings.face_reid_margin_threshold,
                     on_progress=progress,
+                    entity_types=run_entities,
+                    pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                    pet_auto_threshold=settings.pet_reid_auto_threshold,
+                    pet_review_threshold=settings.pet_reid_review_threshold,
+                    pet_margin_threshold=settings.pet_reid_margin_threshold,
                 )
                 db.checkpoint_wal_truncate()
                 result = "completed"
@@ -366,6 +389,7 @@ class ResumableAIWorker:
         self._status = AIWorkerStatus()
         self._last_scope: dict[str, Any] = {}
         self._generation: int = 0
+        self._model_lifecycle: Any = None
         self.reid = ReIDQueue(broadcaster, get_analysis_thread=self._get_analysis_thread)
         self._last_totals_ts: float = 0.0
         self._refresh_totals()
@@ -399,19 +423,20 @@ class ResumableAIWorker:
             thread.join(max(0, deadline - time.monotonic()))
             if thread.is_alive():
                 return False
+        close_pet_vision_worker()
         return queue.wait(max(0, deadline - time.monotonic()))
 
-    def queue_reid(self, db):
+    def queue_reid(self, db, entity_types: tuple[str, ...] | None = None):
         with self._lock:
             if db is not self.db:
                 raise RuntimeError("Catalog changed during face registration")
-            return self.reid.enqueue(db, self._thread)
+            return self.reid.enqueue(db, self._thread, entity_types=entity_types)
 
-    def flush_reid_now(self, db) -> dict[str, Any]:
+    def flush_reid_now(self, db, entity_types: tuple[str, ...] | None = None) -> dict[str, Any]:
         with self._lock:
             if db is not self.db:
                 raise RuntimeError("Catalog changed during face registration")
-            return self.reid.flush_now(db, self._thread)
+            return self.reid.flush_now(db, self._thread, entity_types=entity_types)
 
     def is_running(self) -> bool:
         with self._lock:
@@ -426,14 +451,20 @@ class ResumableAIWorker:
         auto_threshold: float = 0.65,
         review_threshold: float = 0.45,
         margin_threshold: float = 0.08,
+        *,
+        entity_types: tuple[str, ...] | None = None,
+        pet_auto_confirm_enabled: bool | None = None,
+        pet_auto_threshold: float | None = None,
+        pet_review_threshold: float | None = None,
+        pet_margin_threshold: float | None = None,
     ) -> dict[str, int]:
-        """Run Face Re-ID while streaming live progress to the SSE monitor & status bar."""
+        """Run Face/Pet Re-ID while streaming live progress to the SSE monitor & status bar."""
         started_at = time.monotonic()
         reid_rev = self.reid.begin_sync_run()
         with self._lock:
             self._status.state = "running"
             self._status.mode = "face"
-            self._status.stage_label = "인물 일괄 매칭 준비 중..."
+            self._status.stage_label = "인물 · 반려동물 일괄 매칭 준비 중..."
             self._status.processed = 0
             self._status.total = 0
             self._status.percent = 0.0
@@ -464,6 +495,11 @@ class ResumableAIWorker:
                 review_threshold=review_threshold,
                 margin_threshold=margin_threshold,
                 on_progress=_on_progress,
+                entity_types=entity_types,
+                pet_auto_confirm_enabled=pet_auto_confirm_enabled,
+                pet_auto_threshold=pet_auto_threshold,
+                pet_review_threshold=pet_review_threshold,
+                pet_margin_threshold=pet_margin_threshold,
             )
             self.db.checkpoint_wal_truncate()
             self.reid.finish_sync_run("completed", reid_rev, db=self.db, analysis=self._get_analysis_thread())
@@ -498,8 +534,11 @@ class ResumableAIWorker:
             return {"processed": 0, "faces_found": 0}
         owner_rt = self.db.get_runtime_settings()
         face_model_id = owner_rt.face_model_id
-        if not inspect_local_model("face", face_model_id).get("ready"):
+        if not inspect_local_model("face", face_model_id).get("downloaded"):
             return {"processed": 0, "faces_found": 0}
+
+        face_space = embedding_space_for_model("face", face_model_id)
+        face_dim = expected_embedding_dim("face", face_model_id)
 
         if not _WORKSPACE_AI_LOCK.acquire(blocking=False):
             return {"processed": 0, "faces_found": 0}
@@ -509,7 +548,7 @@ class ResumableAIWorker:
                     dict(r)
                     for r in conn.execute(
                         """
-                        SELECT m.*
+                        SELECT m.id, m.thumb_rel_path
                         FROM media_items m
                         LEFT JOIN ai_media_state a ON a.media_id = m.id
                         WHERE m.is_missing = 0 AND m.hidden = 0
@@ -543,24 +582,27 @@ class ResumableAIWorker:
                 now = utcnow_iso()
                 try:
                     detected, pil_img = face_engine.detect_faces(img_path, model_id=face_model_id)
+                    saved_crops: list[tuple[int, tuple[int, int, int, int]]] = []
                     with target_db.write() as conn:
                         conn.execute(
                             """
-                            INSERT INTO ai_media_state (media_id, face_stage, face_model_id, updated_at)
-                            VALUES (?, 'done', ?, ?)
+                            INSERT INTO ai_media_state (media_id, face_stage, updated_at)
+                            VALUES (?, 'done', ?)
                             ON CONFLICT(media_id) DO UPDATE SET
-                                face_stage = 'done', face_model_id = excluded.face_model_id, updated_at = excluded.updated_at
+                                face_stage = 'done', updated_at = excluded.updated_at
                             """,
-                            (mid, face_model_id, now),
+                            (mid, now),
                         )
                         for face in detected:
                             cur = conn.execute(
                                 """
                                 INSERT INTO face_detections (
-                                    media_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                                    media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h,
+                                    crop_source, has_landmarks,
                                     det_score, blur_score, pose_yaw, quality_pass,
-                                    embedding_blob, match_state, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unassigned', ?)
+                                    embedding_blob, embedding_space, embedding_dim,
+                                    match_state, created_at
+                                ) VALUES (?, 'person', ?, ?, ?, ?, 'face', 1, ?, ?, ?, ?, ?, ?, ?, 'unassigned', ?)
                                 """,
                                 (
                                     mid,
@@ -573,35 +615,35 @@ class ResumableAIWorker:
                                     face.pose_yaw,
                                     1 if face.quality_pass else 0,
                                     embedding_to_blob(face.embedding),
+                                    face_space,
+                                    face_dim,
                                     now,
                                 ),
                             )
                             fid = int(cur.lastrowid)
-                            crop_rel = f"{fid}.jpg"
-                            try:
-                                save_face_crop(pil_img, face.pixel_box, face_crop_dir / crop_rel)
-                                conn.execute(
-                                    "UPDATE face_detections SET crop_rel_path = ? WHERE id = ?",
-                                    (crop_rel, fid),
-                                )
-                            except Exception:
-                                pass
+                            saved_crops.append((fid, face.pixel_box))
                             faces_found += 1
+                    # Save face crops outside DB write lock
+                    for fid, pbox in saved_crops:
+                        try:
+                            save_face_crop(pil_img, pbox, face_crop_dir / f"{fid}.webp")
+                        except Exception:
+                            pass
                     processed += 1
                 except Exception:
                     with target_db.write() as conn:
                         conn.execute(
                             """
-                            INSERT INTO ai_media_state (media_id, face_stage, face_error, updated_at)
-                            VALUES (?, 'error', 'face_detect_failed', ?)
+                            INSERT INTO ai_media_state (media_id, face_stage, updated_at)
+                            VALUES (?, 'error', ?)
                             ON CONFLICT(media_id) DO UPDATE SET
-                                face_stage = 'error', face_error = 'face_detect_failed', updated_at = excluded.updated_at
+                                face_stage = 'error', updated_at = excluded.updated_at
                             """,
                             (mid, now),
                         )
             if faces_found > 0:
                 try:
-                    run_high_precision_reid(target_db)
+                    run_high_precision_reid(target_db, entity_types=("person",))
                 except Exception:
                     pass
             return {"processed": processed, "faces_found": faces_found}
@@ -617,11 +659,14 @@ class ResumableAIWorker:
                 "face": get_face_runtime_info(),
                 "scene": get_scene_runtime_info(),
                 "geo": get_geo_runtime_info(),
+                "pet": get_pet_runtime_info(),
             }
             return out
 
     def _refresh_totals(self) -> None:
         try:
+            settings = self.db.get_runtime_settings()
+            enabled_species = settings.enabled_pet_species()
             with self.db.read() as conn:
                 eligible = int(
                     conn.execute(
@@ -661,29 +706,64 @@ class ResumableAIWorker:
                     FROM ai_media_state
                     """
                 ).fetchone()
+                if enabled_species:
+                    sp_ph = ",".join("?" for _ in enabled_species)
+                    pet_done = int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(*) FROM (
+                                SELECT ps.media_id
+                                FROM ai_pet_media_state ps
+                                JOIN media_items m ON m.id = ps.media_id
+                                WHERE ps.species IN ({sp_ph})
+                                  AND ps.stage = 'done'
+                                  AND m.is_missing = 0 AND m.hidden = 0
+                                  AND m.index_stage = 'geocoded' AND m.index_error IS NULL
+                                  AND m.thumb_rel_path IS NOT NULL
+                                  AND NOT (m.media_type = 'raw' AND m.pair_group_id IS NOT NULL)
+                                GROUP BY ps.media_id
+                                HAVING COUNT(DISTINCT ps.species) = ?
+                            )
+                            """,
+                            [*enabled_species, len(enabled_species)],
+                        ).fetchone()[0]
+                    )
+                else:
+                    pet_done = 0
                 face_row = conn.execute(
                     """
                     SELECT
-                        COUNT(*) AS total_faces,
+                        COUNT(*) FILTER (WHERE COALESCE(entity_type, 'person') = 'person') AS total_faces,
+                        COUNT(*) FILTER (WHERE COALESCE(entity_type, 'person') IN ('cat', 'dog')) AS total_pets,
                         COUNT(*) FILTER (WHERE match_state = 'needs_review') AS review_cnt
                     FROM face_detections
                     """
                 ).fetchone()
-                people_cnt = int(
-                    conn.execute("SELECT COUNT(*) FROM people WHERE hidden = 0").fetchone()[0]
-                )
+                people_row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) FILTER (WHERE COALESCE(entity_type, 'person') = 'person') AS named_people,
+                        COUNT(*) FILTER (WHERE COALESCE(entity_type, 'person') IN ('cat', 'dog')) AS named_pets
+                    FROM people
+                    WHERE hidden = 0
+                    """
+                ).fetchone()
 
             self._status.total_eligible = eligible
             self._status.geo_eligible = geo_eligible
             self._status.geo_estimated_count = geo_estimated
+            self._status.pet_done_count = pet_done
             if ai_row:
                 self._status.face_done_count = int(ai_row["face_done"] or 0)
                 self._status.scene_done_count = int(ai_row["scene_done"] or 0)
                 self._status.geo_done_count = int(ai_row["geo_done"] or 0)
             if face_row:
                 self._status.total_faces = int(face_row["total_faces"] or 0)
+                self._status.total_pets = int(face_row["total_pets"] or 0)
                 self._status.needs_review_count = int(face_row["review_cnt"] or 0)
-            self._status.named_people_count = people_cnt
+            if people_row:
+                self._status.named_people_count = int(people_row["named_people"] or 0)
+                self._status.named_pets_count = int(people_row["named_pets"] or 0)
         except Exception:
             pass
 
@@ -698,6 +778,7 @@ class ResumableAIWorker:
         dir_path: str | None = None,
         reprocess_errors: bool = False,
         reprocess_all_geo: bool = False,
+        reprocess_all_pet: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self.is_running():
@@ -710,6 +791,7 @@ class ResumableAIWorker:
                 "dir_path": dir_path,
                 "reprocess_errors": reprocess_errors,
                 "reprocess_all_geo": reprocess_all_geo,
+                "reprocess_all_pet": reprocess_all_pet,
             }
             self._status.state = "loading_models"
             self._status.mode = mode
@@ -719,7 +801,7 @@ class ResumableAIWorker:
             self._emit()
             self._thread = threading.Thread(
                 target=self._run,
-                args=(mode, storage_id, year, dir_path, reprocess_errors, reprocess_all_geo),
+                args=(mode, storage_id, year, dir_path, reprocess_errors, reprocess_all_geo, reprocess_all_pet),
                 name="dasfolio-ai-worker",
                 daemon=True,
             )
@@ -786,12 +868,15 @@ class ResumableAIWorker:
         dir_path: str | None,
         reprocess_errors: bool,
         reprocess_all_geo: bool = False,
+        reprocess_all_pet: bool = False,
     ) -> None:
         with self._lock:
             run_db = self.db
             run_gen = self._generation
 
         settings = run_db.get_runtime_settings()
+        enabled_pet_species = settings.enabled_pet_species()
+        pet_rt_info = get_pet_runtime_info()
         do_face = mode in ("face", "both", "all")
         do_scene = mode in ("scene", "both", "all")
         do_geo = mode in ("geo", "all") or (
@@ -799,11 +884,59 @@ class ResumableAIWorker:
             and settings.ai_geoclip_enabled
             and bool(inspect_local_model("geo", settings.geo_model_id)["downloaded"])
         )
+        lifecycle = getattr(self, "_model_lifecycle", None)
+        pet_ready = bool(
+            lifecycle.get_readiness(
+                settings.face_model_id,
+                settings.scene_model_id,
+                settings.geo_model_id,
+                settings.pet_model_id,
+            ).get("pet", {}).get("ready")
+            if lifecycle is not None
+            else inspect_local_model("pet", settings.pet_model_id)["downloaded"]
+        )
+        do_pet = (
+            mode == "pet"
+            or (
+                mode in ("both", "all")
+                and bool(enabled_pet_species)
+                and bool(pet_rt_info.get("vision_available"))
+                and pet_ready
+            )
+        )
+        if do_pet and (not enabled_pet_species or not pet_rt_info.get("vision_available")):
+            if mode == "pet":
+                msg = (
+                    "설정에서 고양이 또는 강아지 중 하나 이상을 먼저 선택해 주세요."
+                    if not enabled_pet_species
+                    else "Apple Vision 반려동물 감지를 사용할 수 없는 환경입니다."
+                )
+                with self._lock:
+                    self._status.state = "error"
+                    self._status.stage_label = msg
+                    self._status.message = msg
+                    self._emit()
+                return
+            do_pet = False
+
+        if not (do_face or do_scene or do_geo or do_pet):
+            with self._lock:
+                self._status.state = "completed"
+                self._status.percent = 100.0
+                self._status.stage_label = "AI 분석할 활성 작업 없음"
+                self._refresh_totals()
+                self._emit()
+            return
 
         # Load models first using configured model versions
         face_engine = None
         scene_engine = None
         geo_engine = None
+        pet_engine = None
+        face_space = embedding_space_for_model("face", settings.face_model_id)
+        face_dim = expected_embedding_dim("face", settings.face_model_id)
+        pet_space = embedding_space_for_model("pet", settings.pet_model_id)
+        pet_dim = expected_embedding_dim("pet", settings.pet_model_id)
         try:
             if do_face:
                 with self._lock:
@@ -823,6 +956,12 @@ class ResumableAIWorker:
                     self._emit()
                 geo_engine = get_geo_engine()
                 geo_engine._ensure_loaded(model_id=settings.geo_model_id)
+            if do_pet:
+                with self._lock:
+                    self._status.stage_label = f"반려동물 개체 모델 로딩 중 ({settings.pet_model_id.split('/')[-1]})..."
+                    self._emit()
+                pet_engine = get_pet_embedding_engine()
+                pet_engine._ensure_loaded(model_id=settings.pet_model_id)
         except Exception as exc:
             with self._lock:
                 self._status.state = "error"
@@ -847,7 +986,7 @@ class ResumableAIWorker:
             run_folder_location_inference(run_db, storage_id=storage_id)
 
         # Build storage map
-        with self.db.read() as conn:
+        with run_db.read() as conn:
             storages = [dict(r) for r in conn.execute("SELECT * FROM storages").fetchall()]
         storage_map: dict[int, dict[str, Any]] = {}
         for st in storages:
@@ -857,7 +996,7 @@ class ResumableAIWorker:
             st["last_mount_path"] = mount_path
             storage_map[st["id"]] = st
 
-        # Build pending media query respecting scope & priority (newest first)
+        # Build pending media query respecting scope & priority (newest first, pet-tagged first when do_pet)
         where = [
             "m.is_missing = 0",
             "m.hidden = 0",
@@ -890,7 +1029,6 @@ class ResumableAIWorker:
                 stage_conds.append("COALESCE(a.scene_stage, 'pending') = 'pending'")
         if do_geo:
             if reprocess_all_geo:
-                # Re-evaluate all GPS-less or previously AI-estimated photos (never touch exif/inferred_time/rejected)
                 stage_conds.append(
                     "((m.gps_lat IS NULL OR m.gps_source = 'ai_estimated') "
                     "AND COALESCE(a.geoclip_stage, 'pending') != 'rejected')"
@@ -903,23 +1041,76 @@ class ResumableAIWorker:
                 stage_conds.append(
                     "(m.gps_lat IS NULL AND COALESCE(a.geoclip_stage, 'pending') = 'pending')"
                 )
+        if do_pet and enabled_pet_species:
+            if reprocess_all_pet:
+                stage_conds.append("1 = 1")
+            elif reprocess_errors:
+                sp_ph = ",".join("?" for _ in enabled_pet_species)
+                stage_conds.append(
+                    f"((SELECT COUNT(*) FROM ai_pet_media_state ps WHERE ps.media_id = m.id AND ps.species IN ({sp_ph}) AND ps.stage = 'done') < ?)"
+                )
+                params.extend(enabled_pet_species)
+                params.append(len(enabled_pet_species))
+            else:
+                sp_ph = ",".join("?" for _ in enabled_pet_species)
+                stage_conds.append(
+                    f"((SELECT COUNT(*) FROM ai_pet_media_state ps WHERE ps.media_id = m.id AND ps.species IN ({sp_ph}) AND ps.stage IN ('done', 'error')) < ?)"
+                )
+                params.extend(enabled_pet_species)
+                params.append(len(enabled_pet_species))
+
+        if not stage_conds:
+            with self._lock:
+                self._status.state = "completed"
+                self._status.percent = 100.0
+                self._status.stage_label = "AI 분석할 새 항목 없음"
+                self._refresh_totals()
+                self._emit()
+            return
+
         where.append(f"({' OR '.join(stage_conds)})")
 
-        with self.db.read() as conn:
+        # Prioritize photos already tagged as pets by SigLIP 2 when scanning pets (instant gratification on 150k libs)
+        priority_order = ""
+        order_params: list[Any] = []
+        if do_pet and enabled_pet_species:
+            hint_names = ["동물·야생"]
+            if "cat" in enabled_pet_species:
+                hint_names.append("반려묘")
+            if "dog" in enabled_pet_species:
+                hint_names.append("반려견")
+            with run_db.read() as conn:
+                hph = ",".join("?" for _ in hint_names)
+                hint_tag_ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        f"SELECT id FROM tags WHERE category = 'ai_feature' AND name IN ({hph})",
+                        hint_names,
+                    ).fetchall()
+                ]
+            if hint_tag_ids:
+                tph = ",".join("?" for _ in hint_tag_ids)
+                priority_order = f"EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = m.id AND mt.tag_id IN ({tph})) DESC, "
+                order_params.extend(hint_tag_ids)
+
+        with run_db.read() as conn:
             pending_rows = [
                 dict(r)
                 for r in conn.execute(
                     f"""
-                    SELECT m.*,
+                    SELECT m.id, m.storage_id, m.rel_path, m.filename, m.media_type,
+                           m.file_size, m.mtime_ns, m.fast_hash,
+                           m.thumb_rel_path, m.thumb_location, m.preview_rel_path, m.preview_location,
+                           m.gps_lat, m.gps_source,
                            COALESCE(a.face_stage, 'pending') AS face_stage,
                            COALESCE(a.scene_stage, 'pending') AS scene_stage,
                            COALESCE(a.geoclip_stage, 'pending') AS geoclip_stage
                     FROM media_items m
                     LEFT JOIN ai_media_state a ON a.media_id = m.id
                     WHERE {' AND '.join(where)}
-                    ORDER BY COALESCE(m.captured_at, '') DESC, m.id DESC
+                    ORDER BY {priority_order}COALESCE(m.captured_at, '') DESC, m.id DESC
                     """,
-                    params,
+                    [*params, *order_params],
                 ).fetchall()
             ]
 
@@ -934,6 +1125,7 @@ class ResumableAIWorker:
             self._status.processed = 0
             self._status.failed = 0
             self._status.faces_found = 0
+            self._status.pets_found = 0
             self._status.tags_added = 0
             self._status.places_estimated = 0
             self._status.percent = 100.0 if total == 0 else 0.0
@@ -941,18 +1133,22 @@ class ResumableAIWorker:
                 "AI 분석할 새 항목 없음"
                 if total == 0
                 else (
-                    "얼굴 + SigLIP 2 + GeoCLIP AI 분석 중"
-                    if (do_face and do_scene and do_geo)
+                    "반려동물 감지 · 개체 임베딩 분석 중"
+                    if mode == "pet"
                     else (
-                        "얼굴 + SigLIP 2 AI 분석 중"
-                        if mode == "both"
+                        "얼굴 + SigLIP 2 + GeoCLIP AI 분석 중"
+                        if (do_face and do_scene and do_geo)
                         else (
-                            "GeoCLIP AI 위치 추정 중"
-                            if mode == "geo"
+                            "얼굴 + SigLIP 2 AI 분석 중"
+                            if mode == "both"
                             else (
-                                "얼굴 검출 · 임베딩 분석 중"
-                                if mode == "face"
-                                else "SigLIP 2 장면 · 피처 분석 중"
+                                "GeoCLIP AI 위치 추정 중"
+                                if mode == "geo"
+                                else (
+                                    "얼굴 검출 · 임베딩 분석 중"
+                                    if mode == "face"
+                                    else "SigLIP 2 장면 · 피처 분석 중"
+                                )
                             )
                         )
                     )
@@ -964,6 +1160,7 @@ class ResumableAIWorker:
         processed = 0
         failed = 0
         faces_found_total = 0
+        pets_found_total = 0
         tags_added_total = 0
         places_estimated_total = 0
 
@@ -978,8 +1175,8 @@ class ResumableAIWorker:
                     break
 
                 mid = int(row["id"])
-                need_face = do_face and row["face_stage"] != "done"
-                need_scene = do_scene and row["scene_stage"] != "done"
+                need_face = do_face and (reprocess_errors or row["face_stage"] == "pending") and row["face_stage"] != "done"
+                need_scene = do_scene and (reprocess_errors or row["scene_stage"] == "pending") and row["scene_stage"] != "done"
                 has_non_ai_gps = (
                     row.get("gps_lat") is not None
                     and row.get("gps_source") not in (None, "ai_estimated")
@@ -990,10 +1187,45 @@ class ResumableAIWorker:
                     and row["geoclip_stage"] != "rejected"
                     and (reprocess_all_geo or row["geoclip_stage"] not in ("done", "skipped"))
                 )
+
+                missing_pet_species: list[str] = []
+                if do_pet and enabled_pet_species:
+                    if reprocess_all_pet:
+                        missing_pet_species = list(enabled_pet_species)
+                    else:
+                        with run_db.read() as conn:
+                            pet_rows_cur = {
+                                str(r["species"]): str(r["stage"])
+                                for r in conn.execute(
+                                    "SELECT species, stage FROM ai_pet_media_state WHERE media_id = ?",
+                                    (mid,),
+                                ).fetchall()
+                            }
+                        for sp in enabled_pet_species:
+                            st_val = pet_rows_cur.get(sp, "pending")
+                            if st_val == "done":
+                                continue
+                            if st_val == "error" and not reprocess_errors:
+                                continue
+                            missing_pet_species.append(sp)
+                need_pet = bool(missing_pet_species)
                 now = utcnow_iso()
 
-                img_path_face = self._resolve_input_image(row, storage_map, prefer_high_res=True)
-                img_path_scene = self._resolve_input_image(row, storage_map, prefer_high_res=False) or img_path_face
+                img_path_face = (
+                    self._resolve_input_image(row, storage_map, prefer_high_res=True)
+                    if need_face
+                    else None
+                )
+                img_path_thumb = (
+                    self._resolve_input_image(row, storage_map, prefer_high_res=False)
+                    if (need_scene or need_geo or need_pet)
+                    else None
+                )
+                img_path_scene = img_path_thumb or (
+                    self._resolve_input_image(row, storage_map, prefer_high_res=True)
+                    if (need_scene or need_geo)
+                    else None
+                )
 
                 new_face_stage = row["face_stage"]
                 new_scene_stage = row["scene_stage"]
@@ -1003,7 +1235,11 @@ class ResumableAIWorker:
                 aesthetic_score: float | None = None
                 geo_pred = None
                 detected_faces = []
-                pil_for_crop = None
+                pil_for_face_crop = None
+                detected_pets = []
+                pil_for_pet_crop = None
+                pet_source_kind = "thumb"
+                pet_stage_ok = False
                 had_err = False
 
                 if need_face:
@@ -1013,7 +1249,7 @@ class ResumableAIWorker:
                     else:
                         try:
                             assert face_engine is not None
-                            detected_faces, pil_for_crop = face_engine.detect_faces(
+                            detected_faces, pil_for_face_crop = face_engine.detect_faces(
                                 img_path_face, model_id=settings.face_model_id
                             )
                             new_face_stage = "done"
@@ -1061,132 +1297,392 @@ class ResumableAIWorker:
                             new_geo_stage = "error"
                             had_err = True
 
-                # H5: Verify DB generation hasn't changed before writing!
+                if need_pet:
+                    if img_path_thumb is None:
+                        pet_stage_ok = False
+                        had_err = True
+                    else:
+                        try:
+                            assert pet_engine is not None
+                            detected_pets, pil_for_pet_crop = pet_engine.detect_and_embed(
+                                img_path_thumb,
+                                species=missing_pet_species,
+                                min_det_confidence=settings.pet_min_det_confidence,
+                                min_box_ratio=settings.pet_min_box_ratio,
+                                model_id=settings.pet_model_id,
+                                is_thumbnail=True,
+                            )
+                            pet_source_kind = "thumb"
+                            # When a pet is detected on a local thumb AND an online photo high-res exists,
+                            # re-run Vision + DINOv2 directly on the high-res image for 100% exact coordinates & crisp crops.
+                            if detected_pets and row.get("media_type") == "photo":
+                                hi_path = self._resolve_input_image(row, storage_map, prefer_high_res=True)
+                                if hi_path is not None and hi_path != img_path_thumb:
+                                    try:
+                                        hi_pets, hi_pil = pet_engine.detect_and_embed(
+                                            hi_path,
+                                            species=missing_pet_species,
+                                            min_det_confidence=settings.pet_min_det_confidence,
+                                            min_box_ratio=settings.pet_min_box_ratio,
+                                            model_id=settings.pet_model_id,
+                                            is_thumbnail=False,
+                                        )
+                                        if hi_pets:
+                                            detected_pets = hi_pets
+                                            pil_for_pet_crop = hi_pil
+                                            pet_source_kind = "original"
+                                    except Exception:
+                                        pass
+                            pet_stage_ok = True
+                        except Exception:
+                            pet_stage_ok = False
+                            had_err = True
+
                 with self._lock:
                     if self._generation != run_gen:
                         final_state = "paused"
                         break
 
-                # Commit AI results for this item
+                # Commit AI results atomically; revalidate content fingerprint & active model IDs inside write lock
                 saved_face_rows: list[tuple[int, tuple[int, int, int, int]]] = []
+                saved_pet_rows: list[tuple[int, tuple[int, int, int, int]]] = []
+                face_committed = False
+                scene_committed = False
+                geo_committed = False
                 with run_db.write() as conn:
-                    if need_face and new_face_stage == "done":
-                        # H3: Preserve user_confirmed, ignored, and prototype faces across re-analysis/model upgrades!
-                        conn.execute(
-                            """
-                            DELETE FROM face_detections
-                            WHERE media_id = ?
-                              AND match_state NOT IN ('user_confirmed', 'ignored')
-                              AND id NOT IN (SELECT face_id FROM face_prototypes)
-                            """,
-                            (mid,),
+                    import json as _json
+
+                    # Verify media item still exists and content was not replaced mid-inference
+                    cur_media = conn.execute(
+                        "SELECT file_size, mtime_ns, fast_hash, is_missing FROM media_items WHERE id = ?",
+                        (mid,),
+                    ).fetchone()
+                    if (
+                        not cur_media
+                        or int(cur_media["is_missing"] or 0) != 0
+                        or cur_media["file_size"] != row.get("file_size")
+                        or cur_media["mtime_ns"] != row.get("mtime_ns")
+                        or (
+                            row.get("fast_hash") is not None
+                            and cur_media["fast_hash"] is not None
+                            and cur_media["fast_hash"] != row.get("fast_hash")
                         )
-                        preserved_rows = conn.execute(
-                            """
-                            SELECT id, bbox_x, bbox_y, bbox_w, bbox_h, match_state
-                            FROM face_detections
-                            WHERE media_id = ?
-                            """,
-                            (mid,),
-                        ).fetchall()
-                        matched_preserved: set[int] = set()
-                        for f in detected_faces:
-                            best_pid: int | None = None
-                            best_iou = 0.0
-                            f_box = (f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h)
-                            for pr in preserved_rows:
-                                prid = int(pr["id"])
-                                if prid in matched_preserved:
-                                    continue
-                                iou = _bbox_iou(
-                                    f_box,
-                                    (
-                                        float(pr["bbox_x"]),
-                                        float(pr["bbox_y"]),
-                                        float(pr["bbox_w"]),
-                                        float(pr["bbox_h"]),
-                                    ),
-                                )
-                                if iou > best_iou:
-                                    best_iou = iou
-                                    best_pid = prid
-                            if best_pid is not None and best_iou >= 0.35:
-                                # Update preserved face's embedding in-place -> keeps face_id, person_id & prototypes!
-                                matched_preserved.add(best_pid)
-                                conn.execute(
-                                    """
-                                    UPDATE face_detections
-                                    SET bbox_x = ?, bbox_y = ?, bbox_w = ?, bbox_h = ?,
-                                        det_score = ?, blur_score = ?, pose_yaw = ?, quality_pass = ?,
-                                        embedding_blob = ?
-                                    WHERE id = ?
-                                    """,
-                                    (
-                                        f.bbox_x,
-                                        f.bbox_y,
-                                        f.bbox_w,
-                                        f.bbox_h,
-                                        f.det_score,
-                                        f.blur_score,
-                                        f.pose_yaw,
-                                        1 if f.quality_pass else 0,
-                                        embedding_to_blob(f.embedding),
-                                        best_pid,
-                                    ),
-                                )
-                                saved_face_rows.append((best_pid, f.pixel_box))
+                    ):
+                        continue
+
+                    if need_face and new_face_stage == "done":
+                        fm_row = conn.execute(
+                            "SELECT value_json FROM app_settings WHERE key = 'face_model_id'"
+                        ).fetchone()
+                        cur_face_mid = _json.loads(fm_row["value_json"]) if fm_row else settings.face_model_id
+                        if str(cur_face_mid) == settings.face_model_id:
+                            face_committed = True
+                            # Strictly scoped to entity_type = 'person' so pet detections are never touched!
+                            conn.execute(
+                                """
+                                DELETE FROM face_detections
+                                WHERE media_id = ?
+                                  AND COALESCE(entity_type, 'person') = 'person'
+                                  AND match_state NOT IN ('user_confirmed', 'ignored')
+                                  AND id NOT IN (SELECT face_id FROM face_prototypes)
+                                """,
+                                (mid,),
+                            )
+                            preserved_rows = conn.execute(
+                                """
+                                SELECT id, bbox_x, bbox_y, bbox_w, bbox_h, match_state
+                                FROM face_detections
+                                WHERE media_id = ?
+                                  AND COALESCE(entity_type, 'person') = 'person'
+                                """,
+                                (mid,),
+                            ).fetchall()
+                            matched_preserved: set[int] = set()
+                            for f in detected_faces:
+                                best_pid: int | None = None
+                                best_iou = 0.0
+                                f_box = (f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h)
+                                for pr in preserved_rows:
+                                    prid = int(pr["id"])
+                                    if prid in matched_preserved:
+                                        continue
+                                    iou = _bbox_iou(
+                                        f_box,
+                                        (
+                                            float(pr["bbox_x"]),
+                                            float(pr["bbox_y"]),
+                                            float(pr["bbox_w"]),
+                                            float(pr["bbox_h"]),
+                                        ),
+                                    )
+                                    if iou > best_iou:
+                                        best_iou = iou
+                                        best_pid = prid
+                                if best_pid is not None and best_iou >= 0.35:
+                                    matched_preserved.add(best_pid)
+                                    conn.execute(
+                                        """
+                                        UPDATE face_detections
+                                        SET bbox_x = ?, bbox_y = ?, bbox_w = ?, bbox_h = ?,
+                                            crop_source = 'face', has_landmarks = 1,
+                                            det_score = ?, blur_score = ?, pose_yaw = ?, quality_pass = ?,
+                                            embedding_blob = ?, embedding_space = ?, embedding_dim = ?
+                                        WHERE id = ?
+                                        """,
+                                        (
+                                            f.bbox_x,
+                                            f.bbox_y,
+                                            f.bbox_w,
+                                            f.bbox_h,
+                                            f.det_score,
+                                            f.blur_score,
+                                            f.pose_yaw,
+                                            1 if f.quality_pass else 0,
+                                            embedding_to_blob(f.embedding),
+                                            face_space,
+                                            face_dim,
+                                            best_pid,
+                                        ),
+                                    )
+                                    saved_face_rows.append((best_pid, f.pixel_box))
+                                else:
+                                    cur = conn.execute(
+                                        """
+                                        INSERT INTO face_detections (
+                                            media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h,
+                                            crop_source, has_landmarks,
+                                            det_score, blur_score, pose_yaw, quality_pass,
+                                            match_state, embedding_blob, embedding_space, embedding_dim, created_at
+                                        ) VALUES (?, 'person', ?, ?, ?, ?, 'face', 1, ?, ?, ?, ?, 'unassigned', ?, ?, ?, ?)
+                                        """,
+                                        (
+                                            mid,
+                                            f.bbox_x,
+                                            f.bbox_y,
+                                            f.bbox_w,
+                                            f.bbox_h,
+                                            f.det_score,
+                                            f.blur_score,
+                                            f.pose_yaw,
+                                            1 if f.quality_pass else 0,
+                                            embedding_to_blob(f.embedding),
+                                            face_space,
+                                            face_dim,
+                                            now,
+                                        ),
+                                    )
+                                    fid = int(cur.lastrowid)
+                                    saved_face_rows.append((fid, f.pixel_box))
+                            faces_found_total += len(detected_faces)
+
+                    if need_pet:
+                        pm_row = conn.execute(
+                            "SELECT value_json FROM app_settings WHERE key = 'pet_model_id'"
+                        ).fetchone()
+                        cur_pet_mid = _json.loads(pm_row["value_json"]) if pm_row else settings.pet_model_id
+                        if str(cur_pet_mid) == settings.pet_model_id:
+                            if pet_stage_ok:
+                                by_species: dict[str, list[Any]] = {sp: [] for sp in missing_pet_species}
+                                for pd in detected_pets:
+                                    if pd.species in by_species:
+                                        by_species[pd.species].append(pd)
+                                for sp in missing_pet_species:
+                                    conn.execute(
+                                        """
+                                        DELETE FROM face_detections
+                                        WHERE media_id = ?
+                                          AND entity_type = ?
+                                          AND match_state NOT IN ('user_confirmed', 'ignored')
+                                          AND id NOT IN (SELECT face_id FROM face_prototypes)
+                                        """,
+                                        (mid, sp),
+                                    )
+                                    preserved_sp = conn.execute(
+                                        """
+                                        SELECT id, bbox_x, bbox_y, bbox_w, bbox_h,
+                                               body_bbox_x, body_bbox_y, body_bbox_w, body_bbox_h
+                                        FROM face_detections
+                                        WHERE media_id = ? AND entity_type = ?
+                                        """,
+                                        (mid, sp),
+                                    ).fetchall()
+                                    matched_sp: set[int] = set()
+                                    for pd in by_species[sp]:
+                                        best_pid = None
+                                        best_iou = 0.0
+                                        pd_body = (pd.body_bbox_x, pd.body_bbox_y, pd.body_bbox_w, pd.body_bbox_h)
+                                        pd_disp = (pd.bbox_x, pd.bbox_y, pd.bbox_w, pd.bbox_h)
+                                        for pr in preserved_sp:
+                                            prid = int(pr["id"])
+                                            if prid in matched_sp:
+                                                continue
+                                            if pr["body_bbox_x"] is not None and pr["body_bbox_w"] is not None:
+                                                pr_box = (
+                                                    float(pr["body_bbox_x"]),
+                                                    float(pr["body_bbox_y"]),
+                                                    float(pr["body_bbox_w"]),
+                                                    float(pr["body_bbox_h"]),
+                                                )
+                                                iou = _bbox_iou(pd_body, pr_box)
+                                            else:
+                                                pr_box = (
+                                                    float(pr["bbox_x"]),
+                                                    float(pr["bbox_y"]),
+                                                    float(pr["bbox_w"]),
+                                                    float(pr["bbox_h"]),
+                                                )
+                                                iou = max(_bbox_iou(pd_body, pr_box), _bbox_iou(pd_disp, pr_box))
+                                            if iou > best_iou:
+                                                best_iou = iou
+                                                best_pid = prid
+                                        if best_pid is not None and best_iou >= 0.35:
+                                            matched_sp.add(best_pid)
+                                            conn.execute(
+                                                """
+                                                UPDATE face_detections
+                                                SET bbox_x = ?, bbox_y = ?, bbox_w = ?, bbox_h = ?,
+                                                    body_bbox_x = ?, body_bbox_y = ?, body_bbox_w = ?, body_bbox_h = ?,
+                                                    crop_source = ?, has_landmarks = ?,
+                                                    det_score = ?, blur_score = ?, pose_yaw = NULL, quality_pass = ?,
+                                                    embedding_blob = ?, embedding_space = ?, embedding_dim = ?
+                                                WHERE id = ?
+                                                """,
+                                                (
+                                                    pd.bbox_x,
+                                                    pd.bbox_y,
+                                                    pd.bbox_w,
+                                                    pd.bbox_h,
+                                                    pd.body_bbox_x,
+                                                    pd.body_bbox_y,
+                                                    pd.body_bbox_w,
+                                                    pd.body_bbox_h,
+                                                    pd.crop_source,
+                                                    1 if pd.has_landmarks else 0,
+                                                    pd.det_score,
+                                                    pd.blur_score,
+                                                    1 if pd.quality_pass else 0,
+                                                    embedding_to_blob(pd.embedding),
+                                                    pet_space,
+                                                    pet_dim,
+                                                    best_pid,
+                                                ),
+                                            )
+                                            saved_pet_rows.append((best_pid, pd.pixel_box))
+                                        else:
+                                            cur = conn.execute(
+                                                """
+                                                INSERT INTO face_detections (
+                                                    media_id, entity_type,
+                                                    bbox_x, bbox_y, bbox_w, bbox_h,
+                                                    body_bbox_x, body_bbox_y, body_bbox_w, body_bbox_h,
+                                                    crop_source, has_landmarks,
+                                                    det_score, blur_score, pose_yaw, quality_pass,
+                                                    match_state, embedding_blob, embedding_space, embedding_dim, created_at
+                                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'unassigned', ?, ?, ?, ?)
+                                                """,
+                                                (
+                                                    mid,
+                                                    sp,
+                                                    pd.bbox_x,
+                                                    pd.bbox_y,
+                                                    pd.bbox_w,
+                                                    pd.bbox_h,
+                                                    pd.body_bbox_x,
+                                                    pd.body_bbox_y,
+                                                    pd.body_bbox_w,
+                                                    pd.body_bbox_h,
+                                                    pd.crop_source,
+                                                    1 if pd.has_landmarks else 0,
+                                                    pd.det_score,
+                                                    pd.blur_score,
+                                                    1 if pd.quality_pass else 0,
+                                                    embedding_to_blob(pd.embedding),
+                                                    pet_space,
+                                                    pet_dim,
+                                                    now,
+                                                ),
+                                            )
+                                            fid = int(cur.lastrowid)
+                                            saved_pet_rows.append((fid, pd.pixel_box))
+                                    pets_found_total += len(by_species[sp])
+                                    conn.execute(
+                                        """
+                                        INSERT INTO ai_pet_media_state (
+                                            media_id, species, stage, model_id, embedding_space,
+                                            source_kind, min_confidence, min_box_ratio, updated_at
+                                        ) VALUES (?, ?, 'done', ?, ?, ?, ?, ?, ?)
+                                        ON CONFLICT(media_id, species) DO UPDATE SET
+                                            stage = 'done',
+                                            model_id = excluded.model_id,
+                                            embedding_space = excluded.embedding_space,
+                                            source_kind = excluded.source_kind,
+                                            min_confidence = excluded.min_confidence,
+                                            min_box_ratio = excluded.min_box_ratio,
+                                            updated_at = excluded.updated_at
+                                        """,
+                                        (
+                                            mid,
+                                            sp,
+                                            settings.pet_model_id,
+                                            pet_space,
+                                            pet_source_kind,
+                                            settings.pet_min_det_confidence,
+                                            settings.pet_min_box_ratio,
+                                            now,
+                                        ),
+                                    )
                             else:
-                                cur = conn.execute(
-                                    """
-                                    INSERT INTO face_detections (
-                                        media_id, bbox_x, bbox_y, bbox_w, bbox_h,
-                                        det_score, blur_score, pose_yaw, quality_pass,
-                                        match_state, embedding_blob, created_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unassigned', ?, ?)
-                                    """,
-                                    (
-                                        mid,
-                                        f.bbox_x,
-                                        f.bbox_y,
-                                        f.bbox_w,
-                                        f.bbox_h,
-                                        f.det_score,
-                                        f.blur_score,
-                                        f.pose_yaw,
-                                        1 if f.quality_pass else 0,
-                                        embedding_to_blob(f.embedding),
-                                        now,
-                                    ),
-                                )
-                                fid = int(cur.lastrowid)
-                                saved_face_rows.append((fid, f.pixel_box))
-                        faces_found_total += len(detected_faces)
+                                for sp in missing_pet_species:
+                                    conn.execute(
+                                        """
+                                        INSERT INTO ai_pet_media_state (
+                                            media_id, species, stage, model_id, embedding_space, updated_at
+                                        ) VALUES (?, ?, 'error', ?, ?, ?)
+                                        ON CONFLICT(media_id, species) DO UPDATE SET
+                                            stage = 'error',
+                                            model_id = excluded.model_id,
+                                            embedding_space = excluded.embedding_space,
+                                            updated_at = excluded.updated_at
+                                        """,
+                                        (mid, sp, settings.pet_model_id, pet_space, now),
+                                    )
 
                     if need_scene and new_scene_stage == "done":
-                        if aesthetic_score is not None:
-                            conn.execute(
-                                "UPDATE media_items SET aesthetic_score = ? WHERE id = ?",
-                                (aesthetic_score, mid),
-                            )
-                        conn.execute(
-                            "DELETE FROM media_tags WHERE media_id = ? AND source = 'ai_feature'",
-                            (mid,),
-                        )
-                        if settings.ai_feature_tags_enabled:
-                            for tname, conf in scene_tags:
-                                run_db.attach_tag(
-                                    conn, mid, tname, "ai_feature", "ai_feature", conf
+                        sm_row = conn.execute(
+                            "SELECT value_json FROM app_settings WHERE key = 'scene_model_id'"
+                        ).fetchone()
+                        cur_scene_mid = _json.loads(sm_row["value_json"]) if sm_row else settings.scene_model_id
+                        if str(cur_scene_mid) == settings.scene_model_id:
+                            scene_committed = True
+                            if aesthetic_score is not None:
+                                conn.execute(
+                                    "UPDATE media_items SET aesthetic_score = ? WHERE id = ?",
+                                    (aesthetic_score, mid),
                                 )
-                                tags_added_total += 1
-                        run_db.refresh_fts_for_media(conn, mid)
+                            conn.execute(
+                                "DELETE FROM media_tags WHERE media_id = ? AND source = 'ai_feature'",
+                                (mid,),
+                            )
+                            if settings.ai_feature_tags_enabled:
+                                for tname, conf in scene_tags:
+                                    run_db.attach_tag(
+                                        conn, mid, tname, "ai_feature", "ai_feature", conf
+                                    )
+                                    tags_added_total += 1
+                            run_db.refresh_fts_for_media(conn, mid)
 
                     if need_geo and new_geo_stage == "done":
-                        # Double-check GPS wasn't filled by EXIF/inferred_time in the meantime
+                        gm_row = conn.execute(
+                            "SELECT value_json FROM app_settings WHERE key = 'geo_model_id'"
+                        ).fetchone()
+                        cur_geo_mid = _json.loads(gm_row["value_json"]) if gm_row else settings.geo_model_id
+                        if str(cur_geo_mid) == settings.geo_model_id:
+                            geo_committed = True
                         cur_gps = conn.execute(
                             "SELECT gps_lat, gps_source FROM media_items WHERE id = ?",
                             (mid,),
                         ).fetchone()
-                        can_write_geo = cur_gps is not None and (
+                        can_write_geo = geo_committed and cur_gps is not None and (
                             cur_gps["gps_lat"] is None
                             or cur_gps["gps_source"] == "ai_estimated"
                         )
@@ -1251,7 +1747,6 @@ class ResumableAIWorker:
                                             )
                                 places_estimated_total += 1
                             elif cur_gps["gps_source"] == "ai_estimated":
-                                # Below updated threshold -> clear previous AI estimate cleanly
                                 conn.execute(
                                     """
                                     UPDATE media_items SET
@@ -1266,26 +1761,47 @@ class ResumableAIWorker:
                                 )
                             run_db.refresh_fts_for_media(conn, mid)
 
-                    conn.execute(
-                        """
-                        INSERT INTO ai_media_state (
-                            media_id, face_stage, scene_stage, geoclip_stage, scene_embedding_blob, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(media_id) DO UPDATE SET
-                            face_stage = excluded.face_stage,
-                            scene_stage = excluded.scene_stage,
-                            geoclip_stage = excluded.geoclip_stage,
-                            scene_embedding_blob = COALESCE(excluded.scene_embedding_blob, ai_media_state.scene_embedding_blob),
-                            updated_at = excluded.updated_at
-                        """,
-                        (mid, new_face_stage, new_scene_stage, new_geo_stage, scene_blob, now),
-                    )
+                    # Surgical stage update: only mark stages that were actually accepted/committed (or failed)
+                    write_face_stage = face_committed or (need_face and new_face_stage != "done")
+                    write_scene_stage = need_scene and (new_scene_stage != "done" or scene_committed)
+                    write_geo_stage = need_geo and (new_geo_stage != "done" or geo_committed)
+                    if write_face_stage or write_scene_stage or write_geo_stage:
+                        conn.execute(
+                            """
+                            INSERT INTO ai_media_state (
+                                media_id, face_stage, scene_stage, geoclip_stage, scene_embedding_blob, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(media_id) DO UPDATE SET
+                                face_stage = CASE WHEN ? THEN excluded.face_stage ELSE ai_media_state.face_stage END,
+                                scene_stage = CASE WHEN ? THEN excluded.scene_stage ELSE ai_media_state.scene_stage END,
+                                geoclip_stage = CASE WHEN ? THEN excluded.geoclip_stage ELSE ai_media_state.geoclip_stage END,
+                                scene_embedding_blob = COALESCE(excluded.scene_embedding_blob, ai_media_state.scene_embedding_blob),
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                mid,
+                                new_face_stage if write_face_stage else "pending",
+                                new_scene_stage if write_scene_stage else "pending",
+                                new_geo_stage if write_geo_stage else "pending",
+                                scene_blob if write_scene_stage else None,
+                                now,
+                                1 if write_face_stage else 0,
+                                1 if write_scene_stage else 0,
+                                1 if write_geo_stage else 0,
+                            ),
+                        )
 
-                # Save square face crops outside DB lock
-                if pil_for_crop is not None:
+                # Save square face & pet crops outside DB write lock
+                if pil_for_face_crop is not None:
                     for fid, pbox in saved_face_rows:
                         try:
-                            save_face_crop(pil_for_crop, pbox, face_crop_dir / f"{fid}.webp")
+                            save_face_crop(pil_for_face_crop, pbox, face_crop_dir / f"{fid}.webp")
+                        except Exception:
+                            pass
+                if pil_for_pet_crop is not None:
+                    for fid, pbox in saved_pet_rows:
+                        try:
+                            save_face_crop(pil_for_pet_crop, pbox, face_crop_dir / f"{fid}.webp")
                         except Exception:
                             pass
 
@@ -1303,6 +1819,7 @@ class ResumableAIWorker:
                     self._status.processed = processed
                     self._status.failed = failed
                     self._status.faces_found = faces_found_total
+                    self._status.pets_found = pets_found_total
                     self._status.tags_added = tags_added_total
                     self._status.places_estimated = places_estimated_total
                     self._status.percent = pct
@@ -1310,7 +1827,6 @@ class ResumableAIWorker:
                     self._status.eta_seconds = round(eta, 1) if eta is not None else None
                     self._status.current_file = row["filename"]
                     now_mono = time.monotonic()
-                    # M3: Throttle full-table aggregate queries to once every 3s (avoids 20k full scans at 100k scale)
                     if processed == total or (now_mono - self._last_totals_ts) >= 3.0:
                         self._last_totals_ts = now_mono
                         self._refresh_totals()
@@ -1336,19 +1852,29 @@ class ResumableAIWorker:
                         with self._lock:
                             self._status.places_estimated = places_estimated_total
 
-            # Automatically run high-precision Re-ID after face detection if named people exist
-            if final_state == "completed" and do_face:
+            # Automatically run scoped Re-ID strictly for entity types analyzed in this run
+            reid_entities: list[str] = []
+            if do_face:
+                reid_entities.append("person")
+            if do_pet:
+                reid_entities.extend(enabled_pet_species)
+            if final_state == "completed" and reid_entities:
                 with self._lock:
                     same_gen = self._generation == run_gen
                 if same_gen:
                     with self._lock:
-                        self._status.stage_label = "고정밀 Face Re-ID 매칭 중..."
+                        self._status.stage_label = "고정밀 Re-ID 매칭 중..."
                         self._emit()
                     run_high_precision_reid(
                         run_db,
                         auto_threshold=settings.face_reid_auto_threshold,
                         review_threshold=settings.face_reid_review_threshold,
                         margin_threshold=settings.face_reid_margin_threshold,
+                        entity_types=tuple(reid_entities),
+                        pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                        pet_auto_threshold=settings.pet_reid_auto_threshold,
+                        pet_review_threshold=settings.pet_reid_review_threshold,
+                        pet_margin_threshold=settings.pet_reid_margin_threshold,
                     )
             run_db.checkpoint_wal_truncate()
 

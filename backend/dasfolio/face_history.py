@@ -106,7 +106,8 @@ def snapshot_faces_before(conn: sqlite3.Connection, face_ids: list[int]) -> list
         int(r["id"]): dict(r)
         for r in conn.execute(
             f"""
-            SELECT id, media_id, person_id, match_state, match_score, margin_score
+            SELECT id, media_id, COALESCE(entity_type, 'person') AS entity_type,
+                   person_id, match_state, match_score, margin_score, embedding_space
             FROM face_detections
             WHERE id IN ({ph})
             """,
@@ -147,6 +148,8 @@ def snapshot_faces_before(conn: sqlite3.Connection, face_ids: list[int]) -> list
             {
                 "id": fid,
                 "media_id": int(fr["media_id"]),
+                "entity_type": str(fr.get("entity_type") or "person"),
+                "embedding_space": fr.get("embedding_space"),
                 "person_id": int(fr["person_id"]) if fr["person_id"] is not None else None,
                 "match_state": str(fr["match_state"]),
                 "match_score": float(fr["match_score"]) if fr["match_score"] is not None else None,
@@ -315,6 +318,7 @@ def undo_face_action(
 
     restored_faces = 0
     needs_reid = False
+    affected_entity_types: set[str] = set()
 
     if action_type == "rename":
         pid = int(before["person_id"])
@@ -325,18 +329,27 @@ def undo_face_action(
     elif action_type == "group_toggle":
         pid = int(before["person_id"])
         old_is_group = 1 if before.get("old_is_group") else 0
-        cur = conn.execute(
+        prow = conn.execute(
+            "SELECT COALESCE(entity_type, 'person') AS entity_type FROM people WHERE id = ? AND hidden = 0",
+            (pid,),
+        ).fetchone()
+        if not prow:
+            raise KeyError("대상 인물이 이미 삭제되어 되돌릴 수 없습니다.")
+        conn.execute(
             "UPDATE people SET is_group = ?, updated_at = ? WHERE id = ? AND hidden = 0",
             (old_is_group, now, pid),
         )
-        if cur.rowcount == 0:
-            raise KeyError("대상 인물이 이미 삭제되어 되돌릴 수 없습니다.")
+        affected_entity_types.add(str(prow["entity_type"] or "person"))
         needs_reid = True
     elif action_type == "confirm_prototype_outlier":
         pid = int(before["person_id"])
         fid = int(before["face_id"])
         prev_val = 1 if before.get("prev_outlier_dismissed") else 0
-        if not conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (pid,)).fetchone():
+        prow = conn.execute(
+            "SELECT COALESCE(entity_type, 'person') AS entity_type FROM people WHERE id = ? AND hidden = 0",
+            (pid,),
+        ).fetchone()
+        if not prow:
             raise KeyError("대상 인물이 이미 삭제되어 되돌릴 수 없습니다.")
         cur = conn.execute(
             "UPDATE face_prototypes SET outlier_dismissed = ? WHERE person_id = ? AND face_id = ?",
@@ -345,29 +358,71 @@ def undo_face_action(
         if cur.rowcount == 0:
             raise KeyError("대상 대표 얼굴이 이미 변경되어 되돌릴 수 없습니다.")
         conn.execute("UPDATE face_directory_state SET dirty = 1 WHERE id = 1")
+        affected_entity_types.add(str(prow["entity_type"] or "person"))
         needs_reid = True
     else:
+        from .ai_models import DEFAULT_PET_MODEL_ID, embedding_space_for_model
+
+        def _active_space_for_entity(et: str) -> str:
+            key = "face_model_id" if et == "person" else "pet_model_id"
+            default_mid = "buffalo_l" if et == "person" else DEFAULT_PET_MODEL_ID
+            srow = conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
+            mid_val = default_mid
+            if srow:
+                try:
+                    mid_val = str(json.loads(srow["value_json"]) or default_mid)
+                except Exception:
+                    mid_val = default_mid
+            return embedding_space_for_model("face" if et == "person" else "pet", mid_val)
+
+        active_spaces: dict[str, str] = {}
         face_snaps: list[dict[str, Any]] = before.get("faces") or []
         for snap in face_snaps:
             fid = int(snap["id"])
             cur_face = conn.execute(
-                "SELECT id, media_id, person_id FROM face_detections WHERE id = ?", (fid,)
+                """
+                SELECT id, media_id, COALESCE(entity_type, 'person') AS entity_type,
+                       person_id, embedding_space, (embedding_blob IS NOT NULL) AS has_blob
+                FROM face_detections WHERE id = ?
+                """,
+                (fid,),
             ).fetchone()
             if not cur_face:
                 continue
             mid = int(cur_face["media_id"])
+            cur_entity = str(cur_face["entity_type"] or "person")
+            affected_entity_types.add(cur_entity)
             affected_mids.add(mid)
             if cur_face["person_id"] is not None:
                 affected_pids.add(int(cur_face["person_id"]))
+
+            snap_entity = str(snap.get("entity_type") or cur_entity)
+            if snap_entity != cur_entity:
+                continue
 
             prev_pid = snap.get("person_id")
             if prev_pid is not None:
                 prev_pid = int(prev_pid)
                 exists = conn.execute(
-                    "SELECT 1 FROM people WHERE id = ? AND hidden = 0", (prev_pid,)
+                    "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
+                    (prev_pid, cur_entity),
                 ).fetchone()
                 if not exists:
                     prev_pid = None
+
+            snap_space = snap.get("embedding_space")
+            cur_space = cur_face["embedding_space"]
+            active_space = active_spaces.get(cur_entity)
+            if active_space is None:
+                active_space = _active_space_for_entity(cur_entity)
+                active_spaces[cur_entity] = active_space
+            if snap_space:
+                space_compatible = bool(
+                    cur_space and snap_space == cur_space and cur_space == active_space
+                )
+            else:
+                space_compatible = (cur_space is None) and bool(cur_face["has_blob"])
+            space_changed = not space_compatible
 
             if prev_pid is None and snap.get("match_state") in (
                 "user_confirmed",
@@ -377,10 +432,16 @@ def undo_face_action(
                 restored_state = "unassigned"
                 restored_score = None
                 restored_margin = None
+            elif space_changed and snap.get("match_state") in ("auto_confirmed", "needs_review"):
+                # Never restore stale machine decisions/scores across a model switch
+                prev_pid = None
+                restored_state = "unassigned"
+                restored_score = None
+                restored_margin = None
             else:
                 restored_state = str(snap.get("match_state") or "unassigned")
-                restored_score = snap.get("match_score")
-                restored_margin = snap.get("margin_score")
+                restored_score = None if space_changed else snap.get("match_score")
+                restored_margin = None if space_changed else snap.get("margin_score")
 
             conn.execute(
                 """
@@ -395,7 +456,10 @@ def undo_face_action(
             if isinstance(proto_rows, list) and proto_rows:
                 for pr in proto_rows:
                     ppid = int(pr["person_id"])
-                    if conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (ppid,)).fetchone():
+                    if conn.execute(
+                        "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
+                        (ppid, cur_entity),
+                    ).fetchone():
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, outlier_dismissed, created_at)
@@ -414,7 +478,10 @@ def undo_face_action(
             else:
                 for proto_pid in snap.get("prototype_person_ids") or []:
                     ppid = int(proto_pid)
-                    if conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (ppid,)).fetchone():
+                    if conn.execute(
+                        "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
+                        (ppid, cur_entity),
+                    ).fetchone():
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
@@ -426,7 +493,8 @@ def undo_face_action(
             for cover_pid in snap.get("cover_person_ids") or []:
                 cpid = int(cover_pid)
                 if prev_pid == cpid and conn.execute(
-                    "SELECT 1 FROM people WHERE id = ? AND hidden = 0", (cpid,)
+                    "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
+                    (cpid, cur_entity),
                 ).fetchone():
                     conn.execute(
                         "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
@@ -483,4 +551,5 @@ def undo_face_action(
         "action_type": action_type,
         "restored_faces": restored_faces,
         "needs_reid": needs_reid,
+        "entity_types": sorted(affected_entity_types),
     }

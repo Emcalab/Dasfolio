@@ -110,9 +110,10 @@ else
 fi
 
 if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
-  echo "=== [Gate 1] macOS Swift Menu Bar App Typecheck ==="
-  if swiftc -typecheck "$ROOT_DIR/app/Sources/DasfolioApp.swift" > "$REPORT_DIR/swift_typecheck.log" 2>&1; then
-    record_result "Gate 1" "macOS Swift typecheck" "PASS" "DasfolioApp.swift compiled with 0 errors"
+  echo "=== [Gate 1] macOS Swift Menu Bar App & Vision Helper Typecheck ==="
+  if swiftc -typecheck "$ROOT_DIR/app/Sources/DasfolioApp.swift" > "$REPORT_DIR/swift_typecheck.log" 2>&1 \
+     && swiftc -typecheck -target arm64-apple-macos13.0 -framework Foundation -framework CoreGraphics -framework CoreML -framework ImageIO -framework Vision "$ROOT_DIR/app/Sources/PetVisionHelper.swift" >> "$REPORT_DIR/swift_typecheck.log" 2>&1; then
+    record_result "Gate 1" "macOS Swift typecheck" "PASS" "DasfolioApp.swift + PetVisionHelper.swift compiled with 0 errors"
   else
     record_result "Gate 1" "macOS Swift typecheck" "FAIL" "See qa-artifacts/swift_typecheck.log"
   fi
@@ -212,15 +213,18 @@ os.environ["DASFOLIO_CONFIG_DIR"] = str(tmp / "cfg")
 os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = "1"
 
 from dasfolio.app import create_app
+from dasfolio.ai_face import embedding_to_blob
+from dasfolio.ai_models import DEFAULT_PET_MODEL_ID, embedding_space_for_model
 from dasfolio.config import BootstrapConfig, save_bootstrap_config
 from dasfolio.db import utcnow_iso
 from dasfolio.media_utils import compute_fast_hash, compute_full_sha256
+import numpy as np
 
 das = tmp / "das"
 das.mkdir(parents=True)
 (das / "MobileBackup").mkdir(parents=True)
 thumbs = tmp / "thumbs"
-thumbs.mkdir(parents=True)
+(thumbs / "faces").mkdir(parents=True)
 Image.new("RGB", (640, 480), (40, 120, 220)).save(das / "sample.jpg", format="JPEG")
 Image.new("RGB", (640, 480), (220, 120, 40)).save(das / "tokyo_night.jpg", format="JPEG")
 (das / "proraw.DNG").write_bytes(b"II*\x00" + b"\x00" * 64)
@@ -293,6 +297,56 @@ with state.db.write() as conn:
         """,
         ("0" * 64, str(das), now, now),
     )
+
+    # Seed human + cat + dog detections for TC-8 Pet Recognition & Re-ID E2E
+    def _uvec(dim: int, idx: int) -> bytes:
+        v = np.zeros(dim, dtype=np.float32)
+        v[idx % dim] = 1.0
+        return embedding_to_blob(v)
+
+    face_space = embedding_space_for_model("face", "buffalo_l")
+    pet_space = embedding_space_for_model("pet", DEFAULT_PET_MODEL_ID)
+    p_human = int(conn.execute("INSERT INTO people (name, name_norm, entity_type, hidden, created_at, updated_at) VALUES ('철수', '철수', 'person', 0, ?, ?)", (now, now)).lastrowid)
+    p_cat = int(conn.execute("INSERT INTO people (name, name_norm, entity_type, hidden, created_at, updated_at) VALUES ('치즈냥', '치즈냥', 'cat', 0, ?, ?)", (now, now)).lastrowid)
+
+    f_human = int(conn.execute(
+        """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+           person_id, match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+           VALUES (1, 'person', 0.1, 0.1, 0.2, 0.25, 0.96, 1, ?, 'user_confirmed', ?, ?, 512, ?)""",
+        (p_human, _uvec(512, 1), face_space, now),
+    ).lastrowid)
+    f_cat_named = int(conn.execute(
+        """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h,
+           body_bbox_x, body_bbox_y, body_bbox_w, body_bbox_h, crop_source, has_landmarks,
+           det_score, quality_pass, person_id, match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+           VALUES (1, 'cat', 0.55, 0.2, 0.2, 0.2, 0.5, 0.15, 0.35, 0.45, 'pet_head', 1,
+                   0.95, 1, ?, 'user_confirmed', ?, ?, 768, ?)""",
+        (p_cat, _uvec(768, 2), pet_space, now),
+    ).lastrowid)
+    f_cat_unassigned = int(conn.execute(
+        """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h,
+           body_bbox_x, body_bbox_y, body_bbox_w, body_bbox_h, crop_source, has_landmarks,
+           det_score, quality_pass, match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+           VALUES (4, 'cat', 0.15, 0.2, 0.2, 0.22, 0.1, 0.15, 0.35, 0.45, 'pet_head', 1,
+                   0.94, 1, 'unassigned', ?, ?, 768, ?)""",
+        (_uvec(768, 10), pet_space, now),
+    ).lastrowid)
+    f_dog_unassigned = int(conn.execute(
+        """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h,
+           body_bbox_x, body_bbox_y, body_bbox_w, body_bbox_h, crop_source, has_landmarks,
+           det_score, quality_pass, match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+           VALUES (4, 'dog', 0.6, 0.25, 0.22, 0.24, 0.52, 0.2, 0.38, 0.5, 'pet_head', 1,
+                   0.95, 1, 'unassigned', ?, ?, 768, ?)""",
+        (_uvec(768, 20), pet_space, now),
+    ).lastrowid)
+    conn.execute("UPDATE people SET cover_face_id = ? WHERE id = ?", (f_human, p_human))
+    conn.execute("UPDATE people SET cover_face_id = ? WHERE id = ?", (f_cat_named, p_cat))
+    conn.execute("INSERT INTO face_prototypes (person_id, face_id, is_primary, created_at) VALUES (?, ?, 1, ?)", (p_human, f_human, now))
+    conn.execute("INSERT INTO face_prototypes (person_id, face_id, is_primary, created_at) VALUES (?, ?, 1, ?)", (p_cat, f_cat_named, now))
+    for fid_img, rgb in ((f_human, (90, 140, 210)), (f_cat_named, (230, 165, 65)), (f_cat_unassigned, (215, 150, 75)), (f_dog_unassigned, (165, 115, 70))):
+        Image.new("RGB", (128, 128), rgb).save(thumbs / "faces" / f"{fid_img}.webp", format="WEBP")
+
+state.db.face_directory.refresh()
 
 with state.mobile_security._write() as mconn:
     mconn.execute(

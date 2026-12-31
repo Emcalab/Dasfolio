@@ -41,12 +41,13 @@ export function PersonPrototypesModal({
   const reidRunningRef = useRef(reidRunning)
   reidRunningRef.current = reidRunning
 
+  const targetEntityType = data?.person.entity_type || 'person'
   const otherPeople = useMemo(
     () =>
       allPeople
-        .filter((p) => p.id !== personId)
+        .filter((p) => p.id !== personId && (p.entity_type || 'person') === targetEntityType)
         .sort((a, b) => compareKoreanNames(a.name, b.name)),
-    [allPeople, personId],
+    [allPeople, personId, targetEntityType],
   )
 
   async function load(opts?: { silentOnError?: boolean }) {

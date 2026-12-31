@@ -79,6 +79,7 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
   const [savingRuntime, setSavingRuntime] = useState(false)
   const [reidRunning, setReidRunning] = useState(false)
   const [geoStarting, setGeoStarting] = useState(false)
+  const [petStarting, setPetStarting] = useState(false)
   const [folderGeoRunning, setFolderGeoRunning] = useState(false)
   const [clearingGeo, setClearingGeo] = useState(false)
   const initializedRef = useRef(false)
@@ -195,7 +196,11 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
     return (
       runtime.face_reid_auto_threshold !== baselineRuntime.face_reid_auto_threshold ||
       runtime.face_reid_review_threshold !== baselineRuntime.face_reid_review_threshold ||
-      runtime.face_reid_margin_threshold !== baselineRuntime.face_reid_margin_threshold
+      runtime.face_reid_margin_threshold !== baselineRuntime.face_reid_margin_threshold ||
+      runtime.pet_auto_confirm_enabled !== baselineRuntime.pet_auto_confirm_enabled ||
+      runtime.pet_reid_auto_threshold !== baselineRuntime.pet_reid_auto_threshold ||
+      runtime.pet_reid_review_threshold !== baselineRuntime.pet_reid_review_threshold ||
+      runtime.pet_reid_margin_threshold !== baselineRuntime.pet_reid_margin_threshold
     )
   }, [runtime, baselineRuntime])
 
@@ -212,6 +217,17 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
       setRuntime(nextRuntime)
       setBaselineRuntime(nextRuntime)
       setExcludeText(nextRuntime.global_exclude_patterns.join(', '))
+    } else {
+      // Model IDs are mutated exclusively via /api/ai/models/switch — always keep them synced
+      // even while other runtime fields are dirty so saving never submits stale model IDs (HTTP 400).
+      const modelPatch = {
+        face_model_id: nextRuntime.face_model_id,
+        scene_model_id: nextRuntime.scene_model_id,
+        geo_model_id: nextRuntime.geo_model_id,
+        pet_model_id: nextRuntime.pet_model_id,
+      }
+      setRuntime((prev) => (prev ? { ...prev, ...modelPatch } : nextRuntime))
+      setBaselineRuntime((prev) => (prev ? { ...prev, ...modelPatch } : nextRuntime))
     }
     if (!initializedRef.current) {
       setBootstrap({ ...settings.bootstrap })
@@ -245,15 +261,28 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
     setSavingRuntime(true)
     try {
       const patterns = parseExcludePatterns(excludeText)
-      const payload: RuntimeSettings = {
-        ...runtime,
+      const {
+        face_model_id: _fm,
+        scene_model_id: _sm,
+        geo_model_id: _gm,
+        pet_model_id: _pm,
+        ...editableRuntime
+      } = runtime
+      const payload: Partial<RuntimeSettings> = {
+        ...editableRuntime,
         folder_tag_rules: runtime.folder_tag_rules || [],
         global_exclude_patterns: patterns,
       }
       const res = await api.patchRuntimeSettings(payload)
-      setRuntime(payload)
-      setBaselineRuntime(payload)
-      setExcludeText(patterns.join(', '))
+      const synced: RuntimeSettings = {
+        ...runtime,
+        ...(res.runtime || {}),
+        folder_tag_rules: (res.runtime?.folder_tag_rules ?? runtime.folder_tag_rules) || [],
+        global_exclude_patterns: (res.runtime?.global_exclude_patterns ?? patterns) || [],
+      }
+      setRuntime(synced)
+      setBaselineRuntime(synced)
+      setExcludeText(synced.global_exclude_patterns.join(', '))
       dirtyRuntimeRef.current = false
       if (!silent) {
         onNotify(
@@ -336,6 +365,43 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
       onNotify(msg)
     } finally {
       setGeoStarting(false)
+    }
+  }
+
+  async function saveRuntimeAndRunPet(reprocessAll = false) {
+    if (!runtime) return
+    if (!runtime.pet_detect_cat && !runtime.pet_detect_dog) {
+      onNotify('먼저 고양이 또는 강아지 중 하나 이상을 선택해 주세요.')
+      return
+    }
+    setPetStarting(true)
+    try {
+      const ok = await saveRuntime(true)
+      if (!ok) return
+      await api.startAI({ mode: 'pet', reprocess_all_pet: reprocessAll })
+      onNotify(
+        reprocessAll
+          ? '설정 저장 완료 — 선택한 반려동물 종으로 전체 사진을 다시 스캔합니다.'
+          : '설정 저장 완료 — 선택한 반려동물 종의 감지 및 개체 임베딩 분석을 시작했습니다.',
+      )
+      onReloadAll()
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '반려동물 분석 실행 실패'
+      if (msg.includes('설치되지 않았')) {
+        try {
+          onOpenInstallProgress()
+          await api.installAIModels('pet')
+          onNotify('반려동물 개체 모델(DINOv2 · Apache 2.0) 다운로드를 시작했습니다. 설치 완료 후 다시 눌러 주세요.')
+          onReloadAll()
+          return
+        } catch (installErr) {
+          onNotify(installErr instanceof Error ? installErr.message : '반려동물 모델 설치 실패')
+          return
+        }
+      }
+      onNotify(msg)
+    } finally {
+      setPetStarting(false)
     }
   }
 
@@ -1612,6 +1678,199 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
                 className="w-full"
               />
             </div>
+          </div>
+
+          {/* Opt-in Pet (Cat/Dog) Detection & Individual Re-ID */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#141417] p-3.5 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="text-[#F5F5F7] font-semibold">
+                  반려동물 인식 · 개체 Re-ID (선택 기능 · 기본 꺼짐)
+                </div>
+                <p className="text-[11px] text-[#8E8E93] leading-relaxed">
+                  Apple Vision 내장 엔진으로 선택한 종(고양이·강아지)만 인식합니다. 새·야생동물·가축 등 다른 동물은 감지되지 않습니다.
+                </p>
+              </div>
+              <div className="flex items-center gap-3 pt-0.5">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-[#F5F5F7]">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(runtime.pet_detect_cat)}
+                    onChange={(e) =>
+                      setRuntime({ ...runtime, pet_detect_cat: e.target.checked })
+                    }
+                    className="accent-[#FF9F0A] w-3.5 h-3.5"
+                  />
+                  <span>🐱 고양이 (Cat)</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-[#F5F5F7]">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(runtime.pet_detect_dog)}
+                    onChange={(e) =>
+                      setRuntime({ ...runtime, pet_detect_dog: e.target.checked })
+                    }
+                    className="accent-[#FF9F0A] w-3.5 h-3.5"
+                  />
+                  <span>🐶 강아지 (Dog)</span>
+                </label>
+              </div>
+            </div>
+
+            {(runtime.pet_detect_cat || runtime.pet_detect_dog) && (
+              <div className="space-y-3 pt-2 border-t border-white/[0.06]">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[#E5E5EA]">
+                      <span>배경 오탐 차단 · 최소 감지 신뢰도</span>
+                      <span className="font-mono text-[#98989D]">
+                        {Math.round((runtime.pet_min_det_confidence ?? 0.72) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={0.95}
+                      step={0.01}
+                      value={runtime.pet_min_det_confidence ?? 0.72}
+                      onChange={(e) =>
+                        setRuntime({ ...runtime, pet_min_det_confidence: Number(e.target.value) })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[#E5E5EA]">
+                      <span>원거리 길고양이/배경 제외 · 최소 크기</span>
+                      <span className="font-mono text-[#98989D]">
+                        {Math.round((runtime.pet_min_box_ratio ?? 0.08) * 100)}%
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(
+                        [
+                          [0.04, '작게 (4%)'],
+                          [0.08, '표준 (8%)'],
+                          [0.14, '크게 (14%)'],
+                        ] as const
+                      ).map(([val, lbl]) => {
+                        const active = Math.abs((runtime.pet_min_box_ratio ?? 0.08) - val) < 0.005
+                        return (
+                          <button
+                            key={val}
+                            type="button"
+                            onClick={() => setRuntime({ ...runtime, pet_min_box_ratio: val })}
+                            className={`flex-1 py-1 rounded-md border text-[11px] transition ${
+                              active
+                                ? 'border-[#FF9F0A]/60 bg-[#FF9F0A]/15 text-[#FFD60A] font-medium'
+                                : 'border-white/[0.08] bg-[#1B1B1F] text-[#98989D] hover:text-white'
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-[#E5E5EA]">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(runtime.pet_auto_confirm_enabled)}
+                      onChange={(e) =>
+                        setRuntime({ ...runtime, pet_auto_confirm_enabled: e.target.checked })
+                      }
+                      className="accent-[#FF9F0A]"
+                    />
+                    <span>고신뢰 자동 확정 허용 (끄면 안전하게 「확인 필요」 큐로 먼저 제안)</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[#D1D1D6] text-[11px]">
+                      <span>검토 제안 유사도</span>
+                      <span className="font-mono text-[#98989D]">
+                        {(runtime.pet_reid_review_threshold ?? 0.66).toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.45}
+                      max={0.9}
+                      step={0.01}
+                      value={runtime.pet_reid_review_threshold ?? 0.66}
+                      onChange={(e) =>
+                        setRuntime({ ...runtime, pet_reid_review_threshold: Number(e.target.value) })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[#D1D1D6] text-[11px]">
+                      <span>자동 확정 유사도</span>
+                      <span className="font-mono text-[#98989D]">
+                        {(runtime.pet_reid_auto_threshold ?? 0.84).toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.6}
+                      max={0.96}
+                      step={0.01}
+                      value={runtime.pet_reid_auto_threshold ?? 0.84}
+                      onChange={(e) =>
+                        setRuntime({ ...runtime, pet_reid_auto_threshold: Number(e.target.value) })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[#D1D1D6] text-[11px]">
+                      <span>2위 후보 최소 마진</span>
+                      <span className="font-mono text-[#98989D]">
+                        {(runtime.pet_reid_margin_threshold ?? 0.08).toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.02}
+                      max={0.25}
+                      step={0.01}
+                      value={runtime.pet_reid_margin_threshold ?? 0.08}
+                      onChange={(e) =>
+                        setRuntime({ ...runtime, pet_reid_margin_threshold: Number(e.target.value) })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void saveRuntimeAndRunPet(false)}
+                    disabled={petStarting || savingRuntime}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#FF9F0A]/15 hover:bg-[#FF9F0A]/25 border border-[#FF9F0A]/40 text-[#FFD60A] text-[11px] font-medium disabled:opacity-50 transition"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {petStarting ? '반려동물 분석 시작 중…' : '저장 후 반려동물 분석 시작'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void saveRuntimeAndRunPet(true)}
+                    disabled={petStarting || savingRuntime}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.09] text-[#D1D1D6] text-[11px] disabled:opacity-50 transition"
+                    title="감지 신뢰도나 최소 크기를 낮춘 경우 기존 사진을 다시 스캔합니다."
+                  >
+                    전체 재스캔
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">

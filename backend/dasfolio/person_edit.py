@@ -27,7 +27,10 @@ def rename_person(db, conn, person_id, name, expected_name=None):
     ).fetchone()[0] > 1:
         raise HTTPException(409, "기존 인물 태그와 중복됩니다. 다른 이름을 입력해 주세요.")
     now = utcnow_iso()
-    conn.execute("UPDATE people SET name=?,updated_at=? WHERE id=?", (name, now, person_id))
+    conn.execute(
+        "UPDATE people SET name=?, name_norm=?, updated_at=? WHERE id=?",
+        (name, name.casefold(), now, person_id),
+    )
     # Keep the tag ID used by saved filters when the new name is available.
     conn.execute("""UPDATE tags SET name=?,normalized_name=?
                     WHERE category='person' AND normalized_name=?""", (name, name.lower(), old.lower()))

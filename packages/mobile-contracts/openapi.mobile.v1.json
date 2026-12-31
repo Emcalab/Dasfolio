@@ -1184,6 +1184,23 @@
             }
           },
           {
+            "name": "entity_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "person",
+                "pet",
+                "cat",
+                "dog",
+                "all"
+              ],
+              "type": "string",
+              "default": "person",
+              "title": "Entity Type"
+            }
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -2755,6 +2772,23 @@
             }
           },
           {
+            "name": "entity_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "person",
+                "pet",
+                "cat",
+                "dog",
+                "all"
+              ],
+              "type": "string",
+              "default": "person",
+              "title": "Entity Type"
+            }
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -3586,6 +3620,23 @@
         "operationId": "people_api_mobile_v1_people_get",
         "parameters": [
           {
+            "name": "entity_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "person",
+                "pet",
+                "cat",
+                "dog",
+                "all"
+              ],
+              "type": "string",
+              "default": "person",
+              "title": "Entity Type"
+            }
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -3790,6 +3841,23 @@
             }
           },
           {
+            "name": "entity_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "person",
+                "pet",
+                "cat",
+                "dog",
+                "all"
+              ],
+              "type": "string",
+              "default": "person",
+              "title": "Entity Type"
+            }
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -3853,6 +3921,23 @@
               "minimum": 1,
               "default": 100,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "entity_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "person",
+                "pet",
+                "cat",
+                "dog",
+                "all"
+              ],
+              "type": "string",
+              "default": "person",
+              "title": "Entity Type"
             }
           },
           {
@@ -6766,6 +6851,11 @@
           "id": {
             "type": "integer",
             "title": "Id"
+          },
+          "entity_type": {
+            "type": "string",
+            "title": "Entity Type",
+            "default": "person"
           },
           "bbox_x": {
             "type": "number",

@@ -945,7 +945,7 @@ export default function App() {
   }, [])
 
   const triggerAIInstall = useCallback(
-    async (kind: 'both' | 'face' | 'scene' = 'both') => {
+    async (kind: 'both' | 'face' | 'scene' | 'geo' | 'pet' | 'all' = 'both') => {
       setShowAIInstallModal(true)
       try {
         const res = await api.installAIModels(kind)
@@ -4195,9 +4195,11 @@ export default function App() {
             snapshot={peopleSnapshot}
             aiStatus={aiStatus}
             aiReadiness={aiReadiness}
+            petEnabled={Boolean(settings?.runtime.pet_detect_cat || settings?.runtime.pet_detect_dog)}
             storages={storages}
             onRefreshAI={loadMetaState}
             onOpenInstallProgress={() => setShowAIInstallModal(true)}
+            onOpenSettings={() => setTab('settings')}
             onJumpToPerson={(nextFilter, personName) => {
               setActivePersonName(personName ?? null)
               setFilter(nextFilter)
@@ -5843,7 +5845,15 @@ export default function App() {
         open={showAIInstallModal}
         readiness={aiReadiness}
         onClose={() => setShowAIInstallModal(false)}
-        onRetry={() => triggerAIInstall('both')}
+        onRetry={() => {
+          if (aiReadiness.pet?.op_state === 'error' && aiReadiness.face.op_state !== 'error' && aiReadiness.scene.op_state !== 'error') {
+            void triggerAIInstall('pet')
+          } else if (aiReadiness.geo?.op_state === 'error' && aiReadiness.face.op_state !== 'error' && aiReadiness.scene.op_state !== 'error') {
+            void triggerAIInstall('geo')
+          } else {
+            void triggerAIInstall('both')
+          }
+        }}
         onOpenPeople={() => setTab('people')}
       />
 

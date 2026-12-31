@@ -713,6 +713,7 @@ class ResumableIndexer:
         new_candidates: list[tuple[str, str, str, str, str, str, int, int]] = []
         restored_missing_ids: list[int] = []  # was missing, returned unchanged
         content_changed_ids: list[tuple[int, int, int]] = []  # (size, mtime_ns, id)
+        meta_only_changed_ids: list[tuple[int, int, int]] = []  # (size, mtime_ns, id) — same fast_hash
 
         walk_errors = 0
         stat_errors = 0
@@ -773,7 +774,24 @@ class ResumableIndexer:
                     if prev["is_missing"] and same_meta:
                         restored_missing_ids.append(prev["id"])
                     elif not same_meta:
-                        content_changed_ids.append((stat_res.st_size, stat_res.st_mtime_ns, prev["id"]))
+                        # Verify actual content change before destructive AI/identity invalidation:
+                        # timestamp-only edits (touch, backup restore, Finder metadata) share the same fast_hash.
+                        prev_fh = prev.get("fast_hash")
+                        content_actually_changed = True
+                        if prev_fh:
+                            try:
+                                cur_fh = compute_fast_hash(full_path, stat_res.st_size)
+                                if cur_fh == prev_fh:
+                                    content_actually_changed = False
+                            except OSError:
+                                content_actually_changed = False
+                        elif prev["file_size"] == stat_res.st_size:
+                            # Same size without prior fast_hash (e.g. legacy/synthetic row): preserve identities
+                            content_actually_changed = False
+                        if content_actually_changed:
+                            content_changed_ids.append((stat_res.st_size, stat_res.st_mtime_ns, prev["id"]))
+                        else:
+                            meta_only_changed_ids.append((stat_res.st_size, stat_res.st_mtime_ns, prev["id"]))
                 else:
                     stem = Path(fn).stem
                     new_candidates.append(
@@ -916,6 +934,15 @@ class ResumableIndexer:
                         storage_id=st["id"],
                         event_type="indexed",
                     )
+            if meta_only_changed_ids:
+                conn.executemany(
+                    """
+                    UPDATE media_items
+                    SET file_size = ?, mtime_ns = ?, is_missing = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    [(sz, mt, now, mid) for sz, mt, mid in meta_only_changed_ids],
+                )
             if content_changed_ids:
                 conn.executemany(
                     """
@@ -927,7 +954,7 @@ class ResumableIndexer:
                     """,
                     [(sz, mt, now, mid) for sz, mt, mid in content_changed_ids],
                 )
-                # Invalidate stale AI results & AI tags for replaced files
+                # Invalidate stale AI results, pet states, identities & AI tags for replaced files
                 conn.executemany(
                     """
                     UPDATE ai_media_state
@@ -938,10 +965,36 @@ class ResumableIndexer:
                     [(now, mid) for _, _, mid in content_changed_ids],
                 )
                 conn.executemany(
-                    "DELETE FROM media_tags WHERE media_id = ? AND source = 'ai_feature'",
+                    "DELETE FROM ai_pet_media_state WHERE media_id = ?",
                     [(mid,) for _, _, mid in content_changed_ids],
                 )
+                affected_cover_pids: set[int] = set()
+                for _, _, mid in content_changed_ids:
+                    for pr in conn.execute(
+                        "SELECT DISTINCT person_id FROM face_detections WHERE media_id = ? AND person_id IS NOT NULL",
+                        (mid,),
+                    ).fetchall():
+                        affected_cover_pids.add(int(pr["person_id"]))
+                    for cr in conn.execute(
+                        "SELECT id FROM people WHERE cover_face_id IN (SELECT id FROM face_detections WHERE media_id = ?)",
+                        (mid,),
+                    ).fetchall():
+                        affected_cover_pids.add(int(cr["id"]))
+                conn.executemany(
+                    "DELETE FROM face_detections WHERE media_id = ?",
+                    [(mid,) for _, _, mid in content_changed_ids],
+                )
+                conn.executemany(
+                    "DELETE FROM media_tags WHERE media_id = ? AND source IN ('ai_feature', 'person')",
+                    [(mid,) for _, _, mid in content_changed_ids],
+                )
+                if affected_cover_pids:
+                    from .face_history import _repair_person_cover
+
+                    for cpid in affected_cover_pids:
+                        _repair_person_cover(conn, cpid)
                 for sz, _, mid in content_changed_ids:
+                    self.db.refresh_fts_for_media(conn, mid)
                     record_presence_event(
                         conn,
                         media_id=mid,

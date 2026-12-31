@@ -708,8 +708,14 @@ export function DetailModal({
               {showFaces &&
                 item.faces &&
                 item.faces.map((f) => {
-                  const borderColor =
-                    f.match_state === 'user_confirmed' || f.match_state === 'auto_confirmed'
+                  const etype = f.entity_type || 'person'
+                  const isPet = etype === 'cat' || etype === 'dog'
+                  const petEmoji = etype === 'cat' ? '🐱 ' : etype === 'dog' ? '🐶 ' : ''
+                  const borderColor = isPet
+                    ? f.match_state === 'user_confirmed' || f.match_state === 'auto_confirmed'
+                      ? 'border-[#FF9F0A]/90'
+                      : 'border-[#FFD60A]/85 border-dashed'
+                    : f.match_state === 'user_confirmed' || f.match_state === 'auto_confirmed'
                       ? 'border-white/85'
                       : f.match_state === 'needs_review'
                         ? 'border-[#FF9F0A]/90'
@@ -729,14 +735,19 @@ export function DetailModal({
                         height: `${f.bbox_h * 100}%`,
                       }}
                       className={`absolute border rounded-md transition hover:bg-white/10 ${borderColor}`}
-                      title="클릭하여 인물 이름 지정/수정"
+                      title={isPet ? '클릭하여 반려동물 이름 지정/수정' : '클릭하여 인물 이름 지정/수정'}
                     >
                       <span className="absolute -bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap px-2 py-0.5 rounded bg-black/75 backdrop-blur-md text-[10px] font-medium text-white">
+                        {petEmoji}
                         {f.person_name
                           ? f.match_state === 'needs_review'
                             ? `${f.person_name}?`
                             : f.person_name
-                          : '이름 지정'}
+                          : isPet
+                            ? etype === 'cat'
+                              ? '고양이 지정'
+                              : '강아지 지정'
+                            : '이름 지정'}
                       </span>
                     </button>
                   )
@@ -1116,7 +1127,9 @@ export function DetailModal({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="font-medium text-[#98989D] inline-flex items-center gap-1.5">
                     <ScanFace className="w-3.5 h-3.5" />
-                    인물 ({item.faces.length})
+                    {item.faces.some((f) => f.entity_type === 'cat' || f.entity_type === 'dog')
+                      ? `인물 · 반려동물 (${item.faces.length})`
+                      : `인물 (${item.faces.length})`}
                   </span>
                   <button
                     onClick={() => setShowFaces((v) => !v)}
@@ -1146,25 +1159,34 @@ export function DetailModal({
                         className="w-6 h-6 rounded-full object-cover bg-[#1C1C20]"
                       />
                       <span>
+                        {f.entity_type === 'cat' ? '🐱 ' : f.entity_type === 'dog' ? '🐶 ' : ''}
                         {f.person_name
                           ? f.match_state === 'needs_review'
                             ? `${f.person_name}?`
                             : f.person_name
-                          : '미지정'}
+                          : f.entity_type === 'cat'
+                            ? '고양이 미지정'
+                            : f.entity_type === 'dog'
+                              ? '강아지 미지정'
+                              : '미지정'}
                       </span>
                     </button>
                   ))}
                 </div>
                 {editingFace && (() => {
+                  const editEntityType = editingFace.entity_type || 'person'
+                  const sameSpeciesPeople = people.filter(
+                    (p) => (p.entity_type || 'person') === editEntityType,
+                  )
                   const trimmedQuery = faceNameInput.trim().toLowerCase()
                   const linkedPerson = selectedPersonId
-                    ? people.find((p) => p.id === selectedPersonId)
+                    ? sameSpeciesPeople.find((p) => p.id === selectedPersonId)
                     : undefined
                   const suggestions =
                     acOpen && !linkedPerson && trimmedQuery.length > 0
                       ? [
-                          ...people.filter((p) => p.name.toLowerCase().startsWith(trimmedQuery)),
-                          ...people.filter(
+                          ...sameSpeciesPeople.filter((p) => p.name.toLowerCase().startsWith(trimmedQuery)),
+                          ...sameSpeciesPeople.filter(
                             (p) =>
                               !p.name.toLowerCase().startsWith(trimmedQuery) &&
                               p.name.toLowerCase().includes(trimmedQuery),
@@ -1229,7 +1251,15 @@ export function DetailModal({
                             }
                             if (e.key === 'Enter') labelSelectedFace()
                           }}
-                          placeholder={reid?.state === 'running' ? '일괄 매칭 완료 후 입력 가능…' : '인물 이름 입력...'}
+                          placeholder={
+                            reid?.state === 'running'
+                              ? '일괄 매칭 완료 후 입력 가능…'
+                              : editEntityType === 'cat'
+                                ? '고양이 이름 입력...'
+                                : editEntityType === 'dog'
+                                  ? '강아지 이름 입력...'
+                                  : '인물 이름 입력...'
+                          }
                           className={`w-full rounded-lg bg-[#111113] border px-2.5 py-1 text-xs text-white disabled:opacity-50 focus:outline-none ${
                             linkedPerson
                               ? 'border-[#30D158]/60 pr-6'
