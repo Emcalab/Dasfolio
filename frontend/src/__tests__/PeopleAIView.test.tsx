@@ -660,8 +660,8 @@ it('opens PersonPrototypesModal from outlier badge and lets user move or remove 
   expect(dialog).toHaveTextContent('IMG_8914.CR3')
   expect(dialog).toHaveTextContent('다른 인물 의심')
 
-  // Clicking '본인 맞음' confirms prototype outlier for sub-appearance Re-ID learning
-  fireEvent.click(screen.getByRole('button', { name: '본인 맞음' }))
+  // Clicking '이 인물 맞음' confirms prototype outlier for sub-appearance Re-ID learning
+  fireEvent.click(screen.getByRole('button', { name: '이 인물 맞음' }))
   await waitFor(() => expect(confirmOutlierSpy).toHaveBeenCalledWith(1, 4081))
 
   // 1-click move to suggested person '울아부지' passes expected_person_id for concurrency safety
