@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -340,6 +341,10 @@ class MediaUpdateReq(BaseModel):
     exclude_from_cover: bool | None = None
 
 
+class RotateMediaReq(BaseModel):
+    degrees: Literal[90, -90, 180, 270] = 90
+
+
 class BatchMediaReq(BaseModel):
     media_ids: list[int]
     favorite: bool | None = None
@@ -518,6 +523,8 @@ def create_app(
             daemon=True,
             name="public-share-recovery",
         ).start()
+        from .original_rotation import reconcile_pending_rotations
+        reconcile_pending_rotations(state.db, storage_coord=state.storage_coord)
 
         # Quietly backfill SigLIP 2 aesthetic best-shot scores for already-embedded photos (no image re-read)
         if enable_mount_watcher:
@@ -723,9 +730,12 @@ def create_app(
             item.update(captured_at=None, date_source=None, capture_year=None, capture_month=None, capture_day=None)
         item["storage_status"] = storage_status_map.get(item["storage_id"], "offline")
         item["is_online"] = item["storage_status"] == "online"
-        item["thumb_url"] = f"/api/media/{item['id']}/thumb"
-        item["preview_url"] = f"/api/media/{item['id']}/preview"
-        item["original_url"] = f"/api/media/{item['id']}/original"
+        raw_ver = item.get("updated_at") or item.get("mtime_ns")
+        ver_token = re.sub(r"[^0-9A-Za-z._-]", "", str(raw_ver)) if raw_ver else ""
+        qs = f"?v={ver_token}" if ver_token else ""
+        item["thumb_url"] = f"/api/media/{item['id']}/thumb{qs}"
+        item["preview_url"] = f"/api/media/{item['id']}/preview{qs}"
+        item["original_url"] = f"/api/media/{item['id']}/original{qs}"
         return item
 
     # -------------------- HEALTH & SYSTEM --------------------
@@ -1358,6 +1368,8 @@ def create_app(
         state.mount_watcher.update_db(state.db)
         state.mobile_backup.update_db(state.db)
         state.mobile_security.bump_catalog_epoch()
+        from .original_rotation import reconcile_pending_rotations
+        reconcile_pending_rotations(state.db, storage_coord=state.storage_coord)
         state.storage_coord.resume()
         state.db.start_background(state)
         state.mobile_backup.start()
@@ -2569,6 +2581,18 @@ def create_app(
                     (media_id,),
                 )
         return {"ok": True}
+
+    @app.post("/api/media/{media_id}/rotate", dependencies=[Depends(_require_public_share_guard)])
+    def rotate_media(media_id: int, req: RotateMediaReq) -> dict[str, Any]:
+        from .original_rotation import rotate_media_original
+
+        res = rotate_media_original(state, media_id, req.degrees, client_id="desktop")
+        return {
+            "ok": True,
+            "degrees": res["cw_degrees"],
+            "cache_refreshed": bool(res.get("cache_refreshed", True)),
+            "item": get_media_detail(media_id),
+        }
 
     @app.post("/api/media/batch", dependencies=[Depends(require_access)])
     def batch_update_media(req: BatchMediaReq) -> dict[str, Any]:

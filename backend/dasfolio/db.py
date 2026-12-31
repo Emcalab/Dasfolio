@@ -220,6 +220,18 @@ CREATE TABLE IF NOT EXISTS index_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_index_jobs_status ON index_jobs(status, started_at DESC);
 
+CREATE TABLE IF NOT EXISTS original_mutation_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL,
+    storage_id INTEGER NOT NULL,
+    rel_path TEXT NOT NULL,
+    backup_name TEXT NOT NULL,
+    old_sha256 TEXT NOT NULL,
+    new_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     media_id UNINDEXED,
     filename,
