@@ -648,7 +648,14 @@ export const api = {
     run_reid_now?: boolean
     background_reid?: boolean
   }) =>
-    apiFetch<{ ok: boolean; person_id: number; reid: Record<string, number> | null }>(
+    apiFetch<{
+      ok: boolean
+      person_id: number
+      person_name?: string
+      reid: Record<string, number> | null
+      suggest_group_mode?: boolean
+      suggest_group_reason?: 'same_photo_multi_face' | 'divergent_prototypes' | null
+    }>(
       '/api/ai/faces/label',
       { method: 'POST', body: JSON.stringify(payload) },
     ),

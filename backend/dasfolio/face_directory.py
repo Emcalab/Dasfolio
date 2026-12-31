@@ -72,7 +72,18 @@ def people_rows(conn, mobile):
                 WHERE p.hidden = 0
                 ORDER BY photo_count DESC, p.name ASC
                 """)
-    return [dict(row) for row in rows]
+    result = [dict(row) for row in rows]
+    if not mobile and result:
+        from .ai_face import detect_group_mode_candidates
+
+        non_group_ids = [int(r["id"]) for r in result if not r.get("is_group")]
+        suggestions = detect_group_mode_candidates(conn, non_group_ids) if non_group_ids else {}
+        for r in result:
+            pid = int(r["id"])
+            reason = suggestions.get(pid)
+            r["suggest_group_mode"] = reason is not None
+            r["suggest_group_reason"] = reason
+    return result
 
 
 class FaceDirectory:
@@ -166,7 +177,19 @@ class FaceDirectory:
         with self.db.read() as conn:
             row = conn.execute("""SELECT people FROM face_directory, face_directory_state
                                   WHERE mobile=? AND dirty=0""", (mobile,)).fetchone()
-            return json.loads(row[0]) if row else people_rows(conn, mobile)
+            if not row:
+                return people_rows(conn, mobile)
+            items = json.loads(row[0])
+            if not mobile and items and "suggest_group_mode" not in items[0]:
+                from .ai_face import detect_group_mode_candidates
+
+                non_group_ids = [int(r["id"]) for r in items if not r.get("is_group")]
+                suggestions = detect_group_mode_candidates(conn, non_group_ids) if non_group_ids else {}
+                for r in items:
+                    reason = suggestions.get(int(r["id"]))
+                    r["suggest_group_mode"] = reason is not None
+                    r["suggest_group_reason"] = reason
+            return items
 
     def proposals(self, limit, mobile=False):
         with self.db.read() as conn:

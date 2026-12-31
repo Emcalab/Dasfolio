@@ -4210,6 +4210,15 @@ def create_app(
                 created_at=now,
             )
 
+        suggest_group_reason: str | None = None
+        try:
+            from .ai_face import detect_group_mode_candidates
+
+            with db.read() as rconn:
+                suggest_group_reason = detect_group_mode_candidates(rconn, [pid]).get(pid)
+        except Exception:
+            suggest_group_reason = None
+
         reid_stats = None
         if req.background_reid and req.run_reid_now:
             state.ai_worker.queue_reid(db)
@@ -4220,7 +4229,14 @@ def create_app(
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
             )
-        return {"ok": True, "person_id": pid, "reid": reid_stats}
+        return {
+            "ok": True,
+            "person_id": pid,
+            "person_name": person_name,
+            "reid": reid_stats,
+            "suggest_group_mode": suggest_group_reason is not None,
+            "suggest_group_reason": suggest_group_reason,
+        }
 
     def _apply_face_review_in_conn(
         conn: Any,
@@ -4517,6 +4533,8 @@ def create_app(
             {
                 **dict(r),
                 "is_group": bool(r.get("is_group", 0)),
+                "suggest_group_mode": bool(r.get("suggest_group_mode", False)),
+                "suggest_group_reason": r.get("suggest_group_reason"),
                 "crop_url": f"/api/ai/faces/{r['cover_face_id']}/crop" if r["cover_face_id"] else None,
             }
             for r in rows

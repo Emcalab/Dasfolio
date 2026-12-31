@@ -191,6 +191,8 @@ export interface PersonItem {
   id: number
   name: string
   is_group?: boolean
+  suggest_group_mode?: boolean
+  suggest_group_reason?: 'same_photo_multi_face' | 'divergent_prototypes' | null
   cover_face_id: number | null
   crop_url: string | null
   photo_count: number

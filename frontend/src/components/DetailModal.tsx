@@ -334,14 +334,20 @@ export function DetailModal({
       id: faceId,
       action: 'label',
       run: async () => {
-        await api.labelFace({
+        const res = await api.labelFace({
           face_id: faceId,
           person_id: targetPersonId ?? undefined,
           name: targetName,
           add_as_prototype: true,
           background_reid: true,
         })
-        onNotify('이름을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 즉시 실행 가능)')
+        if (res?.suggest_group_mode) {
+          onNotify(
+            `'${res.person_name || trimmed}'에 서로 다른 여러 명의 얼굴이 감지되었습니다. 인물 · AI 탭에서 그룹(여러 명) 모드를 켜면 단체사진까지 정확히 매칭됩니다.`,
+          )
+        } else {
+          onNotify('이름을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 즉시 실행 가능)')
+        }
         refreshPeople()
         if (currentMedia.current === mediaId) {
           dispatchFaceEditor({ type: 'complete_save', faceId })

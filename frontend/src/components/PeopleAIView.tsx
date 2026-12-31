@@ -200,7 +200,13 @@ export function PeopleAIView({
     }
   }
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
+  const [dismissedGroupIds, setDismissedGroupIds] = useState<Set<number>>(new Set())
   const batchReviewing = operation?.startsWith('batch:') ?? false
+
+  const groupModeCandidates = useMemo(
+    () => people.filter((p) => !p.is_group && p.suggest_group_mode && !dismissedGroupIds.has(p.id)),
+    [people, dismissedGroupIds],
+  )
 
   const [historyItems, setHistoryItems] = useState<FaceHistoryItem[]>([])
   const [historyTotal, setHistoryTotal] = useState(0)
@@ -402,14 +408,34 @@ export function PeopleAIView({
       return
     }
     queueFace(faceId, 'label', async () => {
-      await api.labelFace({
+      const res = await api.labelFace({
         face_id: faceId,
         name: selectedPid ? undefined : typedName,
         person_id: selectedPid ? Number(selectedPid) : undefined,
         add_as_prototype: true,
         background_reid: true,
       })
-      onNotify('대표 얼굴을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
+      if (res?.suggest_group_mode) {
+        const targetLabel = res.person_name || typedName || '해당 인물'
+        onNotify(
+          `'${targetLabel}'에 서로 다른 여러 명의 얼굴이 감지되었습니다. 그룹(여러 명) 모드를 켜면 단체사진까지 정확히 매칭됩니다.`,
+        )
+        setDismissedGroupIds((prev) => {
+          if (!prev.has(res.person_id)) return prev
+          const next = new Set(prev)
+          next.delete(res.person_id)
+          return next
+        })
+        setPeople((prev) =>
+          prev.map((p) =>
+            p.id === res.person_id
+              ? { ...p, suggest_group_mode: true, suggest_group_reason: res.suggest_group_reason ?? 'divergent_prototypes' }
+              : p,
+          ),
+        )
+      } else {
+        onNotify('대표 얼굴을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
+      }
       setNameInputs((m) => ({ ...m, [faceId]: '' }))
       setLinkPersonIds((m) => ({ ...m, [faceId]: '' }))
     })
@@ -505,11 +531,41 @@ export function PeopleAIView({
       await api.updatePerson(person.id, { is_group: nextGroup })
       onNotify(
         nextGroup
-          ? `'${person.name}'을(를) 그룹(여러 명) 모드로 전환했습니다. Re-ID가 백그라운드에서 재매칭됩니다.`
-          : `'${person.name}'을(를) 일반(1인) 모드로 전환했습니다. Re-ID가 백그라운드에서 재매칭됩니다.`,
+          ? `'${person.name}'을(를) 그룹(여러 명) 모드로 전환했습니다. (상단 일괄 매칭 또는 10분 유휴 시 재매칭)`
+          : `'${person.name}'을(를) 일반(1인) 모드로 전환했습니다. (상단 일괄 매칭 또는 10분 유휴 시 재매칭)`,
       )
       await loadAll()
       onRefreshAI()
+    })
+  }
+
+  function enableAllSuggestedGroups(targets: PersonItem[]) {
+    if (targets.length === 0) return
+    return runOperation('group:bulk', async () => {
+      let converted = 0
+      let failed = 0
+      try {
+        for (const person of targets) {
+          try {
+            await api.updatePerson(person.id, { is_group: true })
+            converted += 1
+          } catch {
+            failed += 1
+          }
+        }
+        if (failed > 0 && converted > 0) {
+          onNotify(`${converted}개 그룹 모드 전환 완료, ${failed}개 실패했습니다.`)
+        } else if (failed > 0) {
+          onNotify(`그룹 모드 전환에 실패했습니다. (${failed}건)`)
+        } else {
+          onNotify(
+            `${converted}개 항목을 그룹(여러 명) 모드로 전환했습니다. 상단 「인물 일괄 매칭」을 누르면 바로 재매칭됩니다.`,
+          )
+        }
+      } finally {
+        await loadAll()
+        onRefreshAI()
+      }
     })
   }
 
@@ -914,6 +970,77 @@ export function PeopleAIView({
       </header>
 
       <ReIDProgress status={aiStatus.reid} onRunNow={() => void handleFlushReID()} busy={operation === 'reid'} />
+
+      {groupModeCandidates.length > 0 && (
+        <div
+          role="region"
+          aria-label="그룹 모드 전환 추천"
+          className="rounded-xl border border-[#FF9F0A]/35 bg-[#FF9F0A]/10 px-4 py-3 space-y-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-medium text-[#FFD60A] inline-flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 shrink-0" />
+                서로 다른 여러 명의 얼굴이 함께 등록된 항목 {groupModeCandidates.length}건 감지
+              </div>
+              <p className="text-[11px] text-[#E5E5EA]/85">
+                1인 모드에서는 평균 희석과 같은 사진 1인 제한으로 중복 제안이 반복될 수 있습니다.{' '}
+                <strong className="text-white">그룹(여러 명) 모드</strong>를 켜면 단체사진까지 정확히 매칭됩니다.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {groupModeCandidates.length >= 2 && (
+                <button
+                  type="button"
+                  disabled={labeling || reidRunning}
+                  onClick={() => void enableAllSuggestedGroups(groupModeCandidates)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#FF9F0A] hover:bg-[#FFB340] disabled:opacity-45 text-[#111113] font-semibold transition"
+                >
+                  {operation === 'group:bulk' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Users className="w-3.5 h-3.5" />
+                  )}
+                  모두 그룹 모드로 전환 ({groupModeCandidates.length}건)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setDismissedGroupIds((prev) => {
+                    const next = new Set(prev)
+                    for (const p of groupModeCandidates) next.add(p.id)
+                    return next
+                  })
+                }
+                aria-label="그룹 모드 추천 닫기"
+                className="p-1 rounded text-[#98989D] hover:text-white hover:bg-white/[0.08] transition"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {groupModeCandidates.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                disabled={labeling || reidRunning}
+                onClick={() => void togglePersonGroup(p)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#FF9F0A]/40 bg-[#1B1B1F]/80 hover:bg-[#FF9F0A]/20 disabled:opacity-45 text-[#F5F5F7] transition"
+              >
+                {operation === `group:${p.id}` ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-[#FFD60A]" />
+                ) : (
+                  <Users className="w-3 h-3 text-[#FFD60A]" />
+                )}
+                <span className="font-medium">{p.name}</span>
+                <span className="text-[10px] text-[#FFD60A]">그룹 켜기</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {/* Live Progress Strip */}
       {isRunning && (
         <div className="rounded-xl border border-white/[0.08] bg-[#1B1B1F] p-3.5 space-y-2 text-xs">
@@ -1164,12 +1291,16 @@ export function PeopleAIView({
                       title={
                         p.is_group
                           ? '그룹(여러 명) 모드 켜짐 — 클릭하면 일반 1인 모드로 전환합니다.'
-                          : '그룹(여러 명) 모드로 전환 — 여러 사람을 한 이름에 묶어도 평균 희석 없이 단체사진까지 매칭합니다.'
+                          : p.suggest_group_mode
+                            ? '서로 다른 여러 명의 얼굴이 감지되었습니다 — 클릭해 그룹(여러 명) 모드로 전환하세요.'
+                            : '그룹(여러 명) 모드로 전환 — 여러 사람을 한 이름에 묶어도 평균 희석 없이 단체사진까지 매칭합니다.'
                       }
                       className={`flex items-center gap-1 px-2 py-1 rounded text-xs transition disabled:opacity-50 ${
                         p.is_group
                           ? 'bg-[#0A84FF]/20 border border-[#0A84FF]/45 text-[#64B5FF] hover:bg-[#0A84FF]/30'
-                          : 'bg-white/[0.06] text-[#98989D] hover:text-white hover:bg-white/[0.12]'
+                          : p.suggest_group_mode
+                            ? 'bg-[#FF9F0A]/20 border border-[#FF9F0A]/45 text-[#FFD60A] hover:bg-[#FF9F0A]/30'
+                            : 'bg-white/[0.06] text-[#98989D] hover:text-white hover:bg-white/[0.12]'
                       }`}
                     >
                       {operation === `group:${p.id}` ? (
@@ -1177,7 +1308,7 @@ export function PeopleAIView({
                       ) : (
                         <Users className="w-3.5 h-3.5" />
                       )}
-                      그룹
+                      {p.suggest_group_mode && !p.is_group ? '그룹 추천' : '그룹'}
                     </button>
                     <button
                       disabled={labeling || reidRunning}
