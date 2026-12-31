@@ -89,14 +89,17 @@ describe('SettingsView', () => {
       />,
     )
 
+    fireEvent.click(screen.getByRole('button', { name: '인덱싱 · 날짜 · GPS' }))
     const interval = screen.getByLabelText(/새 파일 자동 확인 주기/)
     expect(interval).toHaveValue('24')
     fireEvent.change(interval, { target: { value: '6' } })
 
-    // Toggle strict DAS read-only mode
+    // Switch to paths section and verify strict DAS read-only mode (unsaved change preserved!)
+    fireEvent.click(screen.getByRole('button', { name: '저장 경로 · 백업' }))
     expect(screen.getByText(/엄격한 DAS 읽기 전용 모드/)).toBeInTheDocument()
 
-    // Add folder tag rule "스냅사진"
+    // Switch to auto-tags section and add folder tag rule "스냅사진"
+    fireEvent.click(screen.getByRole('button', { name: '폴더 자동 태그' }))
     fireEvent.change(screen.getByPlaceholderText('폴더명 키워드 (예: 스냅사진)'), {
       target: { value: '스냅사진' },
     })
@@ -153,6 +156,9 @@ describe('SettingsView', () => {
         onNotify={onNotify}
       />,
     )
+
+    // Navigate to AI section in settings tree
+    fireEvent.click(screen.getByRole('button', { name: '로컬 AI 모델 · 임계값' }))
 
     // Initially no unsaved banner
     expect(screen.queryByText('저장되지 않은 설정이 있습니다')).not.toBeInTheDocument()
@@ -382,6 +388,9 @@ describe('SettingsView', () => {
       />,
     )
 
+    // Navigate to storage paths & backup section via tree
+    fireEvent.click(screen.getByRole('button', { name: '저장 경로 · 백업' }))
+
     // 1) Export backup to chosen directory
     fireEvent.click(screen.getByRole('button', { name: /백업 파일로 내보내기/ }))
     const exportDialog = await screen.findByRole('dialog', {
@@ -410,6 +419,148 @@ describe('SettingsView', () => {
       expect(restoreSpy).toHaveBeenCalledWith('/Volumes/BackupDrive/dasfolio_20261230_120000.db'),
     )
     expect(onReloadAll).toHaveBeenCalledTimes(1)
+    vi.restoreAllMocks()
+  })
+
+  it('filters settings tree by keyword, collapses groups, and supports 1-click QR invite and device assignment on custom roles', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listAIModels').mockResolvedValue({
+      active: { face_model_id: 'buffalo_l', scene_model_id: 'google/siglip2-base-patch16-256' },
+      readiness: {
+        face: { model_id: 'buffalo_l', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        scene: { model_id: 'google/siglip2-base-patch16-256', installed: false, disk_bytes: 0, op_state: 'idle', target_model_id: null, message: null, ready: false },
+        any_ready: false,
+        all_ready: false,
+        any_busy: false,
+      },
+      affected_counts: { face: 0, scene: 0 },
+      face_models: [],
+      scene_models: [],
+    })
+    vi.spyOn(api, 'listStorages').mockResolvedValue({ storages: [] })
+    vi.spyOn(api, 'getMobileAdminStatus').mockResolvedValue({
+      mobile_enabled: true,
+      mobile_host: '127.0.0.1',
+      mobile_port: 8766,
+      server_id: 'srv-1',
+      mobile_tailscale_origin: 'https://demo.ts.net',
+      passphrase_configured: true,
+      passphrase_hint: '힌트',
+      catalog_epoch: 1,
+      active_mobile_reads: 0,
+      tailscale: {
+        installed: true,
+        connected: true,
+        dns_name: 'demo.ts.net',
+        recommended_origin: 'https://demo.ts.net',
+        serve_command: 'tailscale serve --bg --https=443 http://127.0.0.1:8766',
+        stop_command: 'tailscale serve --https=443 off',
+      },
+      presets: { owner: [], friend_curate: [], friend_readonly: [] },
+      all_scopes: [],
+      custom_roles: [
+        {
+          id: 'role-wife-1',
+          name: '아내',
+          base_preset: 'friend_readonly',
+          allow_backup: true,
+          backup_storage_id: 1,
+          backup_volume_uuid: null,
+          backup_volume_rel_path: 'MobileBackup/Wife',
+          backup_target_subdir: 'MobileBackup/Wife',
+          created_at: '2026-12-31T00:00:00Z',
+          updated_at: '2026-12-31T00:00:00Z',
+          device_count: 0,
+        },
+      ],
+      pairings: [],
+      devices: [
+        {
+          id: 'dev-1',
+          display_name: '아내 iPhone',
+          platform: 'ios',
+          app_version: '0.2.2',
+          preset: 'friend_readonly',
+          role_id: null,
+          scopes: [],
+          created_at: '2026-12-31T00:00:00Z',
+          last_seen_at: '2026-12-31T00:00:00Z',
+          revoked_at: null,
+          revoked_reason: null,
+        },
+      ],
+      events: [],
+    })
+    const createPairSpy = vi.spyOn(api, 'createMobilePairing').mockResolvedValue({
+      pair_id: 'p-1',
+      code: '123456',
+      secret: 'sec-1',
+      preset: 'friend_readonly',
+      role_id: 'role-wife-1',
+      scopes: [],
+      label: '아내 기기',
+      server_id: 'srv-1',
+      expires_at: '2026-12-31T12:00:00Z',
+      qr_payload: {
+        v: 1,
+        origin: 'https://demo.ts.net',
+        pair_id: 'p-1',
+        secret: 'sec-1',
+        server_id: 'srv-1',
+        expires_at: '2026-12-31T12:00:00Z',
+      },
+    })
+    const updateDevSpy = vi.spyOn(api, 'updateMobileDevice').mockResolvedValue({ ok: true })
+    const onNotify = vi.fn()
+
+    render(
+      <SettingsView
+        settings={MOCK_SETTINGS}
+        storages={[]}
+        onReloadAll={vi.fn()}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+
+    // Tree search filters to mobile connect item
+    const searchInput = screen.getByLabelText('설정 항목 검색')
+    fireEvent.change(searchInput, { target: { value: '커스텀' } })
+    expect(screen.getByRole('button', { name: '모바일 연결 · 권한' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '폴더 자동 태그' })).not.toBeInTheDocument()
+
+    // Open mobile section via tree
+    fireEvent.click(screen.getByRole('button', { name: '모바일 연결 · 권한' }))
+    const quickInviteBtn = await screen.findByRole('button', { name: '이 권한으로 QR 초대' })
+    fireEvent.click(quickInviteBtn)
+
+    await waitFor(() =>
+      expect(createPairSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          preset: 'friend_readonly',
+          role_id: 'role-wife-1',
+          label: '아내 기기',
+        }),
+      ),
+    )
+    expect(await screen.findByText('발급된 권한: [독립 보관함] 아내')).toBeInTheDocument()
+
+    // Direct existing device assignment from role card
+    const assignSelect = screen.getByLabelText('아내 권한에 기존 기기 배정')
+    fireEvent.change(assignSelect, { target: { value: 'dev-1' } })
+    await waitFor(() =>
+      expect(updateDevSpy).toHaveBeenCalledWith('dev-1', { role_id: 'role-wife-1' }),
+    )
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('아내 iPhone'))
+
+    // Clear search and test group collapse
+    fireEvent.click(screen.getByRole('button', { name: '검색어 지우기' }))
+    const orgGroupBtn = screen.getByRole('button', { name: /정리 & 로컬 AI/ })
+    expect(orgGroupBtn).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(orgGroupBtn)
+    expect(orgGroupBtn).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', { name: '폴더 자동 태그' })).not.toBeInTheDocument()
+
     vi.restoreAllMocks()
   })
 })

@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import {
   Check,
   Copy,
   KeyRound,
   Lock,
+  QrCode,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Trash2,
+  UserPlus,
   X,
 } from 'lucide-react'
 import { api } from '../api'
@@ -18,6 +20,7 @@ import { useConfirmDialog } from './ConfirmDialog'
 
 interface Props {
   isLocalClient: boolean
+  storagesProp?: StorageItem[]
   onNotify: (msg: string) => void
   onReloadSettings: () => void
 }
@@ -28,7 +31,7 @@ const PRESET_LABEL: Record<MobilePreset, string> = {
   friend_readonly: '지인 (열람 전용)',
 }
 
-export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSettings }: Props) {
+export function MobileConnectSettings({ isLocalClient, storagesProp, onNotify, onReloadSettings }: Props) {
   const [status, setStatus] = useState<MobileAdminStatus | null>(null)
   const { confirmAction, dialog: confirmDialog } = useConfirmDialog()
   const [loading, setLoading] = useState(false)
@@ -48,16 +51,36 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   const [allowOriginal, setAllowOriginal] = useState(false)
   const [creatingPair, setCreatingPair] = useState(false)
   const [activeInvite, setActiveInvite] = useState<MobilePairingCreated | null>(null)
+  const [activeInviteRoleLabel, setActiveInviteRoleLabel] = useState<string | null>(null)
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
-  const [storages, setStorages] = useState<StorageItem[]>([])
+  const [storages, setStorages] = useState<StorageItem[]>(storagesProp || [])
   const [roleName, setRoleName] = useState('')
   const [roleBasePreset, setRoleBasePreset] = useState<'friend_readonly' | 'friend_curate'>('friend_readonly')
   const [roleAllowBackup, setRoleAllowBackup] = useState(true)
-  const [roleStorageId, setRoleStorageId] = useState<string>('')
+  const [roleStorageId, setRoleStorageId] = useState<string>(
+    storagesProp?.[0] ? String(storagesProp[0].id) : '',
+  )
   const [roleSubdir, setRoleSubdir] = useState('')
   const [savingRole, setSavingRole] = useState(false)
+  const [assigningRoleId, setAssigningRoleId] = useState<string | null>(null)
+
+  const passphraseInputRef = useRef<HTMLInputElement | null>(null)
+  const inviteSectionRef = useRef<HTMLDivElement | null>(null)
+  const loadSeqRef = useRef(0)
+
+  useEffect(() => {
+    if (!storagesProp) return
+    setStorages(storagesProp)
+    setRoleStorageId((prev) =>
+      storagesProp.some((s) => String(s.id) === prev)
+        ? prev
+        : storagesProp[0]
+          ? String(storagesProp[0].id)
+          : '',
+    )
+  }, [storagesProp])
 
   useEffect(() => {
     if (!activeInvite?.qr_payload) {
@@ -83,6 +106,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
 
   const loadStatus = useCallback(async (syncInputs = false) => {
     if (!isLocalClient) return
+    const reqSeq = ++loadSeqRef.current
     setLoading(true)
     try {
       const [data, stList] = await Promise.all([
@@ -91,6 +115,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
           ? api.listStorages().catch(() => ({ storages: [] as StorageItem[] }))
           : Promise.resolve({ storages: [] as StorageItem[] }),
       ])
+      if (reqSeq !== loadSeqRef.current) return
       setStatus(data)
       const list = stList?.storages || []
       setStorages(list)
@@ -109,10 +134,13 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         setPassHint((prev) => prev || data.passphrase_hint)
       }
     } catch (e) {
+      if (reqSeq !== loadSeqRef.current) return
       const msg = e instanceof Error ? e.message : '상태를 불러올 수 없습니다.'
       setLoadError(msg)
     } finally {
-      setLoading(false)
+      if (reqSeq === loadSeqRef.current) {
+        setLoading(false)
+      }
     }
   }, [isLocalClient])
 
@@ -249,6 +277,9 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     if (!ok) return
     try {
       await api.deleteMobileCustomRole(role.id)
+      // Fail-safe least-privilege fallback: never escalate silently to 'owner'
+      setPairPreset((prev) => (prev === `role:${role.id}` ? 'friend_readonly' : prev))
+      setActiveInvite((prev) => (prev?.role_id === role.id ? null : prev))
       onNotify(`'${role.name}' 권한을 삭제했습니다.`)
       await loadStatus()
     } catch (e) {
@@ -256,12 +287,23 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     }
   }
 
-  async function handleCreatePairing() {
+  function describeInvitePreset(rawPreset: string): string {
+    if (rawPreset.startsWith('role:')) {
+      const rid = rawPreset.slice(5)
+      const matched = status?.custom_roles?.find((r) => r.id === rid)
+      return matched ? `[독립 보관함] ${matched.name}` : '커스텀 독립 보관함'
+    }
+    return PRESET_LABEL[rawPreset as MobilePreset] || rawPreset
+  }
+
+  async function handleCreatePairing(overridePreset?: string, overrideLabel?: string) {
+    const targetPreset = overridePreset ?? pairPreset
+    const targetLabel = (overrideLabel ?? pairLabel).trim()
     setCreatingPair(true)
     try {
-      const isCustomRole = pairPreset.startsWith('role:')
-      const roleId = isCustomRole ? pairPreset.slice(5) : null
-      const presetVal: MobilePreset = isCustomRole ? 'friend_readonly' : (pairPreset as MobilePreset)
+      const isCustomRole = targetPreset.startsWith('role:')
+      const roleId = isCustomRole ? targetPreset.slice(5) : null
+      const presetVal: MobilePreset = isCustomRole ? 'friend_readonly' : (targetPreset as MobilePreset)
       const extra_scopes = presetVal === 'owner' && !isCustomRole ? [
         ...(allowOriginal ? ['original:read'] : []),
         ...(allowMetadata ? ['metadata:write'] : []),
@@ -270,18 +312,52 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         preset: presetVal,
         role_id: roleId,
         extra_scopes,
-        label: pairLabel.trim(),
+        label: targetLabel,
         ttl_seconds: 120,
       })
+      setPairPreset(targetPreset)
       setActiveInvite(created)
+      setActiveInviteRoleLabel(describeInvitePreset(targetPreset))
       setAllowMetadata(false)
       setPairLabel('')
-      onNotify('120초 유효 1회용 페어링 코드를 발급했습니다.')
+      onNotify(
+        isCustomRole
+          ? `'${describeInvitePreset(targetPreset)}' 전용 초대 QR·코드를 발급했습니다. (120초 유효)`
+          : '120초 유효 1회용 페어링 코드를 발급했습니다.',
+      )
+      inviteSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
       await loadStatus()
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '페어링 코드 발급 실패')
     } finally {
       setCreatingPair(false)
+    }
+  }
+
+  async function handleQuickInviteForRole(role: MobileCustomRole) {
+    setPairPreset(`role:${role.id}`)
+    setPairLabel((prev) => prev.trim() || `${role.name} 기기`)
+    if (!status?.passphrase_configured) {
+      onNotify('먼저 위의 전화 확인용 개인 비밀 암호문을 저장한 뒤 초대 QR을 발급해 주세요.')
+      passphraseInputRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      passphraseInputRef.current?.focus()
+      return
+    }
+    await handleCreatePairing(`role:${role.id}`, `${role.name} 기기`)
+  }
+
+  async function handleAssignExistingDeviceToRole(role: MobileCustomRole, deviceId: string) {
+    if (!deviceId || assigningRoleId !== null) return
+    setAssigningRoleId(role.id)
+    try {
+      await api.updateMobileDevice(deviceId, { role_id: role.id })
+      const dev = activeDevices.find((d) => d.id === deviceId)
+      onNotify(`'${dev?.display_name || '선택한 기기'}'에 '${role.name}' 독립 보관함 권한을 배정했습니다.`)
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '기기 권한 배정 실패')
+    } finally {
+      setAssigningRoleId(null)
     }
   }
 
@@ -308,6 +384,8 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   }
 
   async function handlePresetChange(deviceId: string, rawValue: string) {
+    if (assigningRoleId !== null) return
+    setAssigningRoleId(deviceId)
     try {
       if (rawValue.startsWith('role:')) {
         await api.updateMobileDevice(deviceId, { role_id: rawValue.slice(5) })
@@ -318,6 +396,8 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
       await loadStatus()
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '권한 변경 실패')
+    } finally {
+      setAssigningRoleId(null)
     }
   }
 
@@ -491,6 +571,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         </p>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
           <input
+            ref={passphraseInputRef}
             type="password"
             value={passphrase}
             onChange={(e) => setPassphrase(e.target.value)}
@@ -575,35 +656,88 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         </div>
 
         {(status?.custom_roles?.length ?? 0) > 0 && (
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {(status?.custom_roles || []).map((role) => {
               const stName = storages.find((s) => s.id === role.backup_storage_id)?.name
+              const assignedDevices = activeDevices.filter((d) => d.role_id === role.id)
+              const assignableDevices = activeDevices.filter((d) => d.role_id !== role.id)
               return (
                 <div
                   key={role.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#1C1C1E]/80 px-3 py-2"
+                  className="rounded-lg border border-white/[0.08] bg-[#1C1C1E]/85 p-3 space-y-2.5"
                 >
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="font-medium text-[#F5F5F7]">
-                      {role.name}{' '}
-                      <span className="text-[11px] text-[#64D2FF] font-normal">
-                        ({role.base_preset === 'friend_curate' ? '공유 편집' : '공유 열람'} · 기기 {role.device_count}대)
-                      </span>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-medium text-[#F5F5F7]">
+                        {role.name}{' '}
+                        <span className="text-[11px] text-[#64D2FF] font-normal">
+                          ({role.base_preset === 'friend_curate' ? '공유 편집' : '공유 열람'} · 기기 {role.device_count}대)
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#8E8E93] truncate">
+                        {role.allow_backup
+                          ? `개인 백업 폴더: ${stName ? `${stName} / ` : ''}${role.backup_target_subdir}`
+                          : '개인 백업 비활성화'}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[#8E8E93] truncate">
-                      {role.allow_backup
-                        ? `개인 백업 폴더: ${stName ? `${stName} / ` : ''}${role.backup_target_subdir}`
-                        : '개인 백업 비활성화'}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={creatingPair}
+                        onClick={() => void handleQuickInviteForRole(role)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0A84FF]/20 hover:bg-[#0A84FF]/30 border border-[#0A84FF]/40 text-[#64D2FF] text-[11px] font-medium transition disabled:opacity-45"
+                      >
+                        <QrCode className="w-3 h-3" />
+                        이 권한으로 QR 초대
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteRole(role)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/15 hover:bg-red-500/25 text-red-300 text-[11px] transition"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        삭제
+                      </button>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteRole(role)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/15 hover:bg-red-500/25 text-red-300 text-[11px] transition"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    삭제
-                  </button>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-[#8E8E93]">배정된 기기:</span>
+                      {assignedDevices.length === 0 ? (
+                        <span className="text-[#636366]">아직 없음 (위 ‘QR 초대’로 새 기기 연결 또는 기존 기기 배정)</span>
+                      ) : (
+                        assignedDevices.map((d) => (
+                          <span
+                            key={d.id}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#30D158]/15 border border-[#30D158]/30 text-[#30D158]"
+                          >
+                            <Smartphone className="w-2.5 h-2.5" />
+                            {d.display_name}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                    {assignableDevices.length > 0 && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[#AEAEB2]">
+                        <UserPlus className="w-3 h-3 text-[#64D2FF]" />
+                        <select
+                          aria-label={`${role.name} 권한에 기존 기기 배정`}
+                          value=""
+                          disabled={assigningRoleId !== null}
+                          onChange={(e) => void handleAssignExistingDeviceToRole(role, e.target.value)}
+                          className="rounded-md bg-[#111113] border border-white/[0.1] px-2 py-1 text-[11px] text-[#F5F5F7]"
+                        >
+                          <option value="">기존 기기에 바로 배정…</option>
+                          {assignableDevices.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.display_name} ({d.platform})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
                 </div>
               )
             })}
@@ -681,7 +815,10 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
       </div>
 
       {/* 4. Create One-Time Pairing Invite */}
-      <div className="rounded-lg border border-white/[0.07] bg-[#111113]/80 p-3.5 space-y-3 text-xs">
+      <div
+        ref={inviteSectionRef}
+        className="rounded-lg border border-white/[0.07] bg-[#111113]/80 p-3.5 space-y-3 text-xs"
+      >
         <div className="font-medium text-[#F5F5F7]">새 기기 초대 발급 (120초 만료 · 1회용)</div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
           <select
@@ -708,7 +845,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
           <button
             type="button"
             disabled={creatingPair || !status?.passphrase_configured}
-            onClick={handleCreatePairing}
+            onClick={() => void handleCreatePairing()}
             className="px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-40 text-white font-medium transition"
           >
             {creatingPair ? '발급 중…' : '일회용 초대 코드 발급'}
@@ -742,6 +879,12 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
 
         {activeInvite && (
           <div className="rounded-lg border border-[#0A84FF]/35 bg-[#0A84FF]/[0.07] p-3.5 space-y-3">
+            {activeInviteRoleLabel && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0A84FF]/20 border border-[#0A84FF]/40 text-[11px] text-[#64D2FF] font-medium">
+                <QrCode className="w-3 h-3" />
+                발급된 권한: {activeInviteRoleLabel}
+              </div>
+            )}
             <div className="flex flex-col sm:flex-row items-center gap-4">
               {qrDataUrl && (
                 <div className="rounded-xl bg-white p-2 shadow-md shrink-0">
@@ -821,8 +964,9 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
                 <div className="flex items-center gap-2">
                   <select
                     value={dev.role_id ? `role:${dev.role_id}` : dev.preset}
-                    onChange={(e) => handlePresetChange(dev.id, e.target.value)}
-                    className="rounded-md bg-[#1C1C1E] border border-white/[0.09] px-2 py-1 text-[11px] text-[#F5F5F7]"
+                    disabled={assigningRoleId !== null}
+                    onChange={(e) => void handlePresetChange(dev.id, e.target.value)}
+                    className="rounded-md bg-[#1C1C1E] border border-white/[0.09] px-2 py-1 text-[11px] text-[#F5F5F7] disabled:opacity-45"
                   >
                     <option value="owner">소유자</option>
                     <option value="friend_curate">지인 (편집)</option>
