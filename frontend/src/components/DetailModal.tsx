@@ -12,6 +12,7 @@ import {
   MapPin,
   Plus,
   RotateCcw,
+  RotateCw,
   ScanFace,
   Sparkles,
   Star,
@@ -112,6 +113,17 @@ function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): Fa
   }
 }
 
+const ROTATABLE_PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.webp'])
+const ROTATABLE_VIDEO_EXTS = new Set(['.mp4', '.mov', '.m4v'])
+
+function canRotateOriginalMedia(item: MediaItem | null): boolean {
+  if (!item) return false
+  const ext = (item.ext || '').toLowerCase()
+  if (item.media_type === 'photo') return ROTATABLE_PHOTO_EXTS.has(ext)
+  if (item.media_type === 'video') return ROTATABLE_VIDEO_EXTS.has(ext)
+  return false
+}
+
 export function DetailModal({
   reid,
   mediaId,
@@ -185,6 +197,8 @@ export function DetailModal({
     refreshPeople()
   }, [editingFace])
   const [dismissingGeo, setDismissingGeo] = useState(false)
+  const [rotating, setRotating] = useState(false)
+  const rotatingRef = useRef(false)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const [isDragging, setIsDragging] = useState(false)
@@ -258,6 +272,44 @@ export function DetailModal({
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '변경 사항을 저장할 수 없습니다.')
       return false
+    }
+  }
+
+  async function rotateOriginal(degrees: 90 | -90) {
+    if (!item || item.id !== mediaId || rotatingRef.current) return
+    if (!isLocalClient) {
+      onNotify('원본 파일 회전은 로컬 Mac 접속에서만 가능합니다.')
+      return
+    }
+    if (!canRotateOriginalMedia(item)) {
+      onNotify('원본 무손실 회전은 JPEG·WebP 사진과 MP4·MOV 동영상을 지원합니다. (PNG·HEIC·RAW 제외)')
+      return
+    }
+    if (!item.is_online) {
+      onNotify('DAS가 온라인 상태일 때만 원본 파일을 회전할 수 있습니다.')
+      return
+    }
+    const targetId = item.id
+    const reqSeq = ++detailReqSeqRef.current
+    rotatingRef.current = true
+    setRotating(true)
+    try {
+      const res = await api.rotateMedia(targetId, degrees)
+      if (currentMedia.current === targetId && detailReqSeqRef.current === reqSeq && res?.item) {
+        setItem(res.item)
+        resetZoom()
+      }
+      onNotify(
+        degrees === 90
+          ? '원본을 오른쪽으로 90° 무손실 회전했습니다.'
+          : '원본을 왼쪽으로 90° 무손실 회전했습니다.',
+      )
+      onUpdated()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '원본 회전에 실패했습니다.')
+    } finally {
+      rotatingRef.current = false
+      setRotating(false)
     }
   }
 
@@ -415,7 +467,20 @@ export function DetailModal({
         updateField({ rating: Number(e.key) })
       else if (e.key.toLowerCase() === 'o' && item && isLocalClient && item.is_online)
         openFinder('reveal')
-      else if ((e.key === '+' || e.key === '=') && item && item.media_type !== 'video') {
+      else if (
+        !e.repeat &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'r' &&
+        item &&
+        isLocalClient &&
+        item.is_online &&
+        canRotateOriginalMedia(item)
+      ) {
+        e.preventDefault()
+        void rotateOriginal(e.shiftKey ? -90 : 90)
+      } else if ((e.key === '+' || e.key === '=') && item && item.media_type !== 'video') {
         e.preventDefault()
         setZoom((z) => Math.min(5, Math.round((z + 0.5) * 100) / 100))
       } else if ((e.key === '-' || e.key === '_') && item && item.media_type !== 'video') {
@@ -478,48 +543,92 @@ export function DetailModal({
           <X className="w-4 h-4" />
         </button>
 
-        {/* Floating Zoom Controls (Photos & RAW) */}
-        {item && item.media_type !== 'video' && (
+        {/* Floating Rotate & Zoom Controls */}
+        {item && (isLocalClient || item.media_type !== 'video') && (
           <div className="absolute top-4 right-4 z-10 inline-flex items-center gap-1 rounded-full bg-black/60 backdrop-blur-md border border-white/[0.12] px-2 py-1 text-[11px] text-[#F5F5F7] shadow-lg">
-            <button
-              type="button"
-              onClick={() => applyZoom(zoom - 0.5)}
-              disabled={zoom <= 1}
-              aria-label="축소"
-              title="축소 (-)"
-              className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => (zoom > 1.05 ? resetZoom() : applyZoom(2.5))}
-              className="min-w-[44px] px-1.5 py-0.5 rounded-full hover:bg-white/[0.12] text-center font-medium tabular-nums transition"
-              title="클릭하여 100% ↔ 250% 전환 (Z)"
-            >
-              {Math.round(zoom * 100)}%
-            </button>
-            <button
-              type="button"
-              onClick={() => applyZoom(zoom + 0.5)}
-              disabled={zoom >= 5}
-              aria-label="확대"
-              title="확대 (+)"
-              className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </button>
-            {zoom > 1.05 && (
-              <button
-                type="button"
-                onClick={resetZoom}
-                aria-label="화면 맞춤"
-                title="화면 맞춤 (100%)"
-                className="ml-0.5 pl-1.5 pr-2 py-0.5 rounded-full bg-white/[0.1] hover:bg-white/[0.18] inline-flex items-center gap-1 text-[10.5px] transition"
-              >
-                <RotateCcw className="w-3 h-3" />
-                맞춤
-              </button>
+            {isLocalClient && (() => {
+              const supported = canRotateOriginalMedia(item)
+              const rotateDisabled = !supported || !item.is_online || rotating
+              const disabledReason = !supported
+                ? '원본 무손실 회전은 JPEG·WebP·MP4·MOV만 지원합니다 (PNG·HEIC·RAW 제외)'
+                : !item.is_online
+                  ? 'DAS 온라인 연결 시 원본 회전 가능'
+                  : undefined
+              return (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void rotateOriginal(-90)}
+                    disabled={rotateDisabled}
+                    aria-label="왼쪽 90도 회전"
+                    title={disabledReason || '원본 왼쪽 90° 무손실 회전 (Shift+R)'}
+                    className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
+                  >
+                    {rotating ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void rotateOriginal(90)}
+                    disabled={rotateDisabled}
+                    aria-label="오른쪽 90도 회전"
+                    title={disabledReason || '원본 오른쪽 90° 무손실 회전 (R)'}
+                    className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )
+            })()}
+            {item.media_type !== 'video' && (
+              <>
+                {isLocalClient && (
+                  <span className="w-px h-3.5 bg-white/[0.16] mx-0.5" aria-hidden="true" />
+                )}
+                <button
+                  type="button"
+                  onClick={() => applyZoom(zoom - 0.5)}
+                  disabled={zoom <= 1}
+                  aria-label="축소"
+                  title="축소 (-)"
+                  className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => (zoom > 1.05 ? resetZoom() : applyZoom(2.5))}
+                  className="min-w-[44px] px-1.5 py-0.5 rounded-full hover:bg-white/[0.12] text-center font-medium tabular-nums transition"
+                  title="클릭하여 100% ↔ 250% 전환 (Z)"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyZoom(zoom + 0.5)}
+                  disabled={zoom >= 5}
+                  aria-label="확대"
+                  title="확대 (+)"
+                  className="p-1 rounded-full hover:bg-white/[0.12] disabled:opacity-35 transition"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                {zoom > 1.05 && (
+                  <button
+                    type="button"
+                    onClick={resetZoom}
+                    aria-label="화면 맞춤"
+                    title="화면 맞춤 (100%)"
+                    className="ml-0.5 pl-1.5 pr-2 py-0.5 rounded-full bg-white/[0.1] hover:bg-white/[0.18] inline-flex items-center gap-1 text-[10.5px] transition"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    맞춤
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}
@@ -547,7 +656,7 @@ export function DetailModal({
             item.is_online ? (
               <video
                 ref={videoRef}
-                key={item.id}
+                key={`${item.id}-${item.original_url}`}
                 src={item.original_url}
                 poster={item.thumb_url}
                 controls
@@ -639,6 +748,7 @@ export function DetailModal({
         <div className="absolute bottom-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-white/[0.06] backdrop-blur-md text-[10px] text-[#98989D] hidden md:flex gap-3">
           <span>←/→ 이동</span>
           <span>Z / 더블클릭 확대</span>
+          <span>R / Shift+R 회전</span>
           <span>F 즐겨찾기</span>
           <span>1–5 별점</span>
           <span>P 선별 · X 제외</span>

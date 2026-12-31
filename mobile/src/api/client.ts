@@ -100,16 +100,18 @@ export function buildMediaImageSource(
     kind === 'face'
       ? `${BASE}/faces/${id}/crop`
       : `${BASE}/media/${id}/${kind}`
+  const qs = updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''
   return {
-    uri: `${_origin}${path}`,
+    uri: `${_origin}${path}${qs}`,
     headers: getAuthHeaders(),
     cacheKey: `${_serverId}:${_catalogEpoch}:${kind}:${id}:${updatedAt || ''}`,
   }
 }
 
-export function buildVideoStreamSource(mediaId: number) {
+export function buildVideoStreamSource(mediaId: number, updatedAt?: string) {
+  const qs = updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''
   return {
-    uri: `${_origin}${BASE}/media/${mediaId}/stream`,
+    uri: `${_origin}${BASE}/media/${mediaId}/stream${qs}`,
     headers: getAuthHeaders(),
   }
 }
@@ -350,6 +352,20 @@ export const mobileApi = {
       method: 'PATCH',
       headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
       body: JSON.stringify(payload),
+    }),
+
+  rotateMedia: (mediaId: number, degrees: 90 | -90 | 180 | 270) =>
+    request<{
+      ok: boolean
+      media_id: number
+      width: number | null
+      height: number | null
+      file_size: number
+      updated_at: string
+      degrees: number
+    }>(`/media/${mediaId}/rotate`, {
+      method: 'POST',
+      body: JSON.stringify({ degrees }),
     }),
 
   editMetadata: (payload: { media_ids: number[]; capture_date?: string; place_name?: string; write_originals?: boolean }) =>

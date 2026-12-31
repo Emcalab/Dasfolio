@@ -1087,6 +1087,63 @@
         }
       }
     },
+    "/api/mobile/v1/media/{media_id}/rotate": {
+      "post": {
+        "summary": "Rotate Media",
+        "operationId": "rotate_media_api_mobile_v1_media__media_id__rotate_post",
+        "parameters": [
+          {
+            "name": "media_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Media Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateMediaReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mobile/v1/media/metadata": {
       "post": {
         "summary": "Edit Metadata",
@@ -4447,6 +4504,17 @@
             ],
             "title": "Hidden"
           },
+          "exclude_from_cover": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude From Cover"
+          },
           "add_tags": {
             "items": {
               "type": "string"
@@ -4592,6 +4660,17 @@
             ],
             "title": "Person Id"
           },
+          "expected_person_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Person Id"
+          },
           "add_as_prototype": {
             "type": "boolean",
             "title": "Add As Prototype",
@@ -4626,6 +4705,11 @@
               }
             ],
             "title": "Expected Person Id"
+          },
+          "expand_duplicates": {
+            "type": "boolean",
+            "title": "Expand Duplicates",
+            "default": true
           },
           "action": {
             "type": "string",
@@ -5801,6 +5885,17 @@
               }
             ],
             "title": "Hidden"
+          },
+          "exclude_from_cover": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude From Cover"
           }
         },
         "type": "object",
@@ -5965,6 +6060,23 @@
           "poll_secret"
         ],
         "title": "Poll"
+      },
+      "RotateMediaReq": {
+        "properties": {
+          "degrees": {
+            "type": "integer",
+            "enum": [
+              90,
+              -90,
+              180,
+              270
+            ],
+            "title": "Degrees",
+            "default": 90
+          }
+        },
+        "type": "object",
+        "title": "RotateMediaReq"
       },
       "Search": {
         "properties": {
