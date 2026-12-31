@@ -807,5 +807,113 @@ def test_label_reassign_cleans_stale_prototype_cover_and_undo_restores_both(tmp_
             os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = old_kc
 
 
+def test_reid_allows_same_person_collage_and_photobooth_while_blocking_lookalike_sibling(tmp_path):
+    """Collages/multi-cut strips auto-confirm all faces of the same person, while normal look-alike pairs remain mutually excluded."""
+    db = _make_db(tmp_path)
+    now = utcnow_iso()
+
+    def unit_vec(axis: int, mix_axis: int | None = None, mix_w: float = 0.0) -> bytes:
+        v = np.zeros(512, dtype=np.float32)
+        v[axis] = 1.0
+        if mix_axis is not None:
+            v[mix_axis] = mix_w
+        v /= np.linalg.norm(v)
+        return embedding_to_blob(v)
+
+    with db.write() as conn:
+        sid = conn.execute("SELECT id FROM storages").fetchone()["id"]
+        conn.execute("INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('꽃돼지', 0, 0, ?, ?)", (now, now))
+        p_kid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute("INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('엄마', 0, 0, ?, ?)", (now, now))
+        p_mom = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+        # Prototypes on media 1 & 2
+        for mid, pid, axis in ((1, p_kid, 10), (2, p_mom, 20)):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (mid, pid, unit_vec(axis), now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (pid, fid, now),
+            )
+
+        # Case A (media 3): 4-cut photo booth of 꽃돼지 (1 user_confirmed + 3 strong unassigned + 1 weak 0.52 face)
+        # The 3 strong faces must auto_confirm; the weak 0.52 face must remain unassigned (NOT slip into needs_review).
+        conn.execute(
+            """
+            INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                         person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+            VALUES (3, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+            """,
+            (p_kid, unit_vec(10), now),
+        )
+        for bx in (0.3, 0.5, 0.7):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, embedding_blob, created_at)
+                VALUES (3, ?, 0.1, 0.2, 0.2, 0.95, 1, NULL, 'unassigned', ?, ?)
+                """,
+                (bx, unit_vec(10, 30, 0.95), now),  # cosine ~0.725 with axis 10, 0.0 with axis 20
+            )
+        conn.execute(
+            """
+            INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                         person_id, match_state, embedding_blob, created_at)
+            VALUES (3, 0.85, 0.1, 0.1, 0.1, 0.90, 1, NULL, 'unassigned', ?, ?)
+            """,
+            (unit_vec(10, 32, 1.65), now),  # cosine ~0.518 (weak review band) -> must stay unassigned
+        )
+
+        # Case B (media 4 renamed to IMG_0066-COLLAGE.jpg): 2-cut collage at ~0.68 score -> both should auto_confirm
+        conn.execute("UPDATE media_items SET filename = 'IMG_0066-COLLAGE.jpg' WHERE id = 4")
+        for bx in (0.1, 0.5):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, embedding_blob, created_at)
+                VALUES (4, ?, 0.1, 0.2, 0.2, 0.95, 1, NULL, 'unassigned', ?, ?)
+                """,
+                (bx, unit_vec(10, 31, 1.05), now),  # cosine ~0.690 with axis 10, margin ~0.69
+            )
+
+        # Case C (media 5, normal photo): two high-scoring (>=0.80, strong margin) identical-twin faces
+        # on a non-collage photo must STILL enforce mutual exclusion (only 1 auto_confirmed).
+        conn.execute(
+            """
+            INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                         person_id, match_state, embedding_blob, created_at)
+            VALUES (5, 0.1, 0.1, 0.2, 0.2, 0.99, 1, NULL, 'unassigned', ?, ?)
+            """,
+            (unit_vec(10), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                         person_id, match_state, embedding_blob, created_at)
+            VALUES (5, 0.6, 0.1, 0.2, 0.2, 0.95, 1, NULL, 'unassigned', ?, ?)
+            """,
+            (unit_vec(10, 35, 0.5), now),  # cosine ~0.894 with axis 10, margin ~0.894 -> STILL blocked on non-collage
+        )
+
+    run_high_precision_reid(db, auto_threshold=0.65, review_threshold=0.45, margin_threshold=0.08)
+
+    with db.read() as conn:
+        m3 = [r["match_state"] for r in conn.execute("SELECT match_state FROM face_detections WHERE media_id = 3 ORDER BY id").fetchall()]
+        m4 = [r["match_state"] for r in conn.execute("SELECT match_state FROM face_detections WHERE media_id = 4 ORDER BY id").fetchall()]
+        m5 = [r["match_state"] for r in conn.execute("SELECT match_state FROM face_detections WHERE media_id = 5 ORDER BY id").fetchall()]
+
+    assert m3 == ["user_confirmed", "auto_confirmed", "auto_confirmed", "auto_confirmed", "unassigned"]
+    assert m4 == ["auto_confirmed", "auto_confirmed"]
+    assert m5 == ["auto_confirmed", "unassigned"]
+
+
+
 
 

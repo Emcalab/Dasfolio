@@ -978,13 +978,17 @@ def _match_faces(
 
         # Also track people already user_confirmed in each media_id for mutual exclusion
         locked_media_people: dict[int, set[int]] = {}
+        strong_counts: dict[tuple[int, int], int] = {}
         for r in conn.execute(
             """
             SELECT media_id, person_id FROM face_detections
             WHERE person_id IS NOT NULL AND match_state = 'user_confirmed'
             """
         ).fetchall():
-            locked_media_people.setdefault(int(r["media_id"]), set()).add(int(r["person_id"]))
+            mid_i = int(r["media_id"])
+            pid_i = int(r["person_id"])
+            locked_media_people.setdefault(mid_i, set()).add(pid_i)
+            strong_counts[(mid_i, pid_i)] = strong_counts.get((mid_i, pid_i), 0) + 1
 
     if total_faces == 0:
         return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
@@ -1080,8 +1084,54 @@ def _match_faces(
         return {"auto_confirmed": 0, "needs_review": 0, "unassigned": 0}
 
     # Apply 3-tier threshold + same-photo mutual exclusion
-    # Sort highest score first so strongest match in a photo claims the person first
-    scored.sort(key=lambda x: x["top1_score"], reverse=True)
+    # Detect multi-frame collages / photo-booth strips where the SAME person legitimately
+    # appears multiple times in one image, while keeping mutual exclusion strict for normal
+    # 2-person photos (including look-alike siblings/twins) and weak review candidates.
+    strong_margin_floor = max(margin_threshold + 0.07, 0.15)
+    for item in scored:
+        pid = item["top1_pid"]
+        if pid in group_pids:
+            continue
+        required_auto = auto_threshold if item["quality_pass"] else min(0.95, auto_threshold + 0.07)
+        has_strong_margin = len(active_pids) == 1 or item["margin"] >= strong_margin_floor
+        if item["top1_score"] >= required_auto and has_strong_margin:
+            key = (item["media_id"], pid)
+            strong_counts[key] = strong_counts.get(key, 0) + 1
+
+    multi_cut_pairs: set[tuple[int, int]] = {
+        key for key, cnt in strong_counts.items() if cnt >= 3
+    }
+    two_match_mids = sorted(
+        {mid for (mid, _pid), cnt in strong_counts.items() if cnt == 2}
+    )
+    collage_mids: set[int] = set()
+    if two_match_mids:
+        with db.read() as conn:
+            for i in range(0, len(two_match_mids), 500):
+                batch = two_match_mids[i : i + 500]
+                ph = ",".join("?" for _ in batch)
+                for r in conn.execute(
+                    f"SELECT id, filename FROM media_items WHERE id IN ({ph})",
+                    batch,
+                ).fetchall():
+                    fn = str(r["filename"] or "").lower()
+                    if "collage" in fn or "콜라주" in fn:
+                        collage_mids.add(int(r["id"]))
+
+    # Sort auto-eligible faces ahead of review-only faces, then highest score first so
+    # an auto-confirmed winner always claims the person before a lower-quality review candidate.
+    scored.sort(
+        key=lambda x: (
+            1
+            if (
+                x["top1_score"] >= (auto_threshold if x["quality_pass"] else min(0.95, auto_threshold + 0.07))
+                and (len(active_pids) == 1 or x["margin"] >= margin_threshold)
+            )
+            else 0,
+            x["top1_score"],
+        ),
+        reverse=True,
+    )
     claimed_in_media: dict[int, set[int]] = {
         mid: set(pids) for mid, pids in locked_media_people.items()
     }
@@ -1096,16 +1146,22 @@ def _match_faces(
         sc = item["top1_score"]
         mg = item["margin"]
         is_group = pid in group_pids
-        already_in_photo = (not is_group) and (pid in claimed_in_media.get(mid, set()))
         # Low-quality faces (blur/angle/small) require a modest +0.07 buffer instead of
         # being permanently trapped in needs_review even at 80-98% similarity.
         required_auto = auto_threshold if item["quality_pass"] else min(0.95, auto_threshold + 0.07)
+        meets_auto = sc >= required_auto and (len(active_pids) == 1 or mg >= margin_threshold)
+        has_strong_margin = len(active_pids) == 1 or mg >= strong_margin_floor
+        # Non-group same-photo exemption applies ONLY to individually auto-eligible strong-margin
+        # faces inside verified collage or >=3-cut multi-frame images — never to weak review faces.
+        allow_same_photo = is_group or (
+            meets_auto
+            and has_strong_margin
+            and ((mid, pid) in multi_cut_pairs or mid in collage_mids)
+        )
+        already_in_photo = (not allow_same_photo) and (pid in claimed_in_media.get(mid, set()))
+        item["allow_same_photo"] = allow_same_photo
 
-        if (
-            not already_in_photo
-            and sc >= required_auto
-            and (len(active_pids) == 1 or mg >= margin_threshold)
-        ):
+        if not already_in_photo and meets_auto:
             item["final_state"] = "auto_confirmed"
             item["final_pid"] = pid
             if not is_group:
@@ -1151,7 +1207,7 @@ def _match_faces(
             items_for_mid.sort(key=lambda x: 1 if x["final_state"] == "auto_confirmed" else 0)
             needs_tag_sync = False
             for it in items_for_mid:
-                is_group_flag = 1 if (it["final_pid"] is not None and it["final_pid"] in group_pids) else 0
+                allow_same_photo_flag = 1 if (it["final_pid"] is not None and it.get("allow_same_photo")) else 0
                 batch_params.append(
                     (
                         it["final_pid"],
@@ -1160,7 +1216,7 @@ def _match_faces(
                         it["margin"],
                         it["face_id"],
                         *it["prior"],
-                        is_group_flag,
+                        allow_same_photo_flag,
                         it["final_pid"],
                         it["media_id"],
                         it["final_pid"],
