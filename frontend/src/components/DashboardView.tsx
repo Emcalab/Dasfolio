@@ -1,20 +1,169 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   Film,
   FolderOpen,
   HardDrive,
   Heart,
+  Pause,
+  Play,
   RefreshCw,
+  Shuffle,
 } from 'lucide-react'
 import { api, formatBytes, formatDuration } from '../api'
+import {
+  FEATURED_SLOT_COUNT,
+  advanceFeaturedBatch,
+  initFeaturedRotation,
+  planNextSingleRotation,
+  reconcileFeaturedRotation,
+  type FeaturedRotationState,
+} from '../utils/featuredRotation'
 import type {
   DashboardPayload,
   IndexerStatus,
   MediaFilter,
+  MediaItem,
   NavTab,
   StorageItem,
 } from '../types'
+
+const FEATURED_ROTATE_INTERVAL_MS = 5500
+const FEATURED_PRELOAD_TIMEOUT_MS = 1800
+const FEATURED_FADE_MS = 700
+
+function getFeaturedTileSrc(item: MediaItem, isHero: boolean): string {
+  return isHero && item.is_online ? item.preview_url : item.thumb_url
+}
+
+function FeaturedTile({
+  item,
+  isHero,
+  isLocalClient,
+  reducedMotion,
+  onOpen,
+  onNotify,
+}: {
+  item: MediaItem
+  isHero: boolean
+  isLocalClient: boolean
+  reducedMotion: boolean
+  onOpen: () => void
+  onNotify: (msg: string) => void
+}) {
+  const [renderedItem, setRenderedItem] = useState<MediaItem>(item)
+  const [prevItem, setPrevItem] = useState<MediaItem | null>(null)
+  const [fallbackThumb, setFallbackThumb] = useState(false)
+
+  // Synchronously capture outgoing photo before browser paint so the incoming
+  // keyed image starts at opacity 0 via CSS keyframes with zero flash.
+  if (renderedItem.id !== item.id) {
+    setPrevItem(reducedMotion ? null : renderedItem)
+    setRenderedItem(item)
+    setFallbackThumb(false)
+  } else if (renderedItem !== item) {
+    setRenderedItem(item)
+  }
+
+  useEffect(() => {
+    if (!prevItem) return
+    const timer = window.setTimeout(() => {
+      setPrevItem(null)
+    }, FEATURED_FADE_MS + 80)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [prevItem])
+
+  const activeSrc = fallbackThumb
+    ? renderedItem.thumb_url
+    : getFeaturedTileSrc(renderedItem, isHero)
+
+  return (
+    <div
+      onClick={onOpen}
+      className={`group relative overflow-hidden rounded-[6px] bg-[#1C1C20] cursor-pointer ${
+        isHero ? 'col-span-2 row-span-2' : 'col-span-1 row-span-1'
+      }`}
+    >
+      {prevItem && (
+        <img
+          src={getFeaturedTileSrc(prevItem, isHero)}
+          alt=""
+          aria-hidden="true"
+          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+        />
+      )}
+      <img
+        key={renderedItem.id}
+        src={activeSrc}
+        alt={renderedItem.filename}
+        loading="lazy"
+        onError={() => {
+          if (!fallbackThumb && activeSrc !== renderedItem.thumb_url) {
+            setFallbackThumb(true)
+          }
+        }}
+        className={`relative w-full h-full object-cover ${
+          reducedMotion ? '' : 'group-hover:scale-[1.03] transition-transform duration-500 ease-out'
+        } ${prevItem && !reducedMotion ? 'dasfolio-featured-fade-in' : ''}`}
+      />
+
+      {/* Subtle top-right glass badge */}
+      <div className="absolute top-2 right-2 flex items-center gap-1 z-10">
+        {renderedItem.media_type === 'video' && (
+          <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95 inline-flex items-center gap-1">
+            <Film className="w-2.5 h-2.5" />
+            {formatDuration(renderedItem.duration_sec)}
+          </span>
+        )}
+        {renderedItem.pair_group_id && (
+          <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/90">
+            RAW+JPG
+          </span>
+        )}
+        {renderedItem.media_type === 'raw' && !renderedItem.pair_group_id && (
+          <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/90">
+            {renderedItem.ext.replace('.', '').toUpperCase()}
+          </span>
+        )}
+      </div>
+
+      {/* Quiet hover overlay */}
+      <div className="absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/75 via-black/25 to-transparent p-2.5 pt-8 opacity-0 group-hover:opacity-100 transition duration-200 flex items-end justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-xs font-medium text-white truncate">
+            {renderedItem.place_admin2 || renderedItem.place_admin1 || renderedItem.filename}
+          </div>
+          <div className="text-[10px] text-white/70 mt-0.5 tabular-nums">
+            {renderedItem.captured_at ? renderedItem.captured_at.slice(0, 10) : ''}
+          </div>
+        </div>
+        {isLocalClient && renderedItem.is_online && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              api
+                .revealInFinder({ media_id: renderedItem.id, mode: 'reveal' })
+                .then(() => onNotify('Finder에서 파일을 열었습니다.'))
+                .catch((err) => onNotify(err.message))
+            }}
+            className="p-1.5 rounded-md bg-black/60 hover:bg-black/85 text-white transition shrink-0"
+            title="Finder에서 보기"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
+      {/* Minimal persistent favorite heart */}
+      {renderedItem.favorite === 1 && (
+        <Heart className="w-3.5 h-3.5 fill-white text-white drop-shadow absolute bottom-2 left-2 z-10 group-hover:opacity-0 transition" />
+      )}
+    </div>
+  )
+}
 
 interface Props {
   storages: StorageItem[]
@@ -91,8 +240,56 @@ export function DashboardView({
   const [data, setData] = useState<DashboardPayload | null>(null)
   const [loading, setLoading] = useState(true)
   const [hoveredSlice, setHoveredSlice] = useState<string | null>(null)
+  const [rotation, setRotation] = useState<FeaturedRotationState>(() => initFeaturedRotation([]))
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => {
+    try {
+      return (
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      )
+    } catch {
+      return false
+    }
+  })
+  const [rotationPaused, setRotationPaused] = useState<boolean>(() => reducedMotion)
+  const [featuredHovered, setFeaturedHovered] = useState(false)
   const hasDataRef = useRef(false)
   const inFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  const rotationRef = useRef(rotation)
+  rotationRef.current = rotation
+  const rotationPausedRef = useRef(rotationPaused)
+  rotationPausedRef.current = rotationPaused
+  const featuredHoveredRef = useRef(featuredHovered)
+  featuredHoveredRef.current = featuredHovered
+  const swapGenRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      swapGenRef.current += 1
+    }
+  }, [])
+
+  // Subscribe to runtime prefers-reduced-motion changes
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const onChange = (ev: MediaQueryListEvent) => {
+      setReducedMotion(ev.matches)
+      if (ev.matches) {
+        swapGenRef.current += 1
+        setRotationPaused(true)
+      }
+    }
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }
+    return undefined
+  }, [])
 
   async function loadDashboard(silent = false) {
     if (inFlightRef.current) return
@@ -180,7 +377,192 @@ export function DashboardView({
   const maxCameraCount = Math.max(1, ...(data?.top_cameras.map((c) => c.count) ?? [1]))
   const topLenses = data?.top_lenses ?? []
   const maxLensCount = Math.max(1, ...(topLenses.map((l) => l.count) ?? [1]))
-  const featuredIds = (data?.featured ?? []).map((f) => f.id)
+  const featuredPool = data?.featured ?? []
+  const featuredPoolIds = useMemo(() => featuredPool.map((f) => f.id), [featuredPool])
+  const featuredById = useMemo(() => {
+    const map = new Map<number, MediaItem>()
+    for (const item of featuredPool) map.set(item.id, item)
+    return map
+  }, [featuredPool])
+  const featuredPoolIdsRef = useRef<number[]>(featuredPoolIds)
+  featuredPoolIdsRef.current = featuredPoolIds
+  const featuredByIdRef = useRef<Map<number, MediaItem>>(featuredById)
+  featuredByIdRef.current = featuredById
+  const canRotateFeatured = featuredPool.length > FEATURED_SLOT_COUNT
+
+  // Reconcile displayed best-shot slots when dashboard refreshes without jarring resets
+  useEffect(() => {
+    setRotation((prev) => {
+      const next = reconcileFeaturedRotation(prev, featuredPoolIds)
+      if (
+        next.slotIds.length === prev.slotIds.length &&
+        next.slotIds.every((id, i) => id === prev.slotIds[i])
+      ) {
+        return prev
+      }
+      swapGenRef.current += 1
+      rotationRef.current = next
+      return next
+    })
+  }, [featuredPoolIds])
+
+  // Calm Apple Photos-style staggered crossfade rotation across the best-shot pool.
+  // Reads pool/lookup via refs so 4s indexing refreshes never reset the 5.5s timer.
+  useEffect(() => {
+    if (!canRotateFeatured || rotationPaused) return
+    let preloadTimer: number | null = null
+    let preloadImg: HTMLImageElement | null = null
+
+    const clearPreload = () => {
+      if (preloadTimer != null) {
+        window.clearTimeout(preloadTimer)
+        preloadTimer = null
+      }
+      if (preloadImg) {
+        preloadImg.onload = null
+        preloadImg.onerror = null
+        preloadImg = null
+      }
+    }
+
+    const tick = () => {
+      if (
+        !mountedRef.current ||
+        rotationPausedRef.current ||
+        featuredHoveredRef.current ||
+        (typeof document !== 'undefined' && document.visibilityState !== 'visible')
+      ) {
+        return
+      }
+      const poolIds = featuredPoolIdsRef.current
+      const byId = featuredByIdRef.current
+      const plan = planNextSingleRotation(rotationRef.current, poolIds)
+      if (!plan) return
+      const nextItem = byId.get(plan.nextMediaId)
+      if (!nextItem) return
+
+      clearPreload()
+      const gen = ++swapGenRef.current
+      let settled = false
+      const commit = () => {
+        if (settled) return
+        settled = true
+        clearPreload()
+        if (
+          !mountedRef.current ||
+          swapGenRef.current !== gen ||
+          rotationPausedRef.current ||
+          featuredHoveredRef.current ||
+          (typeof document !== 'undefined' && document.visibilityState !== 'visible') ||
+          !featuredByIdRef.current.has(plan.nextMediaId)
+        ) {
+          return
+        }
+        rotationRef.current = plan.nextState
+        setRotation(plan.nextState)
+      }
+
+      const skipCandidate = () => {
+        if (settled) return
+        settled = true
+        clearPreload()
+        if (!mountedRef.current || swapGenRef.current !== gen) return
+        const cur = rotationRef.current
+        const advanced: FeaturedRotationState = {
+          ...cur,
+          poolCursor: plan.nextState.poolCursor,
+        }
+        rotationRef.current = advanced
+        setRotation(advanced)
+      }
+
+      const primarySrc = getFeaturedTileSrc(nextItem, plan.slotIndex === 0)
+      const fallbackSrc = nextItem.thumb_url
+      let triedFallback = primarySrc === fallbackSrc
+
+      const attemptLoad = (src: string) => {
+        if (typeof Image === 'undefined') {
+          commit()
+          return
+        }
+        clearPreload()
+        const img = new Image()
+        preloadImg = img
+        img.onload = () => {
+          if (img.naturalWidth > 0) {
+            commit()
+          } else if (!triedFallback) {
+            triedFallback = true
+            attemptLoad(fallbackSrc)
+          } else {
+            skipCandidate()
+          }
+        }
+        img.onerror = () => {
+          if (!triedFallback) {
+            triedFallback = true
+            attemptLoad(fallbackSrc)
+          } else {
+            skipCandidate()
+          }
+        }
+        img.src = src
+        if (img.complete && img.naturalWidth > 0) {
+          commit()
+          return
+        }
+        preloadTimer = window.setTimeout(skipCandidate, FEATURED_PRELOAD_TIMEOUT_MS)
+      }
+
+      attemptLoad(primarySrc)
+    }
+
+    const intervalId = window.setInterval(tick, FEATURED_ROTATE_INTERVAL_MS)
+    return () => {
+      window.clearInterval(intervalId)
+      clearPreload()
+    }
+  }, [canRotateFeatured, rotationPaused])
+
+  const visibleFeaturedItems = useMemo(() => {
+    const list: MediaItem[] = []
+    for (const id of rotation.slotIds) {
+      const item = featuredById.get(id)
+      if (item) list.push(item)
+    }
+    if (list.length === 0 && featuredPool.length > 0) {
+      return featuredPool.slice(0, FEATURED_SLOT_COUNT)
+    }
+    return list
+  }, [rotation.slotIds, featuredById, featuredPool])
+
+  const featuredDetailIds = useMemo(() => {
+    const seen = new Set<number>()
+    const ordered: number[] = []
+    for (const item of visibleFeaturedItems) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id)
+        ordered.push(item.id)
+      }
+    }
+    for (const item of featuredPool) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id)
+        ordered.push(item.id)
+      }
+    }
+    return ordered
+  }, [visibleFeaturedItems, featuredPool])
+
+  function handleNextFeaturedBatch() {
+    if (!canRotateFeatured) return
+    swapGenRef.current += 1
+    setRotation((prev) => {
+      const next = advanceFeaturedBatch(prev, featuredPoolIds)
+      rotationRef.current = next
+      return next
+    })
+  }
 
   const formatPlaceLabel = (country: string, admin1?: string | null, admin2?: string | null) => {
     const parts = [country, admin1, admin2].filter((v): v is string => Boolean(v && v.trim()))
@@ -245,90 +627,81 @@ export function DashboardView({
         </section>
       )}
 
-      {/* Featured Photos First (Apple Photos Magazine Strip) */}
-      {data && data.featured.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-[13px] font-semibold text-[#F5F5F7]">대표 사진</h2>
-            <button
-              onClick={() => onNavigateTab('timeline')}
-              className="text-xs text-[#0A84FF] hover:underline inline-flex items-center gap-0.5"
-            >
-              모두 보기
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
+      {/* Featured Photos First (Apple Photos Magazine Strip with Best-Shot Rotation) */}
+      {visibleFeaturedItems.length > 0 && (
+        <section
+          className="space-y-3"
+          onMouseEnter={() => setFeaturedHovered(true)}
+          onMouseLeave={() => setFeaturedHovered(false)}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="text-[13px] font-semibold text-[#F5F5F7]">대표 사진</h2>
+              {canRotateFeatured && (
+                <span className="text-[11px] text-[#636366] tabular-nums">
+                  베스트샷 {featuredPool.length}장{' '}
+                  {rotationPaused ? '고정됨' : featuredHovered ? '일시정지' : '순환 중'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {canRotateFeatured && (
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      swapGenRef.current += 1
+                      setRotationPaused((p) => !p)
+                    }}
+                    aria-label={rotationPaused ? '자동 전환 재생' : '자동 전환 일시정지'}
+                    title={rotationPaused ? '베스트샷 자동 전환 재생' : '베스트샷 자동 전환 일시정지'}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-[#AEAEB2] hover:text-white transition"
+                  >
+                    {rotationPaused ? (
+                      <>
+                        <Play className="w-3 h-3" /> 재생
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="w-3 h-3" /> 일시정지
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleNextFeaturedBatch}
+                    aria-label="다른 베스트샷 보기"
+                    title="다음 베스트샷 9장으로 바로 전환"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-[#AEAEB2] hover:text-white transition"
+                  >
+                    <Shuffle className="w-3 h-3" /> 다른 베스트샷
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigateTab('timeline')}
+                className="text-xs text-[#0A84FF] hover:underline inline-flex items-center gap-0.5"
+              >
+                모두 보기
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 auto-rows-[156px] gap-1.5">
-            {data.featured.map((item, idx) => {
-              const isHero = idx === 0 && data.featured.length >= 3
+            {visibleFeaturedItems.map((item, idx) => {
+              const isHero = idx === 0 && visibleFeaturedItems.length >= 3
               return (
-                <div
-                  key={item.id}
-                  onClick={() => onOpenDetail(item.id, featuredIds)}
-                  className={`group relative overflow-hidden rounded-[6px] bg-[#1C1C20] cursor-pointer ${
-                    isHero ? 'col-span-2 row-span-2' : 'col-span-1 row-span-1'
-                  }`}
-                >
-                  <img
-                    src={isHero && item.is_online ? item.preview_url : item.thumb_url}
-                    alt={item.filename}
-                    loading="lazy"
-                    className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-500 ease-out"
-                  />
-
-                  {/* Subtle top-right glass badge */}
-                  <div className="absolute top-2 right-2 flex items-center gap-1">
-                    {item.media_type === 'video' && (
-                      <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95 inline-flex items-center gap-1">
-                        <Film className="w-2.5 h-2.5" />
-                        {formatDuration(item.duration_sec)}
-                      </span>
-                    )}
-                    {item.pair_group_id && (
-                      <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/90">
-                        RAW+JPG
-                      </span>
-                    )}
-                    {item.media_type === 'raw' && !item.pair_group_id && (
-                      <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/90">
-                        {item.ext.replace('.', '').toUpperCase()}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Quiet hover overlay */}
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent p-2.5 pt-8 opacity-0 group-hover:opacity-100 transition duration-200 flex items-end justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-white truncate">
-                        {item.place_admin2 || item.place_admin1 || item.filename}
-                      </div>
-                      <div className="text-[10px] text-white/70 mt-0.5 tabular-nums">
-                        {item.captured_at ? item.captured_at.slice(0, 10) : ''}
-                      </div>
-                    </div>
-                    {isLocalClient && item.is_online && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          api
-                            .revealInFinder({ media_id: item.id, mode: 'reveal' })
-                            .then(() => onNotify('Finder에서 파일을 열었습니다.'))
-                            .catch((err) => onNotify(err.message))
-                        }}
-                        className="p-1.5 rounded-md bg-black/60 hover:bg-black/85 text-white transition shrink-0"
-                        title="Finder에서 보기"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Minimal persistent favorite heart */}
-                  {item.favorite === 1 && (
-                    <Heart className="w-3.5 h-3.5 fill-white text-white drop-shadow absolute bottom-2 left-2 group-hover:opacity-0 transition" />
-                  )}
-                </div>
+                <FeaturedTile
+                  key={idx}
+                  item={item}
+                  isHero={isHero}
+                  isLocalClient={isLocalClient}
+                  reducedMotion={reducedMotion}
+                  onOpen={() => onOpenDetail(item.id, featuredDetailIds)}
+                  onNotify={onNotify}
+                />
               )
             })}
           </div>

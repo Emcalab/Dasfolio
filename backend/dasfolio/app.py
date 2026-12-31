@@ -2941,7 +2941,7 @@ def create_app(
                     dict(r)
                     for r in select_dashboard_featured_rows(
                         conn,
-                        limit=9,
+                        limit=36,
                         visible_where=(
                             "m.is_missing = 0 AND m.hidden = 0 AND m.index_stage = 'geocoded' "
                             "AND m.index_error IS NULL AND m.thumb_rel_path IS NOT NULL"
