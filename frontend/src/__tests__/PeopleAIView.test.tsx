@@ -202,7 +202,7 @@ it('toggles group (multi-person) mode on a registered person card', async () => 
       onNotify={vi.fn()}
     />,
   )
-  const groupBtn = await screen.findByRole('button', { name: '그룹' })
+  const groupBtn = await screen.findByRole('button', { name: '1인' })
   expect(groupBtn).toHaveAttribute('aria-pressed', 'false')
   fireEvent.click(groupBtn)
   await waitFor(() => expect(update).toHaveBeenCalledWith(32, { is_group: true }))
@@ -561,5 +561,127 @@ it('handles bulk group-mode partial failure with refresh and re-surfaces dismiss
   fireEvent.change(input, { target: { value: 'CPILS' } })
   fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
   expect(await screen.findByRole('region', { name: '그룹 모드 전환 추천' })).toHaveTextContent('CPILS')
+  vi.restoreAllMocks()
+})
+
+it('opens PersonPrototypesModal from outlier badge and lets user move or remove a misassigned face', async () => {
+  window.sessionStorage.clear()
+  vi.spyOn(api, 'listPeople').mockResolvedValue({
+    people: [
+      {
+        id: 1,
+        name: '울어무이',
+        is_group: false,
+        outlier_prototype_count: 1,
+        cover_face_id: 10,
+        crop_url: '/c10',
+        photo_count: 1200,
+        review_count: 5,
+        prototype_count: 3,
+      },
+      {
+        id: 2,
+        name: '울아부지',
+        is_group: false,
+        outlier_prototype_count: 0,
+        cover_face_id: 20,
+        crop_url: '/c20',
+        photo_count: 1000,
+        review_count: 0,
+        prototype_count: 2,
+      },
+    ],
+  })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({ proposals: [] })
+  const protoSpy = vi.spyOn(api, 'getPersonPrototypes').mockResolvedValue({
+    person: { id: 1, name: '울어무이', is_group: false, cover_face_id: 10 },
+    total: 2,
+    outlier_count: 1,
+    prototypes: [
+      {
+        face_id: 4081,
+        media_id: 999,
+        crop_url: '/api/ai/faces/4081/crop',
+        filename: 'IMG_8914.CR3',
+        capture_year: 2025,
+        captured_at: '2025-05-01T10:00:00Z',
+        is_cover: false,
+        sim_to_centroid: 0.067,
+        nearest_sim: 0.19,
+        is_outlier: true,
+        suggested_person_id: 2,
+        suggested_person_name: '울아부지',
+        suggested_person_sim: 0.417,
+      },
+      {
+        face_id: 10,
+        media_id: 100,
+        crop_url: '/api/ai/faces/10/crop',
+        filename: 'MOM_01.JPG',
+        capture_year: 2024,
+        captured_at: '2024-03-01T10:00:00Z',
+        is_cover: true,
+        sim_to_centroid: 0.82,
+        nearest_sim: 0.79,
+        is_outlier: false,
+        suggested_person_id: null,
+        suggested_person_name: null,
+        suggested_person_sim: null,
+      },
+    ],
+  })
+  const labelSpy = vi.spyOn(api, 'labelFace').mockResolvedValue({ ok: true, person_id: 2, reid: null })
+  const reviewSpy = vi.spyOn(api, 'reviewFace').mockResolvedValue({ ok: true, processed: 1 })
+  const notify = vi.fn()
+
+  render(
+    <PeopleAIView
+      aiStatus={{ state: 'idle' } as AIWorkerStatus}
+      aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+      storages={[]}
+      onRefreshAI={vi.fn()}
+      onOpenInstallProgress={vi.fn()}
+      onJumpToPerson={vi.fn()}
+      onOpenPhoto={vi.fn()}
+      onNotify={notify}
+    />,
+  )
+
+  // Card shows clear outlier badge and 1인 mode button
+  const outlierBadge = await screen.findByRole('button', { name: /의심 1건/ })
+  fireEvent.click(outlierBadge)
+
+  const dialog = await screen.findByRole('dialog', { name: '대표 얼굴 점검' })
+  expect(protoSpy).toHaveBeenCalledWith(1)
+  expect(dialog).toHaveTextContent('IMG_8914.CR3')
+  expect(dialog).toHaveTextContent('다른 인물 의심')
+
+  // 1-click move to suggested person '울아부지' passes expected_person_id for concurrency safety
+  fireEvent.click(screen.getByRole('button', { name: /'울아부지'\(으\)로 바로 이동/ }))
+  await waitFor(() =>
+    expect(labelSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        face_id: 4081,
+        person_id: 2,
+        expected_person_id: 1,
+        add_as_prototype: true,
+        background_reid: true,
+      }),
+    ),
+  )
+
+  // Escape does NOT close PersonPrototypesModal while DetailModal is mounted on top
+  const fakeDetail = document.createElement('div')
+  fakeDetail.setAttribute('data-detail-modal-open', 'true')
+  document.body.appendChild(fakeDetail)
+  fireEvent.keyDown(window, { key: 'Escape' })
+  expect(screen.getByRole('dialog', { name: '대표 얼굴 점검' })).toBeInTheDocument()
+  document.body.removeChild(fakeDetail)
+
+  // Remove prototype ('해제') calls reviewFace with reject and expand_duplicates=false
+  const removeButtons = screen.getAllByRole('button', { name: '해제' })
+  fireEvent.click(removeButtons[1])
+  await waitFor(() => expect(reviewSpy).toHaveBeenCalledWith(10, 'reject', 1, false))
   vi.restoreAllMocks()
 })

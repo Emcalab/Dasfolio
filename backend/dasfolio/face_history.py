@@ -114,11 +114,28 @@ def snapshot_faces_before(conn: sqlite3.Connection, face_ids: list[int]) -> list
         ).fetchall()
     }
     proto_map: dict[int, list[int]] = {}
+    proto_rows_map: dict[int, list[dict[str, Any]]] = {}
     for r in conn.execute(
-        f"SELECT face_id, person_id FROM face_prototypes WHERE face_id IN ({ph})",
+        f"SELECT face_id, person_id, is_primary, added_by, created_at FROM face_prototypes WHERE face_id IN ({ph})",
         ordered_ids,
     ).fetchall():
-        proto_map.setdefault(int(r["face_id"]), []).append(int(r["person_id"]))
+        fid = int(r["face_id"])
+        proto_map.setdefault(fid, []).append(int(r["person_id"]))
+        proto_rows_map.setdefault(fid, []).append(
+            {
+                "person_id": int(r["person_id"]),
+                "is_primary": int(r["is_primary"] or 0),
+                "added_by": str(r["added_by"] or "user"),
+                "created_at": str(r["created_at"] or ""),
+            }
+        )
+
+    cover_map: dict[int, list[int]] = {}
+    for r in conn.execute(
+        f"SELECT id, cover_face_id FROM people WHERE cover_face_id IN ({ph})",
+        ordered_ids,
+    ).fetchall():
+        cover_map.setdefault(int(r["cover_face_id"]), []).append(int(r["id"]))
 
     snaps: list[dict[str, Any]] = []
     for fid in ordered_ids:
@@ -134,6 +151,8 @@ def snapshot_faces_before(conn: sqlite3.Connection, face_ids: list[int]) -> list
                 "match_score": float(fr["match_score"]) if fr["match_score"] is not None else None,
                 "margin_score": float(fr["margin_score"]) if fr["margin_score"] is not None else None,
                 "prototype_person_ids": proto_map.get(fid, []),
+                "prototype_rows": proto_rows_map.get(fid, []),
+                "cover_person_ids": cover_map.get(fid, []),
             }
         )
     return snaps
@@ -236,15 +255,16 @@ def list_face_history(
 
 def _repair_person_cover(conn: sqlite3.Connection, person_id: int) -> None:
     row = conn.execute("SELECT id, cover_face_id FROM people WHERE id = ?", (person_id,)).fetchone()
-    if not row or row["cover_face_id"] is None:
+    if not row:
         return
-    cfid = int(row["cover_face_id"])
-    still_belongs = conn.execute(
-        "SELECT 1 FROM face_detections WHERE id = ? AND person_id = ?",
-        (cfid, person_id),
-    ).fetchone()
-    if still_belongs:
-        return
+    if row["cover_face_id"] is not None:
+        cfid = int(row["cover_face_id"])
+        still_belongs = conn.execute(
+            "SELECT 1 FROM face_detections WHERE id = ? AND person_id = ?",
+            (cfid, person_id),
+        ).fetchone()
+        if still_belongs:
+            return
     replacement = conn.execute(
         """
         SELECT face_id FROM face_prototypes WHERE person_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1
@@ -261,6 +281,8 @@ def _repair_person_cover(conn: sqlite3.Connection, person_id: int) -> None:
             (person_id,),
         ).fetchone()
     new_cover = int(replacement["face_id"]) if replacement else None
+    if new_cover == row["cover_face_id"]:
+        return
     conn.execute(
         "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
         (new_cover, utcnow_iso(), person_id),
@@ -354,17 +376,47 @@ def undo_face_action(
                 (prev_pid, restored_state, restored_score, restored_margin, fid),
             )
             conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (fid,))
-            for proto_pid in snap.get("prototype_person_ids") or []:
-                ppid = int(proto_pid)
-                if conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (ppid,)).fetchone():
+            proto_rows = snap.get("prototype_rows")
+            if isinstance(proto_rows, list) and proto_rows:
+                for pr in proto_rows:
+                    ppid = int(pr["person_id"])
+                    if conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (ppid,)).fetchone():
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ppid,
+                                fid,
+                                int(pr.get("is_primary", 1)),
+                                str(pr.get("added_by") or "user"),
+                                str(pr.get("created_at") or now),
+                            ),
+                        )
+                        affected_pids.add(ppid)
+            else:
+                for proto_pid in snap.get("prototype_person_ids") or []:
+                    ppid = int(proto_pid)
+                    if conn.execute("SELECT 1 FROM people WHERE id = ? AND hidden = 0", (ppid,)).fetchone():
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
+                            VALUES (?, ?, 1, 'user', ?)
+                            """,
+                            (ppid, fid, now),
+                        )
+                        affected_pids.add(ppid)
+            for cover_pid in snap.get("cover_person_ids") or []:
+                cpid = int(cover_pid)
+                if prev_pid == cpid and conn.execute(
+                    "SELECT 1 FROM people WHERE id = ? AND hidden = 0", (cpid,)
+                ).fetchone():
                     conn.execute(
-                        """
-                        INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
-                        VALUES (?, ?, 1, 'user', ?)
-                        """,
-                        (ppid, fid, now),
+                        "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
+                        (fid, now, cpid),
                     )
-                    affected_pids.add(ppid)
+                affected_pids.add(cpid)
             if prev_pid is not None:
                 affected_pids.add(prev_pid)
             restored_faces += 1

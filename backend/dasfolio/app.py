@@ -428,6 +428,7 @@ class FaceLabelReq(BaseModel):
     face_id: int
     name: str | None = None
     person_id: int | None = None
+    expected_person_id: int | None = None
     add_as_prototype: bool = True
     run_reid_now: bool = True
 
@@ -435,6 +436,7 @@ class FaceLabelReq(BaseModel):
 class FaceReviewReq(BaseModel):
     background_reid: bool = False
     expected_person_id: int | None = None
+    expand_duplicates: bool = True
     action: Literal["confirm", "confirm_as_prototype", "reject", "ignore"]
 
 
@@ -4133,16 +4135,21 @@ def create_app(
 
     @app.post("/api/ai/faces/label", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def label_face(req: FaceLabelReq) -> dict[str, Any]:
-        from .face_history import record_face_action, snapshot_faces_before
+        from .face_history import _repair_person_cover, record_face_action, snapshot_faces_before
 
         now = utcnow_iso()
         db = state.db
         with db.write() as conn:
             f = conn.execute(
-                "SELECT id, media_id FROM face_detections WHERE id = ?", (req.face_id,)
+                "SELECT id, media_id, person_id FROM face_detections WHERE id = ?", (req.face_id,)
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="얼굴을 찾을 수 없습니다.")
+            if req.expected_person_id is not None and f["person_id"] != req.expected_person_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="대상 얼굴의 인물이 이미 변경되었습니다. 새로고침 후 다시 시도해 주세요.",
+                )
 
             before_faces = snapshot_faces_before(conn, [req.face_id])
             created_person_id: int | None = None
@@ -4188,6 +4195,24 @@ def create_app(
                 """,
                 (pid, req.face_id),
             )
+            # Remove stale prototype links on any previous person and repair covers for every affected owner.
+            affected_prev_pids: set[int] = set()
+            if f["person_id"] is not None and int(f["person_id"]) != pid:
+                affected_prev_pids.add(int(f["person_id"]))
+            for r in conn.execute(
+                "SELECT DISTINCT person_id FROM face_prototypes WHERE face_id = ? AND person_id != ?",
+                (req.face_id, pid),
+            ).fetchall():
+                affected_prev_pids.add(int(r["person_id"]))
+            for r in conn.execute(
+                "SELECT id FROM people WHERE cover_face_id = ? AND id != ?",
+                (req.face_id, pid),
+            ).fetchall():
+                affected_prev_pids.add(int(r["id"]))
+            conn.execute(
+                "DELETE FROM face_prototypes WHERE face_id = ? AND person_id != ?",
+                (req.face_id, pid),
+            )
             if req.add_as_prototype:
                 conn.execute(
                     """
@@ -4196,6 +4221,8 @@ def create_app(
                     """,
                     (pid, req.face_id, now),
                 )
+            for prev_pid in affected_prev_pids:
+                _repair_person_cover(conn, prev_pid)
             _sync_person_tags_for_media(conn, int(f["media_id"]))
             record_face_action(
                 conn,
@@ -4287,11 +4314,12 @@ def create_app(
                         seen_ids.add(dfid)
                         target_ids.append(dfid)
 
-        from .face_history import record_face_action, snapshot_faces_before
+        from .face_history import _repair_person_cover, record_face_action, snapshot_faces_before
 
         before_map = {s["id"]: s for s in snapshot_faces_before(conn, target_ids)}
         mutated_snaps: list[dict[str, Any]] = []
         affected_mids: set[int] = set()
+        cover_repair_pids: set[int] = set()
         processed = 0
         for fid in target_ids:
             f = conn.execute(
@@ -4318,6 +4346,10 @@ def create_app(
                         (pid, fid, now),
                     )
             elif action == "reject":
+                if pid is not None:
+                    cover_repair_pids.add(int(pid))
+                for cr in conn.execute("SELECT id FROM people WHERE cover_face_id = ?", (fid,)).fetchall():
+                    cover_repair_pids.add(int(cr["id"]))
                 conn.execute(
                     """
                     UPDATE face_detections
@@ -4328,6 +4360,10 @@ def create_app(
                 )
                 conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (fid,))
             elif action == "ignore":
+                if pid is not None:
+                    cover_repair_pids.add(int(pid))
+                for cr in conn.execute("SELECT id FROM people WHERE cover_face_id = ?", (fid,)).fetchall():
+                    cover_repair_pids.add(int(cr["id"]))
                 conn.execute(
                     """
                     UPDATE face_detections
@@ -4343,6 +4379,8 @@ def create_app(
             affected_mids.add(mid)
             processed += 1
 
+        for cpid in cover_repair_pids:
+            _repair_person_cover(conn, cpid)
         for mid in affected_mids:
             _sync_person_tags_for_media(conn, mid)
 
@@ -4427,15 +4465,25 @@ def create_app(
     @app.post("/api/ai/faces/review/batch", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def review_faces_batch(req: FaceBatchReviewReq) -> dict[str, Any]:
         db = state.db
+        had_removed_protos = False
         with db.write() as conn:
             if req.action == "ignore":
                 from .person_edit import check_pending_batch
                 check_pending_batch(conn, req.face_ids, req.expected_people)
+            if req.action in ("reject", "ignore") and req.face_ids:
+                ph = ",".join("?" for _ in req.face_ids)
+                had_removed_protos = bool(
+                    conn.execute(
+                        f"SELECT 1 FROM face_prototypes WHERE face_id IN ({ph}) LIMIT 1",
+                        [int(fid) for fid in req.face_ids],
+                    ).fetchone()
+                )
             processed = _apply_face_review_in_conn(conn, req.face_ids, req.action, expand_duplicates=True)
         reid_stats = None
-        if req.background_reid and req.action == "confirm_as_prototype" and processed > 0:
+        should_reid = (req.action == "confirm_as_prototype" or had_removed_protos) and processed > 0
+        if req.background_reid and should_reid:
             state.ai_worker.queue_reid(db)
-        elif req.action == "confirm_as_prototype" and processed > 0:
+        elif should_reid:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
@@ -4461,11 +4509,19 @@ def create_app(
                 raise HTTPException(409, detail="후보 인물이 바뀌었습니다. 다시 확인해 주세요.")
             if req.action in ("confirm", "confirm_as_prototype") and f["person_id"] is None:
                 raise HTTPException(status_code=400, detail="연결된 후보 인물이 없습니다.")
-            processed = _apply_face_review_in_conn(conn, [face_id], req.action, expand_duplicates=True)
+            had_removed_proto = False
+            if req.action in ("reject", "ignore"):
+                had_removed_proto = bool(
+                    conn.execute("SELECT 1 FROM face_prototypes WHERE face_id = ? LIMIT 1", (face_id,)).fetchone()
+                )
+            processed = _apply_face_review_in_conn(
+                conn, [face_id], req.action, expand_duplicates=req.expand_duplicates
+            )
 
-        if req.background_reid and req.action == "confirm_as_prototype":
+        should_reid = req.action == "confirm_as_prototype" or had_removed_proto
+        if req.background_reid and should_reid:
             state.ai_worker.queue_reid(db)
-        elif req.action == "confirm_as_prototype":
+        elif should_reid:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
@@ -4535,11 +4591,22 @@ def create_app(
                 "is_group": bool(r.get("is_group", 0)),
                 "suggest_group_mode": bool(r.get("suggest_group_mode", False)),
                 "suggest_group_reason": r.get("suggest_group_reason"),
+                "outlier_prototype_count": int(r.get("outlier_prototype_count") or 0),
                 "crop_url": f"/api/ai/faces/{r['cover_face_id']}/crop" if r["cover_face_id"] else None,
             }
             for r in rows
         ]
         return {"people": people}
+
+    @app.get("/api/ai/people/{person_id}/prototypes", dependencies=[Depends(require_access)])
+    def get_person_prototypes(person_id: int) -> dict[str, Any]:
+        from .ai_face import inspect_person_prototypes
+
+        with state.db.read() as conn:
+            result = inspect_person_prototypes(conn, person_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="인물을 찾을 수 없습니다.")
+        return result
 
     @app.patch("/api/ai/people/{person_id}", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def update_person(person_id: int, req: PersonUpdateReq) -> dict[str, Any]:

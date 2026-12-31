@@ -74,15 +74,17 @@ def people_rows(conn, mobile):
                 """)
     result = [dict(row) for row in rows]
     if not mobile and result:
-        from .ai_face import detect_group_mode_candidates
+        from .ai_face import count_prototype_outliers, detect_group_mode_candidates
 
         non_group_ids = [int(r["id"]) for r in result if not r.get("is_group")]
         suggestions = detect_group_mode_candidates(conn, non_group_ids) if non_group_ids else {}
+        outlier_counts = count_prototype_outliers(conn, non_group_ids) if non_group_ids else {}
         for r in result:
             pid = int(r["id"])
             reason = suggestions.get(pid)
             r["suggest_group_mode"] = reason is not None
             r["suggest_group_reason"] = reason
+            r["outlier_prototype_count"] = int(outlier_counts.get(pid, 0))
     return result
 
 
@@ -180,15 +182,20 @@ class FaceDirectory:
             if not row:
                 return people_rows(conn, mobile)
             items = json.loads(row[0])
-            if not mobile and items and "suggest_group_mode" not in items[0]:
-                from .ai_face import detect_group_mode_candidates
+            if not mobile and items and (
+                "suggest_group_mode" not in items[0] or "outlier_prototype_count" not in items[0]
+            ):
+                from .ai_face import count_prototype_outliers, detect_group_mode_candidates
 
                 non_group_ids = [int(r["id"]) for r in items if not r.get("is_group")]
                 suggestions = detect_group_mode_candidates(conn, non_group_ids) if non_group_ids else {}
+                outlier_counts = count_prototype_outliers(conn, non_group_ids) if non_group_ids else {}
                 for r in items:
-                    reason = suggestions.get(int(r["id"]))
+                    pid = int(r["id"])
+                    reason = suggestions.get(pid)
                     r["suggest_group_mode"] = reason is not None
                     r["suggest_group_reason"] = reason
+                    r["outlier_prototype_count"] = int(outlier_counts.get(pid, 0))
             return items
 
     def proposals(self, limit, mobile=False):
