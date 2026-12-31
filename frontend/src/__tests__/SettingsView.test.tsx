@@ -563,4 +563,145 @@ describe('SettingsView', () => {
 
     vi.restoreAllMocks()
   })
+
+  it('displays per-device mobile backup summary, isolated vault status, and owner scope toggles', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({ backups: [] })
+    vi.spyOn(api, 'listStorages').mockResolvedValue({ storages: [] })
+    vi.spyOn(api, 'getMobileAdminStatus').mockResolvedValue({
+      mobile_enabled: true,
+      mobile_host: '127.0.0.1',
+      mobile_port: 8766,
+      mobile_tailscale_origin: 'https://demo.ts.net',
+      server_id: 'srv-1',
+      catalog_epoch: 1,
+      passphrase_configured: true,
+      passphrase_hint: '힌트',
+      tailscale: {
+        installed: true,
+        connected: true,
+        dns_name: 'demo.ts.net',
+        recommended_origin: 'https://demo.ts.net',
+        serve_command: 'tailscale serve --bg 8766',
+        stop_command: 'tailscale serve reset',
+      },
+      presets: { owner: [], friend_curate: [], friend_readonly: [] },
+      all_scopes: [],
+      active_mobile_reads: 0,
+      custom_roles: [
+        {
+          id: 'role-wife-1',
+          name: '아내',
+          base_preset: 'friend_readonly',
+          allow_backup: true,
+          backup_storage_id: 10,
+          backup_volume_uuid: 'vol-10',
+          backup_volume_rel_path: 'MobileBackup/Wife',
+          backup_target_subdir: 'MobileBackup/Wife',
+          created_at: '2026-12-31T00:00:00Z',
+          updated_at: '2026-12-31T00:00:00Z',
+          device_count: 1,
+        },
+      ],
+      pairings: [],
+      devices: [
+        {
+          id: 'dev-owner',
+          display_name: '내 iPhone',
+          platform: 'ios',
+          app_version: '0.2.2',
+          preset: 'owner',
+          role_id: null,
+          scopes: ['library:read', 'upload:append', 'curate:write'],
+          created_at: '2026-12-29T00:00:00Z',
+          last_seen_at: '2026-12-31T08:00:00Z',
+          revoked_at: null,
+          revoked_reason: null,
+          backup_summary: {
+            mode: 'owner_shared',
+            configured: true,
+            storage_id: 10,
+            storage_name: '모바일 백업',
+            target_subdir: 'MobileBackup/owner_folder',
+            device_uploaded_count: 20,
+            folder_uploaded_count: 868,
+            last_backup_at: '2026-12-31T05:29:35Z',
+            available_base_storages: [
+              {
+                storage_id: 10,
+                storage_name: '모바일 백업',
+                base_rel_path: 'MobileBackup',
+                status: 'online',
+              },
+            ],
+          },
+        },
+        {
+          id: 'dev-wife',
+          display_name: '아내 iPhone',
+          platform: 'ios',
+          app_version: '1.1.0',
+          preset: 'friend_readonly',
+          role_id: 'role-wife-1',
+          role_name: '아내',
+          role_allow_backup: true,
+          role_backup_storage_id: 10,
+          role_backup_subdir: 'MobileBackup/Wife',
+          scopes: ['library:read', 'upload:append'],
+          created_at: '2026-12-31T00:00:00Z',
+          last_seen_at: '2026-12-31T08:10:00Z',
+          revoked_at: null,
+          revoked_reason: null,
+          backup_summary: {
+            mode: 'isolated_role',
+            configured: true,
+            storage_id: 10,
+            storage_name: '모바일 백업',
+            target_subdir: 'MobileBackup/Wife',
+            device_uploaded_count: 12,
+            folder_uploaded_count: 12,
+            last_backup_at: '2026-12-31T07:00:00Z',
+            available_base_storages: [],
+          },
+        },
+      ],
+      events: [],
+    })
+    const updateDevSpy = vi.spyOn(api, 'updateMobileDevice').mockResolvedValue({ ok: true })
+    const onNotify = vi.fn()
+
+    render(
+      <SettingsView
+        settings={MOCK_SETTINGS}
+        storages={[]}
+        onReloadAll={vi.fn()}
+        onOpenInstallProgress={vi.fn()}
+        onNotify={onNotify}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '모바일 연결 · 권한' }))
+
+    expect(await screen.findByText('모바일 백업 / MobileBackup/owner_folder')).toBeInTheDocument()
+    expect(screen.getByText(/이 기기 20건 · 폴더 누적 868건/)).toBeInTheDocument()
+    expect(screen.getByText('[아내] 모바일 백업 / MobileBackup/Wife')).toBeInTheDocument()
+    expect(screen.getByText(/개인 보관함 12건/)).toBeInTheDocument()
+
+    // Toggle metadata:write atomically on connected owner device (without resending preset/scopes)
+    const metaToggle = screen.getByLabelText('내 iPhone 원본 회전 및 메타데이터 수정 허용')
+    expect(metaToggle).not.toBeChecked()
+    fireEvent.click(metaToggle)
+    await waitFor(() =>
+      expect(updateDevSpy).toHaveBeenCalledWith('dev-owner', {
+        toggle_scope: 'metadata:write',
+        toggle_enabled: true,
+      }),
+    )
+    expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('원본 회전 · 촬영일/장소 수정'))
+
+    // Clicking '기준 폴더 설정' jumps back to DAS Library section
+    fireEvent.click(screen.getByRole('button', { name: '기준 폴더 설정' }))
+    expect(await screen.findByText(/DAS 사진 라이브러리/)).toBeInTheDocument()
+
+    vi.restoreAllMocks()
+  })
 })

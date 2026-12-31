@@ -519,6 +519,26 @@ export interface MobilePairingCreated {
   }
 }
 
+export interface MobileDeviceBackupSummary {
+  mode: 'owner_shared' | 'isolated_role' | 'disabled'
+  configured: boolean
+  destination_status?: 'active' | 'offline' | 'base_changed' | 'storage_removed' | 'unconfigured'
+  storage_id: number | null
+  storage_name: string | null
+  target_subdir: string | null
+  device_uploaded_count: number
+  folder_uploaded_count: number
+  last_backup_at: string | null
+  folder_last_backup_at?: string | null
+  stats_unavailable?: boolean
+  available_base_storages: Array<{
+    storage_id: number
+    storage_name: string
+    base_rel_path: string
+    status: string
+  }>
+}
+
 export interface MobileDeviceItem {
   id: string
   display_name: string
@@ -527,11 +547,15 @@ export interface MobileDeviceItem {
   preset: MobilePreset
   role_id?: string | null
   role_name?: string | null
+  role_allow_backup?: boolean
+  role_backup_storage_id?: number | null
+  role_backup_subdir?: string | null
   scopes: string[]
   created_at: string
   last_seen_at: string | null
   revoked_at: string | null
   revoked_reason: string | null
+  backup_summary?: MobileDeviceBackupSummary
 }
 
 export interface MobileCustomRole {

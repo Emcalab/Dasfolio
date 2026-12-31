@@ -1799,6 +1799,10 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
             storagesProp={storages}
             onNotify={onNotify}
             onReloadSettings={onReloadAll}
+            onNavigateSection={(sec) => {
+              setTreeQuery('')
+              selectSection(sec)
+            }}
           />
         </div>
       )}

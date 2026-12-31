@@ -277,6 +277,37 @@ with state.db.write() as conn:
                 cap, y, m, d, lat, lon, gsrc, country, a1, a2, pdisp, fav, now, now,
             ),
         )
+    conn.execute(
+        """
+        INSERT INTO backup_uploads (
+            upload_id, sha256, file_size, catalog_epoch, principal_id, device_id,
+            storage_id, volume_identity, root_identity, target_subdir, original_filename,
+            resource_type, tmp_rel_path, phase, committed_media_id, committed_rel_path,
+            accepted_offset, chunk_size, lease_generation, lease_until, created_at, updated_at
+        ) VALUES (
+            'e2e-upload-1', ?, 1234, 1, 'owner', 'e2e-dev-owner',
+            1, 'e2e-vol', ?, 'MobileBackup/E2E_OwnerFolder', 'sample.jpg',
+            'primary', '.dasfolio_uploads/e2e-upload-1.tmp', 'committed', 1, 'MobileBackup/E2E_OwnerFolder/sample.jpg',
+            1234, 8388608, 1, 9999999999, ?, ?
+        )
+        """,
+        ("0" * 64, str(das), now, now),
+    )
+
+with state.mobile_security._write() as mconn:
+    mconn.execute(
+        """
+        INSERT INTO mobile_devices (
+            id, display_name, platform, app_version, preset, role_id, created_at, last_seen_at
+        ) VALUES ('e2e-dev-owner', 'E2E Owner iPhone', 'ios', '0.2.2', 'owner', NULL, ?, ?)
+        """,
+        (now, now),
+    )
+    for sc in ("library:read", "preview:read", "curate:write", "upload:append"):
+        mconn.execute(
+            "INSERT INTO mobile_device_scopes (device_id, scope) VALUES ('e2e-dev-owner', ?)",
+            (sc,),
+        )
 
 uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 PY

@@ -11,6 +11,7 @@ Every custom backup role (identified by immutable UUID `role_id`) gets:
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -414,6 +415,103 @@ class WorkspaceManager:
     def get_loaded_workspaces(self) -> list[WorkspaceRuntime]:
         with self._lock:
             return [rt for rt in self._runtimes.values() if not rt._closed]
+
+    def peek_workspace_backup_stats(
+        self, role_id: str, device_id: str | None = None
+    ) -> dict[str, Any]:
+        """Read committed backup counts for a personal workspace in one SQLite snapshot without creating DB files."""
+        empty = {
+            "device_uploaded_count": 0,
+            "folder_uploaded_count": 0,
+            "device_last_backup_at": None,
+            "folder_last_backup_at": None,
+            "stats_unavailable": False,
+        }
+        unavailable = {
+            "device_uploaded_count": 0,
+            "folder_uploaded_count": 0,
+            "device_last_backup_at": None,
+            "folder_last_backup_at": None,
+            "stats_unavailable": True,
+        }
+        clean_id = (role_id or "").strip()
+        if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+            return unavailable
+
+        def _query(conn: sqlite3.Connection) -> dict[str, Any]:
+            if device_id:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS folder_cnt,
+                        MAX(updated_at) AS folder_last_at,
+                        COALESCE(SUM(CASE WHEN device_id = ? THEN 1 ELSE 0 END), 0) AS dev_cnt,
+                        MAX(CASE WHEN device_id = ? THEN updated_at ELSE NULL END) AS dev_last_at
+                    FROM backup_uploads
+                    WHERE phase = 'committed'
+                    """,
+                    (device_id, device_id),
+                ).fetchone()
+                folder_cnt = int(row["folder_cnt"]) if row and row["folder_cnt"] is not None else 0
+                dev_cnt = int(row["dev_cnt"]) if row and row["dev_cnt"] is not None else 0
+                return {
+                    "device_uploaded_count": dev_cnt,
+                    "folder_uploaded_count": folder_cnt,
+                    "device_last_backup_at": row["dev_last_at"] if row else None,
+                    "folder_last_backup_at": row["folder_last_at"] if row else None,
+                    "stats_unavailable": False,
+                }
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS folder_cnt, MAX(updated_at) AS folder_last_at
+                FROM backup_uploads
+                WHERE phase = 'committed'
+                """
+            ).fetchone()
+            folder_cnt = int(row["folder_cnt"]) if row and row["folder_cnt"] is not None else 0
+            last_at = row["folder_last_at"] if row else None
+            return {
+                "device_uploaded_count": folder_cnt,
+                "folder_uploaded_count": folder_cnt,
+                "device_last_backup_at": last_at,
+                "folder_last_backup_at": last_at,
+                "stats_unavailable": False,
+            }
+
+        rt: WorkspaceRuntime | None = None
+        with self._lock:
+            cand = self._runtimes.get(clean_id)
+            if cand is not None and not cand._closed:
+                cand.active_leases += 1
+                rt = cand
+        if rt is not None:
+            try:
+                with rt.db.read() as conn:
+                    return _query(conn)
+            except Exception as exc:
+                logger.warning("Failed reading loaded personal workspace %s backup stats: %s", clean_id, exc)
+                return unavailable
+            finally:
+                with self._lock:
+                    rt.active_leases = max(0, rt.active_leases - 1)
+
+        db_path = self._workspaces_root / clean_id / "dasfolio.db"
+        if not db_path.is_file():
+            return empty
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+            conn.row_factory = sqlite3.Row
+            return _query(conn)
+        except Exception as exc:
+            logger.warning("Failed reading on-disk personal workspace %s backup stats: %s", clean_id, exc)
+            return unavailable
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def evict_workspace(self, role_id: str) -> None:
         """Stop and remove a workspace from the pool (e.g. on role delete or target folder change)."""

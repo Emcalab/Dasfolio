@@ -1820,6 +1820,8 @@ class MobileSecurityStore:
         role_id: str | None = None,
     ) -> dict[str, Any]:
         with self._write() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM mobile_devices WHERE id = ? AND revoked_at IS NULL",
                 (device_id,),
@@ -1889,6 +1891,64 @@ class MobileSecurityStore:
             "role_id": next_role_id,
             "role_name": role_row["name"] if role_row else None,
             "scopes": next_scopes,
+        }
+
+    def toggle_owner_optional_scope(
+        self,
+        device_id: str,
+        *,
+        scope: str,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        """Atomically toggle a single optional owner scope without altering preset or custom role.
+
+        Rejects stale requests with PermissionError if the device is no longer a plain owner device.
+        """
+        if scope not in ("original:read", "metadata:write"):
+            raise ValueError(f"토글할 수 없는 권한입니다: {scope}")
+        with self._write() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM mobile_devices WHERE id = ? AND revoked_at IS NULL",
+                (device_id,),
+            ).fetchone()
+            if not row:
+                raise LookupError("활성 기기를 찾을 수 없습니다.")
+            if row["preset"] != "owner" or row["role_id"]:
+                raise PermissionError(
+                    "기기 권한이 이미 변경되어 소유자 확장 권한을 수정할 수 없습니다. 화면을 새로고침해 주세요."
+                )
+            if enabled:
+                conn.execute(
+                    "INSERT OR IGNORE INTO mobile_device_scopes (device_id, scope) VALUES (?, ?)",
+                    (device_id, scope),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM mobile_device_scopes WHERE device_id = ? AND scope = ?",
+                    (device_id, scope),
+                )
+            scopes = sorted(
+                r["scope"]
+                for r in conn.execute(
+                    "SELECT scope FROM mobile_device_scopes WHERE device_id = ?",
+                    (device_id,),
+                ).fetchall()
+            )
+            self._log_event(
+                conn,
+                "device_scopes_updated",
+                device_id=device_id,
+                detail=f"scope={scope}:{'on' if enabled else 'off'}",
+            )
+        return {
+            "ok": True,
+            "device_id": device_id,
+            "preset": row["preset"],
+            "role_id": None,
+            "role_name": None,
+            "scopes": scopes,
         }
 
     def revoke_device(self, device_id: str, reason: str = "owner_revoked") -> bool:

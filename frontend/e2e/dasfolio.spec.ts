@@ -158,9 +158,18 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     await page.getByRole('dialog').getByRole('button', { name: '삭제', exact: true }).click()
     await expect(page.getByText('MobileBackup/E2E 아내 보관함')).not.toBeVisible({ timeout: 10_000 })
 
-    // Clear tree search and switch back to 'DAS 라이브러리'
-    await page.getByRole('button', { name: '검색어 지우기' }).click()
-    await page.getByRole('button', { name: /DAS 라이브러리/ }).click()
+    // TC-6c: Connected mobile device card displays backup folder summary, inline owner scope toggle, and shortcut to DAS Library
+    await expect(page.getByText('E2E Owner iPhone')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText('E2E Test DAS / MobileBackup/E2E_OwnerFolder')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText(/이 기기 1건/)).toBeVisible()
+    const metaToggle = page.getByLabel('E2E Owner iPhone 원본 회전 및 메타데이터 수정 허용')
+    await expect(metaToggle).not.toBeChecked()
+    await metaToggle.click()
+    await expect(metaToggle).toBeChecked({ timeout: 10_000 })
+
+    // Clicking '기준 폴더 설정' inside connected device card jumps back to 'DAS 라이브러리' and clears tree filter
+    await page.getByRole('button', { name: '기준 폴더 설정' }).click()
+    await expect(treeSearch).toHaveValue('')
     await expect(page.getByRole('main').getByText('E2E Test DAS', { exact: true })).toBeVisible({ timeout: 10_000 })
 
     // TC-7: FooterStatusBar Safe Eject pause-only does NOT falsely claim volume ejected

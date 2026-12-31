@@ -344,6 +344,8 @@ class MobileDeviceUpdateReq(BaseModel):
     preset: Literal["owner", "friend_curate", "friend_readonly"] | None = None
     role_id: str | None = None
     scopes: list[str] | None = None
+    toggle_scope: Literal["original:read", "metadata:write"] | None = None
+    toggle_enabled: bool | None = None
 
 
 class MobileCustomRoleCreateReq(BaseModel):
@@ -1087,6 +1089,206 @@ def create_app(
             pass
         return info
 
+    def _subdir_within_base(target_subdir: str | None, base_rel: str | None) -> bool:
+        """Match mobile_backup.resolve_anchored_backup_subdir: base itself or 1 direct child level only."""
+        if not target_subdir or not base_rel:
+            return False
+        t_parts = [p for p in target_subdir.strip().replace("\\", "/").strip("/").split("/") if p]
+        b_parts = [p for p in base_rel.strip().replace("\\", "/").strip("/").split("/") if p]
+        if not t_parts or not b_parts or len(t_parts) < len(b_parts):
+            return False
+        if [p.casefold() for p in t_parts[: len(b_parts)]] != [p.casefold() for p in b_parts]:
+            return False
+        return (len(t_parts) - len(b_parts)) <= 1
+
+    def _enrich_mobile_devices(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        storage_map: dict[int, dict[str, Any]] = {}
+        available_base_storages: list[dict[str, Any]] = []
+        latest_target_by_dev: dict[str, tuple[int, str, str]] = {}
+        dev_folder_counts: dict[tuple[str, int, str], tuple[int, str | None]] = {}
+        folder_counts: dict[tuple[int, str], tuple[int, str | None]] = {}
+
+        with state.db.read() as conn:
+            conn.execute("BEGIN DEFERRED")
+            try:
+                for row in conn.execute(
+                    "SELECT id, name, status, mobile_backup_base_rel_path FROM storages ORDER BY id ASC"
+                ).fetchall():
+                    sid = int(row["id"])
+                    base_rel = (row["mobile_backup_base_rel_path"] or "").strip() or None
+                    st_info = {
+                        "id": sid,
+                        "name": row["name"],
+                        "status": row["status"],
+                        "base_rel_path": base_rel,
+                    }
+                    storage_map[sid] = st_info
+                    if base_rel:
+                        available_base_storages.append(
+                            {
+                                "storage_id": sid,
+                                "storage_name": row["name"],
+                                "base_rel_path": base_rel,
+                                "status": row["status"],
+                            }
+                        )
+
+                # Single grouped scan over committed uploads -> consistent snapshot & O(device x folder) rows
+                for row in conn.execute(
+                    """
+                    SELECT
+                        COALESCE(device_id, '') AS device_id,
+                        storage_id,
+                        target_subdir,
+                        COUNT(*) AS cnt,
+                        MAX(updated_at) AS last_at
+                    FROM backup_uploads
+                    WHERE phase = 'committed'
+                      AND target_subdir IS NOT NULL
+                      AND target_subdir != ''
+                    GROUP BY COALESCE(device_id, ''), storage_id, target_subdir
+                    """
+                ).fetchall():
+                    did = str(row["device_id"])
+                    sid = int(row["storage_id"])
+                    subdir = str(row["target_subdir"])
+                    cnt = int(row["cnt"])
+                    last_at = row["last_at"]
+
+                    prev_fc = folder_counts.get((sid, subdir))
+                    if prev_fc is None:
+                        folder_counts[(sid, subdir)] = (cnt, last_at)
+                    else:
+                        merged_last = max(
+                            (ts for ts in (prev_fc[1], last_at) if ts),
+                            default=None,
+                        )
+                        folder_counts[(sid, subdir)] = (prev_fc[0] + cnt, merged_last)
+
+                    if did:
+                        dev_folder_counts[(did, sid, subdir)] = (cnt, last_at)
+                        prev_latest = latest_target_by_dev.get(did)
+                        cmp_ts = str(last_at or "")
+                        if prev_latest is None or cmp_ts > prev_latest[2]:
+                            latest_target_by_dev[did] = (sid, subdir, cmp_ts)
+            finally:
+                try:
+                    conn.execute("COMMIT")
+                except Exception:
+                    pass
+
+        enriched: list[dict[str, Any]] = []
+        for raw_dev in devices:
+            dev = dict(raw_dev)
+            dev_id = str(dev["id"])
+            role_id = dev.get("role_id")
+            if role_id:
+                if dev.get("role_allow_backup"):
+                    sid = dev.get("role_backup_storage_id")
+                    st = storage_map.get(int(sid)) if sid is not None else None
+                    subdir = (dev.get("role_backup_subdir") or "").strip() or None
+                    ws_stats = state.workspace_manager.peek_workspace_backup_stats(
+                        str(role_id), device_id=dev_id
+                    )
+                    if sid is None or not subdir:
+                        dest_status = "unconfigured"
+                    elif st is None:
+                        dest_status = "storage_removed"
+                    elif st["status"] != "online":
+                        dest_status = "offline"
+                    else:
+                        dest_status = "active"
+                    dev["backup_summary"] = {
+                        "mode": "isolated_role",
+                        "configured": dest_status == "active",
+                        "destination_status": dest_status,
+                        "storage_id": int(sid) if sid is not None else None,
+                        "storage_name": st["name"] if st else None,
+                        "target_subdir": subdir,
+                        "device_uploaded_count": ws_stats["device_uploaded_count"],
+                        "folder_uploaded_count": ws_stats["folder_uploaded_count"],
+                        "last_backup_at": ws_stats["device_last_backup_at"],
+                        "folder_last_backup_at": ws_stats["folder_last_backup_at"],
+                        "stats_unavailable": ws_stats["stats_unavailable"],
+                        "available_base_storages": [],
+                    }
+                else:
+                    dev["backup_summary"] = {
+                        "mode": "disabled",
+                        "configured": False,
+                        "destination_status": "unconfigured",
+                        "storage_id": None,
+                        "storage_name": None,
+                        "target_subdir": None,
+                        "device_uploaded_count": 0,
+                        "folder_uploaded_count": 0,
+                        "last_backup_at": None,
+                        "folder_last_backup_at": None,
+                        "stats_unavailable": False,
+                        "available_base_storages": [],
+                    }
+            elif dev.get("preset") == "owner":
+                latest = latest_target_by_dev.get(dev_id)
+                if latest is not None:
+                    sid, subdir, _ = latest
+                    st = storage_map.get(sid)
+                    dev_cnt, dev_last = dev_folder_counts.get((dev_id, sid, subdir), (0, None))
+                    fld_cnt, fld_last = folder_counts.get((sid, subdir), (dev_cnt, dev_last))
+                    # Note: deleting an owner storage cascades backup_uploads, naturally resetting owner_shared
+                    # to unconfigured; storage_removed applies to isolated_role whose storage_id persists in mobile-security.db.
+                    if st is None or not _subdir_within_base(subdir, st.get("base_rel_path")):
+                        dest_status = "base_changed"
+                    elif st["status"] != "online":
+                        dest_status = "offline"
+                    else:
+                        dest_status = "active"
+                    dev["backup_summary"] = {
+                        "mode": "owner_shared",
+                        "configured": dest_status == "active",
+                        "destination_status": dest_status,
+                        "storage_id": sid,
+                        "storage_name": st["name"] if st else None,
+                        "target_subdir": subdir,
+                        "device_uploaded_count": dev_cnt,
+                        "folder_uploaded_count": max(dev_cnt, fld_cnt),
+                        "last_backup_at": dev_last,
+                        "folder_last_backup_at": fld_last,
+                        "stats_unavailable": False,
+                        "available_base_storages": available_base_storages,
+                    }
+                else:
+                    dev["backup_summary"] = {
+                        "mode": "owner_shared",
+                        "configured": False,
+                        "destination_status": "unconfigured",
+                        "storage_id": None,
+                        "storage_name": None,
+                        "target_subdir": None,
+                        "device_uploaded_count": 0,
+                        "folder_uploaded_count": 0,
+                        "last_backup_at": None,
+                        "folder_last_backup_at": None,
+                        "stats_unavailable": False,
+                        "available_base_storages": available_base_storages,
+                    }
+            else:
+                dev["backup_summary"] = {
+                    "mode": "disabled",
+                    "configured": False,
+                    "destination_status": "unconfigured",
+                    "storage_id": None,
+                    "storage_name": None,
+                    "target_subdir": None,
+                    "device_uploaded_count": 0,
+                    "folder_uploaded_count": 0,
+                    "last_backup_at": None,
+                    "folder_last_backup_at": None,
+                    "stats_unavailable": False,
+                    "available_base_storages": [],
+                }
+            enriched.append(dev)
+        return enriched
+
     @app.get("/api/mobile-admin/status", dependencies=[Depends(require_access)])
     def mobile_admin_status(request: Request) -> dict[str, Any]:
         _require_local_admin(request)
@@ -1105,7 +1307,7 @@ def create_app(
             "all_scopes": list(ALL_SCOPES),
             "custom_roles": state.mobile_security.list_custom_roles(),
             "pairings": state.mobile_security.list_pairings(),
-            "devices": state.mobile_security.list_devices(include_revoked=True),
+            "devices": _enrich_mobile_devices(state.mobile_security.list_devices(include_revoked=True)),
             "events": state.mobile_security.list_security_events(limit=30),
             "active_mobile_reads": state.storage_coord.active_count(),
         }
@@ -1278,6 +1480,24 @@ def create_app(
         device_id: str, req: MobileDeviceUpdateReq, request: Request
     ) -> dict[str, Any]:
         _require_local_admin(request)
+        if req.toggle_scope is not None:
+            if req.toggle_enabled is None:
+                raise HTTPException(status_code=400, detail="toggle_enabled 값을 지정해 주세요.")
+            if req.preset is not None or req.role_id is not None or req.scopes is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="세부 권한 토글 요청은 preset/role_id/scopes와 함께 보낼 수 없습니다.",
+                )
+            try:
+                return state.mobile_security.toggle_owner_optional_scope(
+                    device_id, scope=req.toggle_scope, enabled=req.toggle_enabled
+                )
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             updated = state.mobile_security.update_device_scopes(
                 device_id, preset=req.preset, scopes=req.scopes, role_id=req.role_id
