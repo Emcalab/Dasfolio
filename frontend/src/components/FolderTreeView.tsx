@@ -274,17 +274,17 @@ export function FolderTreeView({
     else setInternalCollapsed(next)
   }
 
-  // Only clear when clearSelectionKey actually increments after mount (never wipe preserved selections on remount)
+  // Only clear internal state when clearSelectionKey increments in uncontrolled mode
+  // (controlled callers already clear `picked` synchronously, avoiding passive-effect races)
   const prevClearKeyRef = useRef(clearSelectionKey)
   useEffect(() => {
     if (clearSelectionKey !== prevClearKeyRef.current) {
       prevClearKeyRef.current = clearSelectionKey
-      if (clearSelectionKey) {
-        setPicked({})
+      if (clearSelectionKey && controlledPicked === undefined) {
+        setInternalPicked({})
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clearSelectionKey])
+  }, [clearSelectionKey, controlledPicked])
 
   const roots = useMemo(() => buildStorageFolderTrees(directories), [directories])
   const fullRoots = useMemo(
