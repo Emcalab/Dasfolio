@@ -154,7 +154,7 @@ describe('App Sidebar Actions', () => {
 
     // Navigate to Settings tab first (reproduces the exact bug where clicking + did nothing!)
     fireEvent.click(screen.getByText('설정'))
-    await waitFor(() => expect(screen.getByText(/엄격한 DAS 읽기 전용 모드/)).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText(/DAS 사진 라이브러리/)).toBeInTheDocument())
 
     // Clicking sidebar `+` button opens AddStorageModal immediately
     fireEvent.click(screen.getByTitle('DAS 경로 추가'))

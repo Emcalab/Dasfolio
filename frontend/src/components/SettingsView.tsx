@@ -1,7 +1,39 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Download, FolderOpen, MapPin, Plus, RefreshCw, RotateCcw, Save, Sparkles, Tag, Trash2, Upload, X } from 'lucide-react'
+import {
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Download,
+  FolderOpen,
+  Globe,
+  HardDrive,
+  Layers,
+  ListFilter,
+  MapPin,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Share2,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  Tag,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react'
 import { api, formatBytes } from '../api'
 import type { FolderTagRule, SettingsPayload, StorageItem } from '../types'
+import {
+  SETTINGS_TREE_GROUPS,
+  filterSettingsTree,
+  findSettingsItem,
+  type SettingsGroupId,
+  type SettingsSectionId,
+} from '../utils/settingsTree'
 import { AIModelManager } from './AIModelManager'
 import { useConfirmDialog } from './ConfirmDialog'
 import { DirPickerModal } from './DirPickerModal'
@@ -63,6 +95,68 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
   const [newRuleKeyword, setNewRuleKeyword] = useState('')
   const [newRuleTagName, setNewRuleTagName] = useState('')
   const [newRuleMatchMode, setNewRuleMatchMode] = useState<'contains' | 'exact'>('contains')
+
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('das')
+  const [visitedSections, setVisitedSections] = useState<Record<string, boolean>>({ das: true })
+  const [treeQuery, setTreeQuery] = useState('')
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<SettingsGroupId, boolean>>({
+    storage: false,
+    organize: false,
+    connect: false,
+    system: false,
+  })
+  const filteredTree = useMemo(() => filterSettingsTree(treeQuery), [treeQuery])
+  const activeMeta = useMemo(() => findSettingsItem(activeSection), [activeSection])
+  const showSection = (id: Exclude<SettingsSectionId, 'all'>) =>
+    activeSection === 'all' || activeSection === id
+  const isSectionMounted = (id: Exclude<SettingsSectionId, 'all'>) =>
+    showSection(id) || Boolean(visitedSections[id])
+
+  function selectSection(next: SettingsSectionId) {
+    setActiveSection(next)
+    if (next === 'all') {
+      setVisitedSections({
+        das: true,
+        paths: true,
+        indexing: true,
+        'auto-tags': true,
+        ai: true,
+        mobile: true,
+        'public-share': true,
+        network: true,
+        diagnostics: true,
+      })
+    } else {
+      setVisitedSections((prev) => (prev[next] ? prev : { ...prev, [next]: true }))
+    }
+  }
+
+  function toggleTreeGroup(groupId: SettingsGroupId) {
+    setCollapsedGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }))
+  }
+
+  function renderSectionIcon(id: Exclude<SettingsSectionId, 'all'>) {
+    switch (id) {
+      case 'das':
+        return <HardDrive className="w-3.5 h-3.5 shrink-0" />
+      case 'paths':
+        return <Layers className="w-3.5 h-3.5 shrink-0" />
+      case 'indexing':
+        return <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+      case 'auto-tags':
+        return <Tag className="w-3.5 h-3.5 shrink-0" />
+      case 'ai':
+        return <Cpu className="w-3.5 h-3.5 shrink-0" />
+      case 'mobile':
+        return <Smartphone className="w-3.5 h-3.5 shrink-0" />
+      case 'public-share':
+        return <Share2 className="w-3.5 h-3.5 shrink-0" />
+      case 'network':
+        return <Globe className="w-3.5 h-3.5 shrink-0" />
+      case 'diagnostics':
+        return <Activity className="w-3.5 h-3.5 shrink-0" />
+    }
+  }
   const [applyingFolderRules, setApplyingFolderRules] = useState(false)
 
   const [backups, setBackups] = useState<
@@ -441,12 +535,14 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
   }
 
   return (
-    <div className="max-w-4xl mx-auto w-full px-7 py-6 pb-28 space-y-6">
-      <header className="flex items-end justify-between gap-4 pb-3 border-b border-white/[0.07]">
+    <div className="max-w-6xl mx-auto w-full px-5 lg:px-7 py-6 pb-28">
+      <header className="flex flex-wrap items-end justify-between gap-4 pb-4 mb-6 border-b border-white/[0.07]">
         <div>
           <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[#F5F5F7]">설정</h1>
           <p className="text-xs text-[#98989D] mt-1">
-            DAS 경로, 3계층 저장 위치, 인덱싱 정책, AI 모델 및 네트워크 설정
+            {activeMeta
+              ? `${activeMeta.label} — ${activeMeta.description}`
+              : 'DAS 경로, 3계층 저장 위치, 인덱싱 정책, AI 모델, 모바일 권한 및 시스템 설정'}
           </p>
         </div>
         <button
@@ -459,7 +555,129 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
         </button>
       </header>
 
+      <div className="flex flex-col lg:flex-row items-start gap-6">
+        {/* Settings Tree Navigation */}
+        <aside
+          aria-label="설정 카테고리 트리"
+          className="w-full lg:w-60 shrink-0 lg:sticky lg:top-6 rounded-xl border border-white/[0.07] bg-[#16161A]/95 p-3 space-y-3"
+        >
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#636366] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={treeQuery}
+              onChange={(e) => setTreeQuery(e.target.value)}
+              placeholder="설정 항목 검색…"
+              aria-label="설정 항목 검색"
+              className="w-full rounded-lg bg-[#111113] border border-white/[0.08] pl-8 pr-7 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]/60"
+            />
+            {treeQuery && (
+              <button
+                type="button"
+                aria-label="검색어 지우기"
+                onClick={() => setTreeQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#636366] hover:text-[#F5F5F7]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => selectSection('all')}
+            aria-current={activeSection === 'all' ? 'page' : undefined}
+            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
+              activeSection === 'all'
+                ? 'bg-[#0A84FF]/18 text-[#64D2FF] border border-[#0A84FF]/35'
+                : 'text-[#AEAEB2] hover:text-[#F5F5F7] hover:bg-white/[0.05] border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <ListFilter className="w-3.5 h-3.5" />
+              전체 한눈에 보기
+            </span>
+            <span className="text-[10px] text-[#636366] tabular-nums">
+              {SETTINGS_TREE_GROUPS.reduce((sum, g) => sum + g.items.length, 0)}
+            </span>
+          </button>
+
+          <nav aria-label="설정 세부 메뉴" className="space-y-2">
+            {filteredTree.length === 0 ? (
+              <div className="px-2.5 py-4 text-center text-[11px] text-[#636366]">
+                일치하는 설정 항목이 없습니다.
+              </div>
+            ) : (
+              filteredTree.map((group) => {
+                const isCollapsed = !treeQuery.trim() && collapsedGroups[group.id]
+                return (
+                  <div key={group.id} className="space-y-1">
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
+                      onClick={() => toggleTreeGroup(group.id)}
+                      className="w-full flex items-center justify-between px-2 py-1 rounded-md text-[11px] font-semibold text-[#8E8E93] hover:text-[#D1D1D6] hover:bg-white/[0.04] transition"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3 h-3 text-[#636366]" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3 text-[#636366]" />
+                        )}
+                        {group.label}
+                      </span>
+                      <span className="text-[10px] text-[#636366] tabular-nums">
+                        {group.items.length}
+                      </span>
+                    </button>
+                    {!isCollapsed && (
+                      <div className="ml-2.5 pl-2.5 border-l border-white/[0.07] space-y-0.5">
+                        {group.items.map((item) => {
+                          const isActive = activeSection === item.id
+                          const showDot =
+                            (item.id === 'ai' && hasFaceThresholdChanges) ||
+                            (item.id === 'das' && storages.length === 0)
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => selectSection(item.id)}
+                              aria-current={isActive ? 'page' : undefined}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition text-left ${
+                                isActive
+                                  ? 'bg-[#0A84FF]/18 text-[#F5F5F7] font-medium border border-[#0A84FF]/35'
+                                  : 'text-[#AEAEB2] hover:text-[#F5F5F7] hover:bg-white/[0.05] border border-transparent'
+                              }`}
+                            >
+                              <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                                <span className={isActive ? 'text-[#64D2FF]' : 'text-[#8E8E93]'}>
+                                  {renderSectionIcon(item.id)}
+                                </span>
+                                <span className="truncate">{item.label}</span>
+                              </span>
+                              {item.id === 'das' ? (
+                                <span className="text-[10px] text-[#8E8E93] tabular-nums shrink-0">
+                                  {storages.length}
+                                </span>
+                              ) : showDot ? (
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#0A84FF] shrink-0" />
+                              ) : null}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </nav>
+        </aside>
+
+        {/* Settings Active Content Pane */}
+        <div className="flex-1 min-w-0 w-full space-y-6">
       {/* 1. DAS Storages */}
+      {showSection('das') && (
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-[#98989D] uppercase tracking-wider">
@@ -737,8 +955,10 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           </div>
         </div>
       </section>
+      )}
 
       {/* 2. Storage Tiers & DB Backup */}
+      {showSection('paths') && (
       <section className="space-y-3">
         <h2 className="text-xs font-semibold text-[#98989D] uppercase tracking-wider">
           3계층 저장 경로 · 백업
@@ -1037,8 +1257,10 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           </div>
         </div>
       </section>
+      )}
 
       {/* 3. Indexing & DAS Policies */}
+      {showSection('indexing') && (
       <section className="space-y-3">
         <h2 className="text-xs font-semibold text-[#98989D] uppercase tracking-wider">
           인덱싱 · 날짜 · GPS 정책
@@ -1162,8 +1384,10 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           </div>
         </div>
       </section>
+      )}
 
       {/* 3.5. Folder-Name Inherited Auto-Tag Rules */}
+      {showSection('auto-tags') && (
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-[#98989D] uppercase tracking-wider">
@@ -1270,8 +1494,10 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           )}
         </div>
       </section>
+      )}
 
       {/* 4. AI Models & Thresholds */}
+      {showSection('ai') && (
       <section className="space-y-3">
         <h2 className="text-xs font-semibold text-[#98989D] uppercase tracking-wider">
           로컬 AI 모델 · 임계값
@@ -1446,8 +1672,10 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           />
         </div>
       </section>
+      )}
 
       {/* 5. Network & macOS App */}
+      {showSection('network') && (
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-[#98989D] uppercase tracking-wider">
@@ -1562,23 +1790,39 @@ export function SettingsView({ settings, storages, onReloadAll, onOpenInstallPro
           </div>
         </div>
       </section>
+      )}
 
-      <MobileConnectSettings
-        isLocalClient={settings.is_local_client}
-        onNotify={onNotify}
-        onReloadSettings={onReloadAll}
-      />
+      {isSectionMounted('mobile') && (
+        <div className={showSection('mobile') ? '' : 'hidden'}>
+          <MobileConnectSettings
+            isLocalClient={settings.is_local_client}
+            storagesProp={storages}
+            onNotify={onNotify}
+            onReloadSettings={onReloadAll}
+          />
+        </div>
+      )}
 
-      <PublicShareSettings
-        isLocalClient={settings.is_local_client}
-        onNotify={onNotify}
-      />
+      {isSectionMounted('public-share') && (
+        <div className={showSection('public-share') ? '' : 'hidden'}>
+          <PublicShareSettings
+            isLocalClient={settings.is_local_client}
+            onNotify={onNotify}
+          />
+        </div>
+      )}
 
-      <SelfDiagnosticSettings
-        isLocalClient={settings.is_local_client}
-        onNotify={onNotify}
-        onAutoHealChanged={() => onReloadAll()}
-      />
+      {isSectionMounted('diagnostics') && (
+        <div className={showSection('diagnostics') ? '' : 'hidden'}>
+          <SelfDiagnosticSettings
+            isLocalClient={settings.is_local_client}
+            onNotify={onNotify}
+            onAutoHealChanged={() => onReloadAll()}
+          />
+        </div>
+      )}
+        </div>
+      </div>
 
       {hasUnsavedRuntimeChanges && (
         <div

@@ -113,8 +113,9 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     await page.getByRole('button', { name: '히트맵', exact: true }).click()
     await expect(page.getByRole('button', { name: '히트맵', exact: true })).toHaveAttribute('aria-pressed', 'true')
 
-    // TC-6: Settings tab -> owner_token guard, Custom Personal Backup Role CRUD + Invite Dropdown Binding
+    // TC-6: Settings tree navigation -> search filter -> Mobile Custom Role quick QR invite & delete
     await page.getByRole('button', { name: '설정', exact: true }).click()
+    await expect(page.getByRole('complementary', { name: '설정 카테고리 트리' })).toBeVisible({ timeout: 10_000 })
     await expect(page.getByRole('main').getByText('E2E Test DAS', { exact: true })).toBeVisible({ timeout: 10_000 })
 
     // Verify backend rejects owner_token enable without password
@@ -123,7 +124,17 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     })
     expect(badAuthRes.status()).toBe(400)
 
-    // TC-6b: Admin Custom Personal Backup Role CRUD + Invite Dropdown Binding E2E
+    // Filter settings tree by keyword '커스텀' and navigate to '모바일 연결 · 권한'
+    const treeSearch = page.getByLabel('설정 항목 검색')
+    await treeSearch.fill('커스텀')
+    await page.getByRole('button', { name: '모바일 연결 · 권한' }).click()
+
+    // Save passphrase so 1-click QR invite works immediately from role card
+    await page.getByPlaceholder('개인 비밀 암호문 (4자 이상)').fill('e2e-passphrase')
+    await page.getByRole('button', { name: '암호문 저장' }).click()
+    await expect(page.getByText('설정 완료').first()).toBeVisible({ timeout: 10_000 })
+
+    // TC-6b: Admin Custom Personal Backup Role CRUD + 1-click QR Invite E2E
     const roleNameInput = page.getByPlaceholder('권한 이름 (예: 엄마, 아내, 동생)')
     await expect(roleNameInput).toBeVisible({ timeout: 10_000 })
     await roleNameInput.fill('E2E 아내 보관함')
@@ -133,9 +144,10 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     await expect(page.getByText('E2E 아내 보관함').first()).toBeVisible({ timeout: 10_000 })
     await expect(page.getByText('MobileBackup/E2E 아내 보관함').first()).toBeVisible()
 
-    // Verify new custom role appears in the invite preset select dropdown
-    const inviteRoleOption = page.locator('select option', { hasText: '[독립 보관함] E2E 아내 보관함' })
-    await expect(inviteRoleOption).toHaveCount(1)
+    // Click 1-click '이 권한으로 QR 초대' button directly on the role card
+    await page.getByRole('button', { name: '이 권한으로 QR 초대' }).click()
+    await expect(page.getByText('발급된 권한: [독립 보관함] E2E 아내 보관함')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByAltText('모바일 초대 QR 코드')).toBeVisible({ timeout: 10_000 })
 
     // Delete custom role cleanly via ConfirmDialog
     const roleCard = page.locator('div', { hasText: 'MobileBackup/E2E 아내 보관함' }).filter({
@@ -145,6 +157,11 @@ test.describe('Dasfolio WebKit (WKWebView-parity) Full Functional E2E QA', () =>
     await expect(page.getByRole('dialog')).toBeVisible()
     await page.getByRole('dialog').getByRole('button', { name: '삭제', exact: true }).click()
     await expect(page.getByText('MobileBackup/E2E 아내 보관함')).not.toBeVisible({ timeout: 10_000 })
+
+    // Clear tree search and switch back to 'DAS 라이브러리'
+    await page.getByRole('button', { name: '검색어 지우기' }).click()
+    await page.getByRole('button', { name: /DAS 라이브러리/ }).click()
+    await expect(page.getByRole('main').getByText('E2E Test DAS', { exact: true })).toBeVisible({ timeout: 10_000 })
 
     // TC-7: FooterStatusBar Safe Eject pause-only does NOT falsely claim volume ejected
     await page.getByTitle('작업 중지 및 외장 DAS 디스크 자동 추출').click()
