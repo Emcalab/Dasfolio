@@ -479,6 +479,264 @@ def detect_group_mode_candidates(
     return reasons
 
 
+def _load_valid_embeddings_by_dim(
+    rows: list[Any],
+    *,
+    blob_key: str = "embedding_blob",
+) -> tuple[dict[int, list[tuple[Any, np.ndarray]]], int | None]:
+    """Group rows with finite, non-zero 1-D embeddings by dimension and return dominant dim."""
+    by_dim: dict[int, list[tuple[Any, np.ndarray]]] = {}
+    for r in rows:
+        blob = r[blob_key]
+        if not blob or len(blob) % 4 != 0:
+            continue
+        try:
+            vec = blob_to_embedding(blob)
+        except Exception:
+            continue
+        if vec.ndim != 1 or vec.size == 0 or not bool(np.all(np.isfinite(vec))):
+            continue
+        norm = float(np.linalg.norm(vec))
+        if not (np.isfinite(norm) and norm > 1e-8):
+            continue
+        by_dim.setdefault(int(vec.size), []).append((r, vec / norm))
+    if not by_dim:
+        return {}, None
+    dominant_dim = max(by_dim.keys(), key=lambda d: len(by_dim[d]))
+    return by_dim, dominant_dim
+
+
+def _score_person_prototypes(
+    valid_entries: list[tuple[Any, np.ndarray]],
+    *,
+    is_group: bool,
+) -> dict[int, tuple[float | None, float | None, bool]]:
+    """Compute unbiased leave-one-out centroid similarity, nearest-neighbor similarity, and outlier flag.
+
+    Shared by count_prototype_outliers() and inspect_person_prototypes() so badge counts and
+    modal inspection always agree 100%.
+    """
+    n = len(valid_entries)
+    if n == 0:
+        return {}
+    if n == 1:
+        fid = int(valid_entries[0][0]["face_id"])
+        return {fid: (None, None, False)}
+
+    mat = np.stack([v for _, v in valid_entries], axis=0)
+    total_sum = np.sum(mat, axis=0)
+    pair = mat @ mat.T
+    np.fill_diagonal(pair, -1.0)
+    nn = pair.max(axis=1)
+
+    scores: dict[int, tuple[float | None, float | None, bool]] = {}
+    for idx, (r, v) in enumerate(valid_entries):
+        fid = int(r["face_id"])
+        n_sim = float(nn[idx])
+        loo_sum = total_sum - v
+        loo_norm = float(np.linalg.norm(loo_sum))
+        if np.isfinite(loo_norm) and loo_norm > 1e-8:
+            c_sim = float(v @ (loo_sum / loo_norm))
+        else:
+            c_sim = 0.0
+        is_out = (not is_group) and n >= 3 and c_sim < 0.30 and n_sim < 0.35
+        scores[fid] = (round(c_sim, 4), round(n_sim, 4), is_out)
+    return scores
+
+
+def count_prototype_outliers(
+    conn: Any,
+    person_ids: list[int] | None = None,
+) -> dict[int, int]:
+    """Count suspected misassigned (outlier) prototypes for non-group people.
+
+    A prototype on a non-group person with >= 3 visible valid prototypes is flagged as an outlier
+    when both its leave-one-out centroid similarity (< 0.30) and its nearest-neighbor similarity
+    to any other prototype of that person (< 0.35) are very low.
+    """
+    chunk_size = 500
+    if person_ids is not None:
+        clean_ids = sorted({int(pid) for pid in person_ids if pid is not None})
+        if not clean_ids:
+            return {}
+        candidate_pids: list[int] = []
+        for i in range(0, len(clean_ids), chunk_size):
+            batch = clean_ids[i : i + chunk_size]
+            ph = ",".join("?" for _ in batch)
+            candidate_pids.extend(
+                int(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM people WHERE id IN ({ph}) AND hidden = 0 AND COALESCE(is_group, 0) = 0",
+                    batch,
+                ).fetchall()
+            )
+    else:
+        candidate_pids = [
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM people WHERE hidden = 0 AND COALESCE(is_group, 0) = 0"
+            ).fetchall()
+        ]
+    if not candidate_pids:
+        return {}
+
+    rows_by_pid: dict[int, list[Any]] = {}
+    for i in range(0, len(candidate_pids), chunk_size):
+        batch = candidate_pids[i : i + chunk_size]
+        ph = ",".join("?" for _ in batch)
+        for r in conn.execute(
+            f"""
+            SELECT fp.person_id, fp.face_id, f.embedding_blob
+            FROM face_prototypes fp
+            JOIN face_detections f ON f.id = fp.face_id
+            JOIN media_items m ON m.id = f.media_id
+            WHERE fp.person_id IN ({ph})
+              AND f.embedding_blob IS NOT NULL
+              AND m.is_missing = 0
+              AND m.hidden = 0
+            """,
+            batch,
+        ).fetchall():
+            rows_by_pid.setdefault(int(r["person_id"]), []).append(r)
+
+    counts: dict[int, int] = {}
+    for pid, prows in rows_by_pid.items():
+        by_dim, dom = _load_valid_embeddings_by_dim(prows)
+        if dom is None or len(by_dim[dom]) < 3:
+            continue
+        scores = _score_person_prototypes(by_dim[dom], is_group=False)
+        n_outliers = sum(1 for _c, _n, is_out in scores.values() if is_out)
+        if n_outliers > 0:
+            counts[pid] = n_outliers
+    return counts
+
+
+def inspect_person_prototypes(conn: Any, person_id: int) -> dict[str, Any] | None:
+    """Inspect all visible prototypes of a person with cohesion scores, outlier flags, and closest other person."""
+    person_row = conn.execute(
+        "SELECT id, name, COALESCE(is_group, 0) AS is_group, cover_face_id FROM people WHERE id = ? AND hidden = 0",
+        (int(person_id),),
+    ).fetchone()
+    if not person_row:
+        return None
+    is_group = bool(person_row["is_group"])
+    cover_face_id = person_row["cover_face_id"]
+
+    proto_rows = conn.execute(
+        """
+        SELECT fp.face_id, fp.is_primary, fp.created_at AS added_at,
+               f.media_id, f.det_score, f.blur_score, f.pose_yaw, f.embedding_blob,
+               m.filename, m.capture_year, m.captured_at
+        FROM face_prototypes fp
+        JOIN face_detections f ON f.id = fp.face_id
+        JOIN media_items m ON m.id = f.media_id
+        WHERE fp.person_id = ?
+          AND m.is_missing = 0
+          AND m.hidden = 0
+        ORDER BY fp.face_id ASC
+        """,
+        (int(person_id),),
+    ).fetchall()
+
+    by_dim, dom = _load_valid_embeddings_by_dim(proto_rows)
+    valid_entries = by_dim.get(dom, []) if dom is not None else []
+    score_by_fid = _score_person_prototypes(valid_entries, is_group=is_group)
+    vec_by_fid = {int(r["face_id"]): v for r, v in valid_entries}
+
+    # For low-cohesion or outlier prototypes, find the closest OTHER registered person
+    low_fids = [
+        fid for fid, (c_sim, _n_sim, is_out) in score_by_fid.items()
+        if is_out or (not is_group and c_sim is not None and c_sim < 0.45)
+    ]
+    suggestion_by_fid: dict[int, tuple[int, str, float]] = {}
+    if low_fids and dom is not None:
+        other_rows = conn.execute(
+            """
+            SELECT p.id AS person_id, p.name AS person_name, f.embedding_blob
+            FROM face_prototypes fp
+            JOIN people p ON p.id = fp.person_id
+            JOIN face_detections f ON f.id = fp.face_id
+            JOIN media_items m ON m.id = f.media_id
+            WHERE p.id != ? AND p.hidden = 0
+              AND f.embedding_blob IS NOT NULL
+              AND m.is_missing = 0 AND m.hidden = 0
+            """,
+            (int(person_id),),
+        ).fetchall()
+        other_vecs: list[np.ndarray] = []
+        other_meta: list[tuple[int, str]] = []
+        for r in other_rows:
+            blob = r["embedding_blob"]
+            if not blob or len(blob) != dom * 4:
+                continue
+            try:
+                v = blob_to_embedding(blob)
+            except Exception:
+                continue
+            if v.ndim != 1 or v.size != dom or not bool(np.all(np.isfinite(v))):
+                continue
+            nrm = float(np.linalg.norm(v))
+            if not (np.isfinite(nrm) and nrm > 1e-8):
+                continue
+            other_vecs.append(v / nrm)
+            other_meta.append((int(r["person_id"]), str(r["person_name"])))
+        if other_vecs:
+            other_mat = np.stack(other_vecs, axis=0)
+            query_mat = np.stack([vec_by_fid[fid] for fid in low_fids], axis=0)
+            sims = query_mat @ other_mat.T
+            best_idx = np.argmax(sims, axis=1)
+            for qi, fid in enumerate(low_fids):
+                bi = int(best_idx[qi])
+                best_sim = float(sims[qi, bi])
+                _c_sim, n_sim, _is_out = score_by_fid[fid]
+                base_sim = n_sim if n_sim is not None else 0.0
+                if best_sim >= 0.35 and best_sim > base_sim + 0.08:
+                    spid, sname = other_meta[bi]
+                    suggestion_by_fid[fid] = (spid, sname, round(best_sim, 4))
+
+    items: list[dict[str, Any]] = []
+    for r in proto_rows:
+        fid = int(r["face_id"])
+        c_sim, n_sim, is_out = score_by_fid.get(fid, (None, None, False))
+        sug = suggestion_by_fid.get(fid)
+        items.append(
+            {
+                "face_id": fid,
+                "media_id": int(r["media_id"]),
+                "crop_url": f"/api/ai/faces/{fid}/crop",
+                "filename": str(r["filename"] or ""),
+                "capture_year": r["capture_year"],
+                "captured_at": r["captured_at"],
+                "is_cover": cover_face_id == fid,
+                "sim_to_centroid": c_sim,
+                "nearest_sim": n_sim,
+                "is_outlier": is_out,
+                "suggested_person_id": sug[0] if sug else None,
+                "suggested_person_name": sug[1] if sug else None,
+                "suggested_person_sim": sug[2] if sug else None,
+            }
+        )
+
+    items.sort(
+        key=lambda x: (
+            0 if x["is_outlier"] else 1,
+            x["sim_to_centroid"] if x["sim_to_centroid"] is not None else 2.0,
+            x["face_id"],
+        )
+    )
+    return {
+        "person": {
+            "id": int(person_row["id"]),
+            "name": str(person_row["name"]),
+            "is_group": is_group,
+            "cover_face_id": cover_face_id,
+        },
+        "total": len(items),
+        "outlier_count": sum(1 for x in items if x["is_outlier"]),
+        "prototypes": items,
+    }
+
+
 def _quality_rank(row: dict[str, Any]) -> float:
     det = float(row.get("det_score") or 0.0)
     blur = min(1.0, float(row.get("blur_score") or 0.0) / 120.0)

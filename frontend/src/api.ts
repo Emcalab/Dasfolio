@@ -596,6 +596,8 @@ export const api = {
   resumeAI: () => apiFetch<AIWorkerStatus>('/api/ai/resume', { method: 'POST' }),
 
   listPeople: () => apiFetch<{ people: PersonItem[] }>('/api/ai/people'),
+  getPersonPrototypes: (id: number) =>
+    apiFetch<import('./types').PersonPrototypesResponse>(`/api/ai/people/${id}/prototypes`),
   updatePerson: (
     id: number,
     payload: { name?: string; expected_name?: string; cover_face_id?: number; is_group?: boolean },
@@ -644,6 +646,7 @@ export const api = {
     face_id: number
     name?: string
     person_id?: number
+    expected_person_id?: number
     add_as_prototype?: boolean
     run_reid_now?: boolean
     background_reid?: boolean
@@ -663,10 +666,16 @@ export const api = {
     face_id: number,
     action: 'confirm' | 'confirm_as_prototype' | 'reject' | 'ignore',
     expected_person_id?: number,
+    expand_duplicates?: boolean,
   ) =>
     apiFetch<{ ok: boolean; processed?: number }>(`/api/ai/faces/${face_id}/review`, {
       method: 'POST',
-      body: JSON.stringify({ action, expected_person_id, background_reid: true }),
+      body: JSON.stringify({
+        action,
+        expected_person_id,
+        background_reid: true,
+        ...(expand_duplicates !== undefined ? { expand_duplicates } : {}),
+      }),
     }),
   ignoreFaceProposal: (face_ids: number[]) =>
     apiFetch<{ ok: boolean; processed: number; skipped: number }>('/api/ai/faces/proposals/ignore', {

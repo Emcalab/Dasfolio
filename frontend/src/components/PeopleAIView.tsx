@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
+  AlertTriangle,
   Check,
   Download,
   Edit3,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react'
 import { faceQueue, proposalPages, proposalSizes } from '../../../packages/shared/faceQueue'
 import { ReIDProgress } from './ReIDProgress'
+import { PersonPrototypesModal } from './PersonPrototypesModal'
 import { useConfirmDialog } from './ConfirmDialog'
 import { api, formatEta } from '../api'
 import { compareKoreanNames } from '../utils/koSort'
@@ -201,6 +203,7 @@ export function PeopleAIView({
   }
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set())
   const [dismissedGroupIds, setDismissedGroupIds] = useState<Set<number>>(new Set())
+  const [inspectingPersonId, setInspectingPersonId] = useState<number | null>(null)
   const batchReviewing = operation?.startsWith('batch:') ?? false
 
   const groupModeCandidates = useMemo(
@@ -1273,12 +1276,26 @@ export function PeopleAIView({
                         {p.name}
                       </button>
                     )}
-                    <div className="text-[11px] text-[#636366] tabular-nums">
-                      {p.photo_count.toLocaleString()}장 · 대표 {p.prototype_count}
-                      {p.is_group && (
-                        <span className="ml-1.5 inline-flex items-center rounded bg-[#0A84FF]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#64B5FF]">
-                          그룹
-                        </span>
+                    <div className="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[#636366] tabular-nums">
+                      <span>{p.photo_count.toLocaleString()}장 ·</span>
+                      <button
+                        type="button"
+                        onClick={() => setInspectingPersonId(p.id)}
+                        title="등록된 대표 얼굴 목록을 보고 유사도가 낮은 오지정 얼굴을 점검합니다."
+                        className="hover:text-[#F5F5F7] underline decoration-white/20 underline-offset-2 transition"
+                      >
+                        대표 {p.prototype_count}
+                      </button>
+                      {!p.is_group && (p.outlier_prototype_count ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setInspectingPersonId(p.id)}
+                          title="평균 얼굴과 유사도가 확연히 다른 대표 얼굴이 감지되었습니다. 클릭해 확인하세요."
+                          className="inline-flex items-center gap-0.5 rounded bg-[#FF9F0A]/20 border border-[#FF9F0A]/40 px-1.5 py-0.5 text-[10px] font-medium text-[#FFD60A] hover:bg-[#FF9F0A]/30 transition"
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5" />
+                          의심 {p.outlier_prototype_count}건
+                        </button>
                       )}
                     </div>
                   </div>
@@ -1293,7 +1310,7 @@ export function PeopleAIView({
                           ? '그룹(여러 명) 모드 켜짐 — 클릭하면 일반 1인 모드로 전환합니다.'
                           : p.suggest_group_mode
                             ? '서로 다른 여러 명의 얼굴이 감지되었습니다 — 클릭해 그룹(여러 명) 모드로 전환하세요.'
-                            : '그룹(여러 명) 모드로 전환 — 여러 사람을 한 이름에 묶어도 평균 희석 없이 단체사진까지 매칭합니다.'
+                            : '현재 1인 모드 — 여러 사람을 한 이름에 묶는 경우 클릭해 그룹 모드로 전환하세요.'
                       }
                       className={`flex items-center gap-1 px-2 py-1 rounded text-xs transition disabled:opacity-50 ${
                         p.is_group
@@ -1305,10 +1322,12 @@ export function PeopleAIView({
                     >
                       {operation === `group:${p.id}` ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : p.is_group ? (
+                        <Check className="w-3.5 h-3.5" />
                       ) : (
                         <Users className="w-3.5 h-3.5" />
                       )}
-                      {p.suggest_group_mode && !p.is_group ? '그룹 추천' : '그룹'}
+                      {p.is_group ? '그룹' : p.suggest_group_mode ? '그룹 추천' : '1인'}
                     </button>
                     <button
                       disabled={labeling || reidRunning}
@@ -1735,6 +1754,20 @@ export function PeopleAIView({
         </section>
       )}
       {confirmDialog}
+      {inspectingPersonId !== null && (
+        <PersonPrototypesModal
+          personId={inspectingPersonId}
+          allPeople={people}
+          reidRunning={reidRunning}
+          onClose={() => setInspectingPersonId(null)}
+          onOpenPhoto={onOpenPhoto}
+          onChanged={() => {
+            void loadAll({ includeProposals: false })
+            onRefreshAI()
+          }}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   )
 }

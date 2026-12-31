@@ -1,0 +1,381 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, ArrowRight, ExternalLink, Loader2, Trash2, Users, X } from 'lucide-react'
+import { api } from '../api'
+import { compareKoreanNames } from '../utils/koSort'
+import type { PersonItem, PersonPrototypeItem, PersonPrototypesResponse } from '../types'
+
+interface Props {
+  personId: number
+  allPeople: PersonItem[]
+  reidRunning: boolean
+  onClose: () => void
+  onOpenPhoto: (mediaId: number, poolIds?: number[]) => void
+  onChanged: () => void
+  onNotify: (msg: string) => void
+}
+
+function pct(val: number | null): string {
+  if (val == null || !Number.isFinite(val)) return '-'
+  return `${Math.round(val * 100)}%`
+}
+
+export function PersonPrototypesModal({
+  personId,
+  allPeople,
+  reidRunning,
+  onClose,
+  onOpenPhoto,
+  onChanged,
+  onNotify,
+}: Props) {
+  const [data, setData] = useState<PersonPrototypesResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [onlyOutliers, setOnlyOutliers] = useState(false)
+  const [busyFaceId, setBusyFaceId] = useState<number | null>(null)
+  const [reassignTargets, setReassignTargets] = useState<Record<number, string>>({})
+  const reqSeqRef = useRef(0)
+
+  const otherPeople = useMemo(
+    () =>
+      allPeople
+        .filter((p) => p.id !== personId)
+        .sort((a, b) => compareKoreanNames(a.name, b.name)),
+    [allPeople, personId],
+  )
+
+  async function load() {
+    const seq = ++reqSeqRef.current
+    setLoading(true)
+    setError(null)
+    try {
+      const res = await api.getPersonPrototypes(personId)
+      if (seq !== reqSeqRef.current) return
+      setData(res)
+    } catch (e) {
+      if (seq !== reqSeqRef.current) return
+      setError(e instanceof Error ? e.message : '대표 얼굴 목록을 불러오지 못했습니다.')
+    } finally {
+      if (seq === reqSeqRef.current) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void load()
+    return () => {
+      reqSeqRef.current += 1
+    }
+  }, [personId])
+
+  useEffect(() => {
+    if (data && data.outlier_count === 0 && onlyOutliers) {
+      setOnlyOutliers(false)
+    }
+  }, [data, onlyOutliers])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (document.querySelector('[data-detail-modal-open="true"]')) return
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+
+  const visibleItems = useMemo(() => {
+    const list = data?.prototypes ?? []
+    return onlyOutliers ? list.filter((x) => x.is_outlier) : list
+  }, [data, onlyOutliers])
+
+  const mediaPoolIds = useMemo(
+    () => Array.from(new Set(visibleItems.map((x) => x.media_id))),
+    [visibleItems],
+  )
+
+  async function handleReassign(item: PersonPrototypeItem, targetPersonId: number, targetName: string) {
+    if (busyFaceId !== null || reidRunning || !data) return
+    setBusyFaceId(item.face_id)
+    try {
+      await api.labelFace({
+        face_id: item.face_id,
+        person_id: targetPersonId,
+        expected_person_id: data.person.id,
+        add_as_prototype: true,
+        background_reid: true,
+      })
+      onNotify(`'${item.filename}' 얼굴을 '${targetName}'(으)로 이동했습니다. (작업 내역에서 되돌리기 가능)`)
+      await load()
+      onChanged()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '인물 변경 실패')
+    } finally {
+      setBusyFaceId(null)
+    }
+  }
+
+  async function handleRemovePrototype(item: PersonPrototypeItem) {
+    if (busyFaceId !== null || reidRunning || !data) return
+    setBusyFaceId(item.face_id)
+    try {
+      await api.reviewFace(item.face_id, 'reject', data.person.id, false)
+      onNotify(`'${item.filename}' 대표 얼굴 지정을 해제했습니다. (작업 내역에서 되돌리기 가능)`)
+      await load()
+      onChanged()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '대표 얼굴 해제 실패')
+    } finally {
+      setBusyFaceId(null)
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="대표 얼굴 점검"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-3xl max-h-[85vh] rounded-2xl border border-white/[0.12] bg-[#16161A] shadow-2xl flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-[#F5F5F7] truncate">
+                {data ? `${data.person.name} 대표 얼굴 점검` : '대표 얼굴 점검'}
+              </h3>
+              {data && (
+                <span className="px-2 py-0.5 rounded-full bg-white/[0.07] text-[11px] text-[#D1D1D6] tabular-nums">
+                  총 {data.total}장
+                </span>
+              )}
+              {data && data.person.is_group && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0A84FF]/15 text-[11px] text-[#64B5FF]">
+                  <Users className="w-3 h-3" /> 그룹 모드
+                </span>
+              )}
+              {data && data.outlier_count > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FF9F0A]/20 border border-[#FF9F0A]/40 text-[11px] font-medium text-[#FFD60A] tabular-nums">
+                  <AlertTriangle className="w-3 h-3" />
+                  다른 인물 의심 {data.outlier_count}건
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-[#98989D]">
+              평균 유사도가 낮은 얼굴부터 맨 위에 표시됩니다. 잘못 지정된 얼굴은 다른 인물로 바로 옮기거나 해제할 수 있습니다.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="대표 얼굴 점검 닫기"
+            className="p-1.5 rounded-lg text-[#98989D] hover:text-white hover:bg-white/[0.08] transition shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </header>
+
+        {data && data.outlier_count > 0 && (
+          <div className="px-5 py-2.5 border-b border-white/[0.06] bg-white/[0.02] flex items-center justify-between gap-2 text-xs">
+            <div className="inline-flex rounded-lg bg-white/[0.06] p-0.5">
+              <button
+                type="button"
+                onClick={() => setOnlyOutliers(false)}
+                className={`px-2.5 py-1 rounded-md transition ${
+                  !onlyOutliers ? 'bg-white/[0.14] text-white font-medium' : 'text-[#98989D] hover:text-white'
+                }`}
+              >
+                전체 ({data.total})
+              </button>
+              <button
+                type="button"
+                onClick={() => setOnlyOutliers(true)}
+                className={`px-2.5 py-1 rounded-md transition ${
+                  onlyOutliers ? 'bg-[#FF9F0A]/25 text-[#FFD60A] font-medium' : 'text-[#98989D] hover:text-white'
+                }`}
+              >
+                의심 얼굴만 ({data.outlier_count})
+              </button>
+            </div>
+            {reidRunning && (
+              <span className="text-[11px] text-[#64D2FF] inline-flex items-center gap-1">
+                <Loader2 className="w-3 h-3 animate-spin" /> 일괄 매칭 중에는 수정이 잠시 잠깁니다
+              </span>
+            )}
+          </div>
+        )}
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+          {loading && !data ? (
+            <div className="py-12 flex items-center justify-center gap-2 text-xs text-[#98989D]">
+              <Loader2 className="w-4 h-4 animate-spin" /> 대표 얼굴 유사도를 분석하는 중…
+            </div>
+          ) : error ? (
+            <div className="py-10 text-center text-xs text-[#FF6961]">{error}</div>
+          ) : visibleItems.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[#636366]">
+              표시할 대표 얼굴이 없습니다.
+            </div>
+          ) : (
+            visibleItems.map((item) => {
+              const isBusy = busyFaceId === item.face_id
+              const disabled = busyFaceId !== null || reidRunning
+              const selectedTarget = reassignTargets[item.face_id] || ''
+              const selectedPerson = selectedTarget
+                ? otherPeople.find((p) => String(p.id) === selectedTarget)
+                : undefined
+              return (
+                <div
+                  key={item.face_id}
+                  className={`rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center gap-3 transition ${
+                    item.is_outlier
+                      ? 'border-[#FF9F0A]/45 bg-[#FF9F0A]/[0.07]'
+                      : 'border-white/[0.07] bg-[#1B1B1F]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => onOpenPhoto(item.media_id, mediaPoolIds)}
+                      title="원본 사진 열기"
+                      className="relative shrink-0 group"
+                    >
+                      <img
+                        src={item.crop_url}
+                        alt={item.filename}
+                        className={`w-14 h-14 rounded-full object-cover bg-[#111113] border-2 ${
+                          item.is_outlier ? 'border-[#FF9F0A]' : 'border-white/[0.12]'
+                        }`}
+                      />
+                      {item.is_cover && (
+                        <span className="absolute -bottom-1 left-1/2 -translate-x-1/2 px-1.5 py-0.2 rounded-full bg-[#0A84FF] text-[9px] font-semibold text-white whitespace-nowrap">
+                          커버
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-medium text-[#F5F5F7] truncate max-w-[220px]">
+                          {item.filename}
+                        </span>
+                        {item.capture_year && (
+                          <span className="text-[11px] text-[#636366] tabular-nums">{item.capture_year}년</span>
+                        )}
+                        {item.is_outlier && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#FF9F0A]/20 text-[10px] font-semibold text-[#FFD60A]">
+                            <AlertTriangle className="w-2.5 h-2.5" /> 다른 인물 의심
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#98989D] tabular-nums">
+                        <span>
+                          평균 유사도{' '}
+                          <strong className={item.is_outlier ? 'text-[#FFD60A]' : 'text-[#E5E5EA]'}>
+                            {pct(item.sim_to_centroid)}
+                          </strong>
+                        </span>
+                        <span>·</span>
+                        <span>
+                          가장 닮은 대표{' '}
+                          <strong className={item.is_outlier ? 'text-[#FFD60A]' : 'text-[#E5E5EA]'}>
+                            {pct(item.nearest_sim)}
+                          </strong>
+                        </span>
+                      </div>
+                      {item.suggested_person_id && item.suggested_person_name && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() =>
+                              void handleReassign(
+                                item,
+                                item.suggested_person_id!,
+                                item.suggested_person_name!,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#0A84FF]/20 border border-[#0A84FF]/45 hover:bg-[#0A84FF]/30 disabled:opacity-45 text-[11px] font-medium text-[#64B5FF] transition"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <ArrowRight className="w-3 h-3" />
+                            )}
+                            '{item.suggested_person_name}'(으)로 바로 이동 ({pct(item.suggested_person_sim)})
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {otherPeople.length > 0 && (
+                      <div className="inline-flex items-center gap-1">
+                        <select
+                          aria-label={`${item.filename} 변경할 인물`}
+                          disabled={disabled}
+                          value={selectedTarget}
+                          onChange={(e) =>
+                            setReassignTargets((m) => ({ ...m, [item.face_id]: e.target.value }))
+                          }
+                          className="max-w-[130px] rounded-lg bg-[#111113] border border-white/[0.1] px-2 py-1 text-[11px] text-[#E5E5EA] disabled:opacity-45"
+                        >
+                          <option value="">다른 인물 선택…</option>
+                          {otherPeople.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={disabled || !selectedPerson}
+                          onClick={() =>
+                            selectedPerson &&
+                            void handleReassign(item, selectedPerson.id, selectedPerson.name)
+                          }
+                          className="px-2 py-1 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:bg-white/[0.06] disabled:text-[#636366] text-[11px] font-medium text-white transition"
+                        >
+                          이동
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenPhoto(item.media_id, mediaPoolIds)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-[#E5E5EA] transition"
+                      title="사진 상세에서 확인"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      사진
+                    </button>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => void handleRemovePrototype(item)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#FF453A]/15 hover:bg-[#FF453A]/25 disabled:opacity-45 text-[11px] text-[#FF6961] transition"
+                      title="이 얼굴의 인물 지정을 해제하고 미지정으로 되돌립니다"
+                    >
+                      {isBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3 h-3" />
+                      )}
+                      해제
+                    </button>
+                  </div>
+                </div>
+              )
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

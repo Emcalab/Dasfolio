@@ -600,4 +600,212 @@ def test_detect_group_mode_edge_cases_chunking_hidden_media_and_invalid_embeddin
         assert detect_group_mode_candidates(conn, [p_collage]) == {}
 
 
+def test_prototype_outlier_detection_and_inspection_suggests_closest_other_person(tmp_path):
+    """Outlier prototype on a single person is flagged first and suggests the closest registered person."""
+    from dasfolio.ai_face import count_prototype_outliers, inspect_person_prototypes
+    from dasfolio.face_directory import people_rows
+
+    db = _make_db(tmp_path)
+    now = utcnow_iso()
+
+    def make_vec(primary_axis: int, jitter_axis: int = 0, jitter: float = 0.0) -> bytes:
+        v = np.zeros(512, dtype=np.float32)
+        v[primary_axis] = 1.0
+        if jitter:
+            v[jitter_axis] = jitter
+        v /= np.linalg.norm(v)
+        return embedding_to_blob(v)
+
+    with db.write() as conn:
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('엄마', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_mom = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('아빠', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_dad = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+        # 3 cohesive prototypes for Mom (axis 10)
+        mom_fids = []
+        for idx, mid in enumerate((1, 2, 3)):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (mid, p_mom, make_vec(10, 11 + idx, 0.15), now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            mom_fids.append(fid)
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_mom, fid, now),
+            )
+
+        # 1 misassigned Dad face (axis 40) accidentally attached to Mom
+        conn.execute(
+            """
+            INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                         person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+            VALUES (4, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+            """,
+            (p_mom, make_vec(40, 41, 0.1), now),
+        )
+        bad_fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+            (p_mom, bad_fid, now),
+        )
+
+        # Dad's real prototype (axis 40)
+        conn.execute(
+            """
+            INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                         person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+            VALUES (5, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+            """,
+            (p_dad, make_vec(40), now),
+        )
+        dad_fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+            (p_dad, dad_fid, now),
+        )
+
+    with db.read() as conn:
+        assert count_prototype_outliers(conn) == {p_mom: 1}
+        desktop_people = {r["id"]: r for r in people_rows(conn, mobile=False)}
+        assert desktop_people[p_mom]["outlier_prototype_count"] == 1
+        assert desktop_people[p_dad]["outlier_prototype_count"] == 0
+
+        inspected = inspect_person_prototypes(conn, p_mom)
+        assert inspected is not None
+        assert inspected["total"] == 4
+        assert inspected["outlier_count"] == 1
+        first = inspected["prototypes"][0]
+        assert first["face_id"] == bad_fid
+        assert first["is_outlier"] is True
+        assert first["suggested_person_id"] == p_dad
+        assert first["suggested_person_name"] == "아빠"
+        assert first["suggested_person_sim"] is not None and first["suggested_person_sim"] > 0.95
+
+        # Single prototype person reports None similarity (not fake 1.0)
+        dad_inspected = inspect_person_prototypes(conn, p_dad)
+        assert dad_inspected is not None and dad_inspected["total"] == 1
+        assert dad_inspected["prototypes"][0]["sim_to_centroid"] is None
+        assert dad_inspected["prototypes"][0]["nearest_sim"] is None
+
+
+def test_label_reassign_cleans_stale_prototype_cover_and_undo_restores_both(tmp_path):
+    """Reassigning a face removes stale prototype + repairs cover on old person, checks expected_person_id, and undo restores metadata."""
+    from fastapi.testclient import TestClient
+    from dasfolio.app import create_app
+    from dasfolio.config import BootstrapConfig, save_bootstrap_config
+
+    import os
+    old_cfg = os.environ.get("DASFOLIO_CONFIG_DIR")
+    old_kc = os.environ.get("DASFOLIO_DISABLE_KEYCHAIN")
+    os.environ["DASFOLIO_CONFIG_DIR"] = str(tmp_path / "cfg")
+    os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = "1"
+    try:
+        save_bootstrap_config(
+            BootstrapConfig(
+                db_path=str(tmp_path / "reassign.db"),
+                local_thumb_dir=str(tmp_path / "thumbs"),
+                local_preview_dir=str(tmp_path / "previews"),
+                auth_mode="none",
+            )
+        )
+        app = create_app(enable_mount_watcher=False)
+        state = app.state.dasfolio
+        now = utcnow_iso()
+        vec = np.zeros(512, dtype=np.float32)
+        vec[1] = 1.0
+        blob = embedding_to_blob(vec)
+
+        with state.db.write() as conn:
+            conn.execute(
+                "INSERT INTO storages (name, root_abs_path, last_mount_path, thumb_location, status, created_at, updated_at) VALUES ('S', ?, ?, 'local', 'online', ?, ?)",
+                (str(tmp_path), str(tmp_path), now, now),
+            )
+            sid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO media_items (storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                                         file_size, mtime_ns, is_missing, index_stage, hidden, created_at, updated_at)
+                VALUES (?, 'a.jpg', '', 'a.jpg', 'a', '.jpg', 'photo', 1000, 1, 0, 'geocoded', 0, ?, ?)
+                """,
+                (sid, now, now),
+            )
+            mid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('엄마', 0, 0, ?, ?)",
+                (now, now),
+            )
+            p_mom = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('아빠', 0, 0, ?, ?)",
+                (now, now),
+            )
+            p_dad = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (mid, p_mom, blob, now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 0, 'custom', '2025-01-01T00:00:00Z')",
+                (p_mom, fid),
+            )
+            conn.execute("UPDATE people SET cover_face_id = ? WHERE id = ?", (fid, p_mom))
+
+        client = TestClient(app)
+        # Wrong expected_person_id -> 409 Conflict
+        r_conflict = client.post(
+            "/api/ai/faces/label",
+            json={"face_id": fid, "person_id": p_dad, "expected_person_id": p_dad, "add_as_prototype": True, "background_reid": True},
+        )
+        assert r_conflict.status_code == 409
+
+        # Valid reassignment from Mom -> Dad cleans Mom's stale prototype & cover_face_id
+        r_ok = client.post(
+            "/api/ai/faces/label",
+            json={"face_id": fid, "person_id": p_dad, "expected_person_id": p_mom, "add_as_prototype": True, "background_reid": True},
+        )
+        assert r_ok.status_code == 200
+        with state.db.read() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM face_prototypes WHERE person_id = ? AND face_id = ?", (p_mom, fid)).fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM face_prototypes WHERE person_id = ? AND face_id = ?", (p_dad, fid)).fetchone()[0] == 1
+            assert conn.execute("SELECT cover_face_id FROM people WHERE id = ?", (p_mom,)).fetchone()[0] is None
+            hist_id = conn.execute("SELECT MAX(id) FROM face_action_history").fetchone()[0]
+
+        # Undo restores Mom's prototype metadata AND original cover_face_id
+        r_undo = client.post(f"/api/ai/faces/history/{hist_id}/undo")
+        assert r_undo.status_code == 200
+        with state.db.read() as conn:
+            pr = conn.execute(
+                "SELECT person_id, is_primary, added_by, created_at FROM face_prototypes WHERE face_id = ?", (fid,)
+            ).fetchone()
+            assert pr is not None and pr["person_id"] == p_mom and pr["is_primary"] == 0 and pr["added_by"] == "custom"
+            assert conn.execute("SELECT cover_face_id FROM people WHERE id = ?", (p_mom,)).fetchone()[0] == fid
+    finally:
+        if old_cfg is None:
+            os.environ.pop("DASFOLIO_CONFIG_DIR", None)
+        else:
+            os.environ["DASFOLIO_CONFIG_DIR"] = old_cfg
+        if old_kc is None:
+            os.environ.pop("DASFOLIO_DISABLE_KEYCHAIN", None)
+        else:
+            os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = old_kc
+
+
+
 

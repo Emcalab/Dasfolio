@@ -441,7 +441,7 @@ export function DetailModal({
   }, [item, isLocalClient, navAnchor, onNavigate, onClose])
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#0A0A0C]/95 backdrop-blur-xl flex">
+    <div data-detail-modal-open="true" className="fixed inset-0 z-50 bg-[#0A0A0C]/95 backdrop-blur-xl flex">
       {/* Main Studio Stage */}
       <div
         className="relative flex-1 flex items-center justify-center p-8 min-w-0 overflow-hidden select-none"

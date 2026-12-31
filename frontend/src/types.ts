@@ -193,11 +193,40 @@ export interface PersonItem {
   is_group?: boolean
   suggest_group_mode?: boolean
   suggest_group_reason?: 'same_photo_multi_face' | 'divergent_prototypes' | null
+  outlier_prototype_count?: number
   cover_face_id: number | null
   crop_url: string | null
   photo_count: number
   review_count: number
   prototype_count: number
+}
+
+export interface PersonPrototypeItem {
+  face_id: number
+  media_id: number
+  crop_url: string
+  filename: string
+  capture_year: number | null
+  captured_at: string | null
+  is_cover: boolean
+  sim_to_centroid: number | null
+  nearest_sim: number | null
+  is_outlier: boolean
+  suggested_person_id: number | null
+  suggested_person_name: string | null
+  suggested_person_sim: number | null
+}
+
+export interface PersonPrototypesResponse {
+  person: {
+    id: number
+    name: string
+    is_group: boolean
+    cover_face_id: number | null
+  }
+  total: number
+  outlier_count: number
+  prototypes: PersonPrototypeItem[]
 }
 
 export interface FaceProposal {
