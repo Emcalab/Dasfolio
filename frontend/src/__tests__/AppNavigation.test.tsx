@@ -1097,4 +1097,69 @@ describe('App Sidebar Actions', () => {
     fireEvent.click(screen.getByRole('button', { name: '← 앨범 목록' }))
     expect(await screen.findByText('제주 최종본')).toBeInTheDocument()
   })
+
+  it('tracks navigation history stack with back/forward buttons, Cmd+[ / Cmd+] shortcuts, and branch reset', async () => {
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({
+      albums: [
+        { id: 1, name: '여름 여행', description: '', cover_media_id: null, effective_cover_id: null, item_count: 5 },
+      ],
+    })
+    vi.spyOn(api, 'queryMedia').mockResolvedValue({ items: [], total: 0, has_more: false, next_cursor: null })
+
+    render(<App />)
+
+    const backBtn = screen.getByRole('button', { name: '뒤로 가기' })
+    const fwdBtn = screen.getByRole('button', { name: '앞으로 가기' })
+    expect(backBtn).toBeDisabled()
+    expect(fwdBtn).toBeDisabled()
+
+    // Navigate: dashboard -> albums -> album #1
+    fireEvent.click(screen.getAllByText('앨범')[0])
+    expect(await screen.findByText('여름 여행')).toBeInTheDocument()
+    await waitFor(() => expect(backBtn).toBeEnabled())
+    expect(backBtn.getAttribute('title')).toMatch(/^뒤로: 대시보드/)
+
+    fireEvent.click(screen.getByText('여름 여행'))
+    expect(await screen.findByText('앨범: 여름 여행')).toBeInTheDocument()
+    await waitFor(() => expect(backBtn.getAttribute('title')).toMatch(/^뒤로: 앨범/))
+
+    // Cmd+[ is ignored while a dialog modal is open
+    const fakeDialog = document.createElement('div')
+    fakeDialog.setAttribute('role', 'dialog')
+    document.body.appendChild(fakeDialog)
+    fireEvent.keyDown(window, { key: '[', code: 'BracketLeft', metaKey: true })
+    expect(screen.getByText('앨범: 여름 여행')).toBeInTheDocument()
+    document.body.removeChild(fakeDialog)
+
+    // Click Back button -> returns to albums list, Forward button becomes enabled
+    const historyBackSpy = vi.spyOn(window.history, 'back')
+    fireEvent.click(backBtn)
+    expect(await screen.findByText('여름 여행')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(fwdBtn).toBeEnabled()
+      expect(fwdBtn.getAttribute('title')).toMatch(/^앞으로: 앨범: 여름 여행/)
+    })
+
+    // Press Cmd+] -> moves forward back into album #1
+    fireEvent.keyDown(window, { key: ']', code: 'BracketRight', metaKey: true })
+    expect(await screen.findByText('앨범: 여름 여행')).toBeInTheDocument()
+    await waitFor(() => expect(fwdBtn).toBeDisabled())
+
+    // Rapid double Cmd+[ -> both steps invoke window.history.back() in lockstep
+    historyBackSpy.mockClear()
+    fireEvent.keyDown(window, { key: '[', code: 'BracketLeft', metaKey: true })
+    fireEvent.keyDown(window, { key: '[', code: 'BracketLeft', metaKey: true })
+    expect(historyBackSpy).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(backBtn).toBeDisabled())
+    expect(fwdBtn).toBeEnabled()
+    expect(fwdBtn.getAttribute('title')).toMatch(/^앞으로: 앨범/)
+
+    // Branch to '설정' -> clears forward history stack
+    fireEvent.click(screen.getAllByText('설정')[0])
+    await waitFor(() => {
+      expect(backBtn).toBeEnabled()
+      expect(backBtn.getAttribute('title')).toMatch(/^뒤로: 대시보드/)
+      expect(fwdBtn).toBeDisabled()
+    })
+  })
 })
