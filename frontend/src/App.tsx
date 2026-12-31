@@ -5,6 +5,7 @@ import {
   Camera,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Compass,
   Download,
@@ -50,6 +51,17 @@ import { TimelineDateScrubber } from './components/TimelineDateScrubber'
 import { buildJumpCursor, type ScrubberStop, type TimelineBucket } from './utils/timelineScrubber'
 import { compareKoreanNames } from './utils/koSort'
 import { filterAlbumsByQuery } from './utils/albumFilter'
+import {
+  createNavHistory,
+  describeNavEntry,
+  isBrowserNavPayload,
+  jumpNavHistoryByEntryId,
+  recordNavHistory,
+  stepNavHistory,
+  type BrowserNavHistoryPayload,
+  type NavHistoryEntry,
+  type NavHistoryState,
+} from './utils/navHistory'
 import type { PeopleSnapshot } from './components/PeopleAIView'
 
 const AuditView = lazy(() => import('./components/AuditView').then((m) => ({ default: m.AuditView })))
@@ -303,7 +315,7 @@ export default function App() {
       // ignore storage errors
     }
   }, [tab, filter])
-  const [searchInput, setSearchInput] = useState('')
+  const [searchInput, setSearchInput] = useState(() => filter.q || '')
   const [stackSimilar, setStackSimilar] = useState(true)
   const [stackState, setStackState] = useState<'idle' | 'pending' | 'ready'>('idle')
   const [semanticMode, setSemanticMode] = useState(false)
@@ -459,6 +471,419 @@ export default function App() {
   const [savingSmartFilter, setSavingSmartFilter] = useState(false)
   const [smartFilterError, setSmartFilterError] = useState<string | null>(null)
   const [activePersonName, setActivePersonName] = useState<string | null>(null)
+
+  const navSessionTokenRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+  )
+  const isMacPlatform = useMemo(
+    () =>
+      typeof navigator !== 'undefined' &&
+      /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent),
+    [],
+  )
+  const [navHistory, setNavHistory] = useState<NavHistoryState>(() =>
+    createNavHistory({
+      tab,
+      filter,
+      albumInnerView,
+      semanticMode,
+      activePersonName,
+    }),
+  )
+  const navHistoryRef = useRef<NavHistoryState>(navHistory)
+  navHistoryRef.current = navHistory
+  const projectedHistoryEntryIdRef = useRef<number>(navHistory.entries[navHistory.index].entryId)
+  const isRestoringHistoryRef = useRef(false)
+  const expectedPopstateRef = useRef<Array<{ entryId: number; at: number }>>([])
+  const pendingBrowserPushRef = useRef<{
+    payload: BrowserNavHistoryPayload
+    timer: number
+  } | null>(null)
+  const preNavScrollYRef = useRef<{ y: number; at: number } | null>(null)
+  const lastScrollYRef = useRef<number>(0)
+  const pendingHistoryScrollRef = useRef<number | null>(null)
+  const pendingAsyncScrollRef = useRef<{ top: number; seenLoading: boolean; at: number } | null>(null)
+  const prevAuthRequiredRef = useRef<boolean>(authRequired)
+  const aiReadinessRef = useRef<AIReadiness>(aiReadiness)
+  aiReadinessRef.current = aiReadiness
+  const modalOpenStateRef = useRef<boolean>(false)
+  modalOpenStateRef.current =
+    detailId != null ||
+    showAddStorageModal ||
+    showAIInstallModal ||
+    showSaveAlbumModal ||
+    showCreateAlbumModal ||
+    showSmartFilterModal ||
+    editingAlbumRule != null ||
+    diagModalReport != null ||
+    publicShareTarget != null
+
+  const flushPendingBrowserPush = useCallback(() => {
+    const pending = pendingBrowserPushRef.current
+    if (!pending) return
+    pendingBrowserPushRef.current = null
+    window.clearTimeout(pending.timer)
+    try {
+      window.history.pushState(pending.payload, '', window.location.href)
+      projectedHistoryEntryIdRef.current = pending.payload.entryId
+    } catch {
+      // ignore restricted history environments
+    }
+  }, [])
+
+  const applyRestoredNavEntry = useCallback((target: NavHistoryEntry) => {
+    isRestoringHistoryRef.current = true
+    pendingHistoryScrollRef.current = target.scrollTop
+    pendingAsyncScrollRef.current =
+      (target.tab === 'timeline' || target.tab === 'raw') && target.scrollTop > 0
+        ? { top: target.scrollTop, seenLoading: false, at: Date.now() }
+        : null
+    setDetailId(null)
+    setDetailNavIds(null)
+    setShowTagPicker(false)
+    setPublicShareTarget(null)
+    setRenamingAlbumId(null)
+    setShowAlbumRulesPanel(false)
+    setShowSaveAlbumModal(false)
+    setShowCreateAlbumModal(false)
+    setShowSmartFilterModal(false)
+    setShowAddStorageModal(false)
+    setShowAIInstallModal(false)
+    setEditingAlbumRule(null)
+    setSelectedIds(new Set())
+    setTab(target.tab)
+    setFilter({ ...target.filter })
+    setAlbumInnerView(target.albumInnerView)
+    setSemanticMode(target.semanticMode && aiReadinessRef.current.scene.ready)
+    setActivePersonName(target.activePersonName)
+    setSearchInput(target.filter.q || '')
+  }, [])
+
+  const navigateHistory = useCallback(
+    (delta: -1 | 1): boolean => {
+      if (authRequired) return false
+      const curScroll = typeof window !== 'undefined' ? window.scrollY || 0 : 0
+      const prevState = navHistoryRef.current
+      const prevEntry = prevState.entries[prevState.index]
+      const { state: nextState, target } = stepNavHistory(prevState, delta, curScroll)
+      if (!target) return false
+      if (pendingBrowserPushRef.current) {
+        flushPendingBrowserPush()
+      }
+      navHistoryRef.current = nextState
+      setNavHistory(nextState)
+      applyRestoredNavEntry(target)
+      try {
+        if (projectedHistoryEntryIdRef.current === prevEntry.entryId) {
+          projectedHistoryEntryIdRef.current = target.entryId
+          expectedPopstateRef.current.push({ entryId: target.entryId, at: Date.now() })
+          if (expectedPopstateRef.current.length > 20) {
+            expectedPopstateRef.current = expectedPopstateRef.current.slice(-20)
+          }
+          if (delta === -1) window.history.back()
+          else window.history.forward()
+        }
+      } catch {
+        // ignore restricted history environments
+      }
+      return true
+    },
+    [authRequired, applyRestoredNavEntry, flushPendingBrowserPush],
+  )
+
+  useEffect(() => {
+    try {
+      const initialEntry = navHistoryRef.current.entries[navHistoryRef.current.index]
+      const payload: BrowserNavHistoryPayload = {
+        __dasfolioNav: true,
+        sessionToken: navSessionTokenRef.current,
+        entryId: initialEntry.entryId,
+      }
+      window.history.replaceState(payload, '', window.location.href)
+      projectedHistoryEntryIdRef.current = initialEntry.entryId
+    } catch {
+      // ignore restricted history environments
+    }
+    return () => {
+      if (pendingBrowserPushRef.current) {
+        window.clearTimeout(pendingBrowserPushRef.current.timer)
+        pendingBrowserPushRef.current = null
+      }
+    }
+  }, [])
+
+  // Reconcile browser history if user navigated via browser buttons while behind login gate
+  useEffect(() => {
+    const wasLocked = prevAuthRequiredRef.current
+    prevAuthRequiredRef.current = authRequired
+    if (!wasLocked || authRequired) return
+    try {
+      const st = window.history.state
+      if (isBrowserNavPayload(st, navSessionTokenRef.current)) {
+        projectedHistoryEntryIdRef.current = st.entryId
+        const { state: nextState, target, changed } = jumpNavHistoryByEntryId(
+          navHistoryRef.current,
+          st.entryId,
+          window.scrollY || 0,
+        )
+        if (changed && target) {
+          navHistoryRef.current = nextState
+          setNavHistory(nextState)
+          applyRestoredNavEntry(target)
+          return
+        }
+      }
+      const cur = navHistoryRef.current.entries[navHistoryRef.current.index]
+      const payload: BrowserNavHistoryPayload = {
+        __dasfolioNav: true,
+        sessionToken: navSessionTokenRef.current,
+        entryId: cur.entryId,
+      }
+      window.history.replaceState(payload, '', window.location.href)
+      projectedHistoryEntryIdRef.current = cur.entryId
+    } catch {
+      // ignore
+    }
+  }, [authRequired, applyRestoredNavEntry])
+
+  useEffect(() => {
+    const onScroll = () => {
+      lastScrollYRef.current = window.scrollY || 0
+    }
+    const onUserManualScroll = () => {
+      pendingAsyncScrollRef.current = null
+      preNavScrollYRef.current = null
+    }
+    const onPrePointer = () => {
+      pendingAsyncScrollRef.current = null
+      preNavScrollYRef.current = { y: window.scrollY || 0, at: Date.now() }
+    }
+    const onPreKey = (e: KeyboardEvent) => {
+      if (
+        e.key === 'PageDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === ' '
+      ) {
+        pendingAsyncScrollRef.current = null
+      }
+      preNavScrollYRef.current = { y: window.scrollY || 0, at: Date.now() }
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    window.addEventListener('wheel', onUserManualScroll, { passive: true })
+    window.addEventListener('touchmove', onUserManualScroll, { passive: true })
+    window.addEventListener('pointerdown', onPrePointer, { capture: true, passive: true })
+    window.addEventListener('keydown', onPreKey, { capture: true, passive: true })
+    return () => {
+      window.removeEventListener('scroll', onScroll)
+      window.removeEventListener('wheel', onUserManualScroll)
+      window.removeEventListener('touchmove', onUserManualScroll)
+      window.removeEventListener('pointerdown', onPrePointer, { capture: true })
+      window.removeEventListener('keydown', onPreKey, { capture: true })
+    }
+  }, [])
+
+  useEffect(() => {
+    if (isRestoringHistoryRef.current) {
+      isRestoringHistoryRef.current = false
+      preNavScrollYRef.current = null
+      const targetTop = pendingHistoryScrollRef.current
+      pendingHistoryScrollRef.current = null
+      if (targetTop != null) {
+        window.requestAnimationFrame(() => {
+          if (typeof window.scrollTo === 'function') {
+            window.scrollTo({ top: targetTop })
+          }
+        })
+      }
+      return
+    }
+    const pre = preNavScrollYRef.current
+    const savedScroll = pre && Date.now() - pre.at < 1000 ? pre.y : lastScrollYRef.current
+    preNavScrollYRef.current = null
+    const { state: nextState, kind, activeEntry } = recordNavHistory(
+      navHistoryRef.current,
+      {
+        tab,
+        filter,
+        albumInnerView,
+        semanticMode,
+        activePersonName,
+      },
+      savedScroll,
+    )
+    if (kind === 'noop') return
+    pendingAsyncScrollRef.current = null
+    navHistoryRef.current = nextState
+    setNavHistory(nextState)
+    if (kind === 'push') {
+      const payload: BrowserNavHistoryPayload = {
+        __dasfolioNav: true,
+        sessionToken: navSessionTokenRef.current,
+        entryId: activeEntry.entryId,
+      }
+      const now = Date.now()
+      expectedPopstateRef.current = expectedPopstateRef.current.filter((x) => now - x.at < 1500)
+      if (expectedPopstateRef.current.length > 0) {
+        if (pendingBrowserPushRef.current) {
+          window.clearTimeout(pendingBrowserPushRef.current.timer)
+        }
+        const timer = window.setTimeout(() => {
+          flushPendingBrowserPush()
+        }, 150)
+        pendingBrowserPushRef.current = { payload, timer }
+      } else {
+        try {
+          window.history.pushState(payload, '', window.location.href)
+          projectedHistoryEntryIdRef.current = activeEntry.entryId
+        } catch {
+          // ignore restricted history environments
+        }
+      }
+      if (!restoreFolderScrollRef.current && !restoreAlbumScrollRef.current) {
+        if (typeof window.scrollTo === 'function') {
+          window.scrollTo({ top: 0 })
+        }
+      }
+    }
+  }, [tab, filter, albumInnerView, semanticMode, activePersonName, flushPendingBrowserPush])
+
+  useEffect(() => {
+    const pending = pendingAsyncScrollRef.current
+    if (!pending) return
+    if (Date.now() - pending.at > 3000) {
+      pendingAsyncScrollRef.current = null
+      return
+    }
+    if (loadingMedia) {
+      pending.seenLoading = true
+      return
+    }
+    if (!pending.seenLoading) return
+    const targetTop = pending.top
+    pendingAsyncScrollRef.current = null
+    window.requestAnimationFrame(() => {
+      if (typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: targetTop })
+      }
+    })
+  }, [loadingMedia, items])
+
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      if (authRequired) return
+      if (!isBrowserNavPayload(e.state, navSessionTokenRef.current)) return
+      const entryId = e.state.entryId
+      const now = Date.now()
+      expectedPopstateRef.current = expectedPopstateRef.current.filter((x) => now - x.at < 1500)
+      const expectedIdx = expectedPopstateRef.current.findIndex((x) => x.entryId === entryId)
+      if (expectedIdx >= 0) {
+        expectedPopstateRef.current.splice(0, expectedIdx + 1)
+        if (expectedPopstateRef.current.length === 0) {
+          if (pendingBrowserPushRef.current) {
+            flushPendingBrowserPush()
+          } else {
+            projectedHistoryEntryIdRef.current = entryId
+          }
+        }
+        return
+      }
+      expectedPopstateRef.current = []
+      if (pendingBrowserPushRef.current) {
+        window.clearTimeout(pendingBrowserPushRef.current.timer)
+        pendingBrowserPushRef.current = null
+      }
+      projectedHistoryEntryIdRef.current = entryId
+      const curScroll = typeof window !== 'undefined' ? window.scrollY || 0 : 0
+      const { state: nextState, target, changed } = jumpNavHistoryByEntryId(
+        navHistoryRef.current,
+        entryId,
+        curScroll,
+      )
+      if (!changed || !target) return
+      navHistoryRef.current = nextState
+      setNavHistory(nextState)
+      applyRestoredNavEntry(target)
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [authRequired, applyRestoredNavEntry, flushPendingBrowserPush])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (authRequired || isImeComposing(e)) return
+      if (
+        modalOpenStateRef.current ||
+        document.querySelector('[role="dialog"], [data-detail-modal-open="true"]')
+      ) {
+        return
+      }
+      const target = e.target as HTMLElement | null
+      const isEditable =
+        !!target &&
+        (Boolean(target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) ||
+          target.isContentEditable)
+      if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        if (e.key === '[' || e.code === 'BracketLeft') {
+          if (navHistoryRef.current.index > 0) {
+            e.preventDefault()
+            navigateHistory(-1)
+          }
+          return
+        }
+        if (e.key === ']' || e.code === 'BracketRight') {
+          if (navHistoryRef.current.index < navHistoryRef.current.entries.length - 1) {
+            e.preventDefault()
+            navigateHistory(1)
+          }
+          return
+        }
+      }
+      if (!isMacPlatform && !isEditable && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        if (e.key === 'ArrowLeft') {
+          if (navHistoryRef.current.index > 0) {
+            e.preventDefault()
+            navigateHistory(-1)
+          }
+        } else if (e.key === 'ArrowRight') {
+          if (navHistoryRef.current.index < navHistoryRef.current.entries.length - 1) {
+            e.preventDefault()
+            navigateHistory(1)
+          }
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [authRequired, isMacPlatform, navigateHistory])
+
+  const canGoBack = navHistory.index > 0
+  const canGoForward = navHistory.index < navHistory.entries.length - 1
+  const navPeopleNameMap = new Map<number, string>()
+  for (const p of peopleSnapshot.current?.people ?? []) {
+    navPeopleNameMap.set(p.id, p.name)
+  }
+  const backShortcutHint = isMacPlatform ? '⌘[' : 'Alt+←'
+  const fwdShortcutHint = isMacPlatform ? '⌘]' : 'Alt+→'
+  const prevNavLabel = canGoBack
+    ? describeNavEntry(navHistory.entries[navHistory.index - 1], {
+        albums,
+        storages,
+        peopleNames: navPeopleNameMap,
+      })
+    : null
+  const nextNavLabel = canGoForward
+    ? describeNavEntry(navHistory.entries[navHistory.index + 1], {
+        albums,
+        storages,
+        peopleNames: navPeopleNameMap,
+      })
+    : null
 
   const [tileSize, setTileSize] = useState<number>(() => {
     try {
@@ -1702,15 +2127,50 @@ export default function App() {
       {/* macOS Translucent Sidebar */}
       <aside className="w-[232px] shrink-0 border-r border-white/[0.07] bg-[#161619] flex flex-col justify-between sticky top-0 h-[calc(100vh-2.5rem)]">
         <div className="px-3 py-4 space-y-4 overflow-y-auto">
-          {/* Minimal macOS Wordmark with Colorful App Icon */}
-          <div className="px-2 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <img src="/icon.png" alt="Dasfolio" className="w-6 h-6 rounded-[6px]" />
-              <span className="font-semibold text-[15px] tracking-[-0.02em] text-[#F5F5F7]">
+          {/* Minimal macOS Wordmark with Back/Forward Navigation */}
+          <div className="px-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <img src="/icon.png" alt="Dasfolio" className="w-6 h-6 rounded-[6px] shrink-0" />
+              <span className="font-semibold text-[15px] tracking-[-0.02em] text-[#F5F5F7] truncate">
                 Dasfolio
               </span>
             </div>
-            <span className="text-[10px] text-[#636366] font-medium">Studio</span>
+            <div
+              className="inline-flex items-center rounded-lg bg-white/[0.05] border border-white/[0.08] p-0.5 shrink-0"
+              role="group"
+              aria-label="화면 이동 기록"
+            >
+              <button
+                type="button"
+                disabled={!canGoBack || authRequired}
+                onClick={() => navigateHistory(-1)}
+                aria-label="뒤로 가기"
+                aria-description={prevNavLabel ? `뒤로: ${prevNavLabel}` : undefined}
+                title={
+                  prevNavLabel
+                    ? `뒤로: ${prevNavLabel} (${backShortcutHint})`
+                    : `뒤로 가기 (${backShortcutHint})`
+                }
+                className="p-1 rounded-md text-[#D1D1D6] hover:bg-white/[0.1] hover:text-white disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!canGoForward || authRequired}
+                onClick={() => navigateHistory(1)}
+                aria-label="앞으로 가기"
+                aria-description={nextNavLabel ? `앞으로: ${nextNavLabel}` : undefined}
+                title={
+                  nextNavLabel
+                    ? `앞으로: ${nextNavLabel} (${fwdShortcutHint})`
+                    : `앞으로 가기 (${fwdShortcutHint})`
+                }
+                className="p-1 rounded-md text-[#D1D1D6] hover:bg-white/[0.1] hover:text-white disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
           {/* Categorized Navigation */}
