@@ -574,5 +574,30 @@ def test_detect_group_mode_edge_cases_chunking_hidden_media_and_invalid_embeddin
     assert len(backfilled) == 1 and backfilled[0]["suggest_group_mode"] is True
     assert backfilled[0]["suggest_group_reason"] == "divergent_prototypes"
 
+    # Collage / mirror reflection of the SAME person in one photo (cosine >= 0.25) must NOT trigger same_photo_multi_face
+    with db.write() as conn:
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('콜라주본인', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_collage = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        v1 = np.zeros(512, dtype=np.float32)
+        v1[7] = 1.0
+        v2 = np.zeros(512, dtype=np.float32)
+        v2[7] = 0.85
+        v2[8] = 0.52
+        v2 /= np.linalg.norm(v2)
+        for bx, vec in ((0.1, v1), (0.5, v2)):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (1, ?, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (bx, p_collage, embedding_to_blob(vec), now),
+            )
+    with db.read() as conn:
+        assert detect_group_mode_candidates(conn, [p_collage]) == {}
+
 
 

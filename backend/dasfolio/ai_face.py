@@ -355,13 +355,15 @@ def detect_group_mode_candidates(
 
     reasons: dict[int, str] = {}
 
-    # Signal 1: 2+ user_confirmed faces in the exact same visible photo labeled with the same person_id
+    # Signal 1: 2+ genuinely distinct (cosine < 0.25) user_confirmed faces in the same visible photo
+    # Filtering cosine < 0.25 avoids false positives on collages or mirror reflections of one person.
+    same_photo_pairs: list[tuple[int, int]] = []
     for i in range(0, len(candidate_pids), chunk_size):
         batch = candidate_pids[i : i + chunk_size]
         ph = ",".join("?" for _ in batch)
         for r in conn.execute(
             f"""
-            SELECT DISTINCT f.person_id
+            SELECT f.person_id, f.media_id
             FROM face_detections f
             JOIN media_items m ON m.id = f.media_id
             WHERE f.person_id IN ({ph})
@@ -373,7 +375,44 @@ def detect_group_mode_candidates(
             """,
             batch,
         ).fetchall():
-            reasons[int(r["person_id"])] = "same_photo_multi_face"
+            same_photo_pairs.append((int(r["person_id"]), int(r["media_id"])))
+
+    for pid, mid in same_photo_pairs:
+        if pid in reasons:
+            continue
+        dim_groups: dict[int, list[np.ndarray]] = {}
+        for r in conn.execute(
+            """
+            SELECT embedding_blob
+            FROM face_detections
+            WHERE person_id = ? AND media_id = ? AND match_state = 'user_confirmed'
+              AND embedding_blob IS NOT NULL
+            """,
+            (pid, mid),
+        ).fetchall():
+            blob = r["embedding_blob"]
+            if not blob or len(blob) % 4 != 0:
+                continue
+            try:
+                vec = blob_to_embedding(blob)
+            except Exception:
+                continue
+            if vec.ndim != 1 or vec.size == 0 or not bool(np.all(np.isfinite(vec))):
+                continue
+            norm = float(np.linalg.norm(vec))
+            if not (np.isfinite(norm) and norm > 1e-8):
+                continue
+            dim_groups.setdefault(int(vec.size), []).append(vec / norm)
+        if not dim_groups:
+            continue
+        vecs = max(dim_groups.values(), key=len)
+        if len(vecs) < 2:
+            continue
+        mat = np.stack(vecs, axis=0)
+        pair = mat @ mat.T
+        off = pair[np.triu_indices(len(vecs), k=1)]
+        if len(off) > 0 and float(np.min(off)) < 0.25:
+            reasons[pid] = "same_photo_multi_face"
 
     remaining = [pid for pid in candidate_pids if pid not in reasons]
     if not remaining:
