@@ -829,14 +829,14 @@ export default function App() {
         (Boolean(target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) ||
           target.isContentEditable)
       if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
-        if (e.key === '[' || e.code === 'BracketLeft') {
+        if (e.key === '[' || e.code === 'BracketLeft' || (!isEditable && e.key === 'ArrowLeft')) {
           if (navHistoryRef.current.index > 0) {
             e.preventDefault()
             navigateHistory(-1)
           }
           return
         }
-        if (e.key === ']' || e.code === 'BracketRight') {
+        if (e.key === ']' || e.code === 'BracketRight' || (!isEditable && e.key === 'ArrowRight')) {
           if (navHistoryRef.current.index < navHistoryRef.current.entries.length - 1) {
             e.preventDefault()
             navigateHistory(1)
@@ -868,8 +868,8 @@ export default function App() {
   for (const p of peopleSnapshot.current?.people ?? []) {
     navPeopleNameMap.set(p.id, p.name)
   }
-  const backShortcutHint = isMacPlatform ? '⌘[' : 'Alt+←'
-  const fwdShortcutHint = isMacPlatform ? '⌘]' : 'Alt+→'
+  const backShortcutHint = isMacPlatform ? '⌘← · ⌘[' : 'Alt+←'
+  const fwdShortcutHint = isMacPlatform ? '⌘→ · ⌘]' : 'Alt+→'
   const prevNavLabel = canGoBack
     ? describeNavEntry(navHistory.entries[navHistory.index - 1], {
         albums,
