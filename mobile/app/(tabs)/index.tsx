@@ -27,12 +27,13 @@ import {
   Pencil,
   X,
 } from 'lucide-react-native'
-import { parseMediaTypes, toggleMediaType, type MobileFilter, type MobileMediaItem } from '@contracts/types'
+import { parseMediaTypes, toggleMediaType, type MobileFilter, type MobileMediaItem, type MobileWorkspaceMode } from '@contracts/types'
 import { mobileApi } from '@/api/client'
 import { MetadataEditor } from '@/components/MetadataEditor'
 import { MediaTile } from '@/components/MediaTile'
 import { EmptyState, FilterPill, ScreenHeader } from '@/components/MinimalPrimitives'
 import { TimelineDateScrubber } from '@/components/TimelineDateScrubber'
+import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher'
 import type { ScrubberStop } from '@/utils/timelineScrubber'
 import { useBackupBadgeStore } from '@/store/backupBadgeStore'
 import { useBackupStore } from '@/store/backupStore'
@@ -89,10 +90,15 @@ export default function TimelineScreen() {
   const router = useRouter()
   const queryClient = useQueryClient()
 
+  const meta = useSessionStore((s) => s.meta)
   const prefs = useSessionStore((s) => s.prefs)
   const updatePrefs = useSessionStore((s) => s.updatePrefs)
   const hasScope = useSessionStore((s) => s.hasScope)
-  const isOwner = useSessionStore((s) => s.meta?.preset === 'owner')
+  const canCurateIn = useSessionStore((s) => s.canCurateIn)
+  const isOwner = meta?.preset === 'owner'
+  const [workspace, setWorkspace] = useState<MobileWorkspaceMode>('shared')
+  const effWorkspace: MobileWorkspaceMode = meta?.roleId ? workspace : 'shared'
+  const workspaceScope = `${effWorkspace}:${meta?.roleId || 'owner'}`
   const showBackupBadge = useBackupStore((s) => s.prefs.showBackedUpBadge)
   const backupEnabled = useBackupStore((s) => s.prefs.enabled)
   const resolvePageBadges = useBackupStore((s) => s.resolvePageBadges)
@@ -127,7 +133,7 @@ export default function TimelineScreen() {
   const [smartModalOpen, setSmartModalOpen] = useState(false)
   const [smartName, setSmartName] = useState('')
 
-  const canCurate = hasScope('curate:write')
+  const canCurate = canCurateIn(effWorkspace)
   const columns = prefs.gridColumns
   const tileSize = Math.floor((width - SPACING.gridGap * (columns - 1)) / columns)
 
@@ -155,8 +161,8 @@ export default function TimelineScreen() {
   }, [scrubberFilter])
 
   const bucketsQuery = useQuery({
-    queryKey: ['mobile-buckets', scrubberFilter],
-    queryFn: () => mobileApi.getTimelineBuckets(scrubberFilter),
+    queryKey: ['mobile-buckets', workspaceScope, scrubberFilter],
+    queryFn: () => mobileApi.getTimelineBuckets(scrubberFilter, effWorkspace),
   })
 
   const handleScrubberJump = useCallback((stop: ScrubberStop, isFirstStop: boolean) => {
@@ -173,15 +179,16 @@ export default function TimelineScreen() {
   }, [])
 
   const albumsQuery = useQuery({
-    queryKey: ['mobile-albums'],
-    queryFn: () => mobileApi.listAlbums(),
+    queryKey: ['mobile-albums', workspaceScope],
+    queryFn: () => mobileApi.listAlbums(effWorkspace),
     enabled: albumModalOpen,
   })
 
   const mediaQuery = useInfiniteQuery({
-    queryKey: ['mobile-timeline', activeFilter, stackSimilar],
+    queryKey: ['mobile-timeline', workspaceScope, activeFilter, stackSimilar],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => mobileApi.queryMedia(activeFilter, PAGE_SIZE, pageParam, stackSimilar),
+    queryFn: ({ pageParam, signal }) =>
+      mobileApi.queryMedia(activeFilter, PAGE_SIZE, pageParam, stackSimilar, signal, effWorkspace),
     getNextPageParam: (lastPage, allPages) => {
       const loaded = allPages.reduce((sum, p) => sum + p.items.length, 0)
       return loaded < lastPage.total ? loaded : undefined
@@ -194,18 +201,24 @@ export default function TimelineScreen() {
   )
   const totalCount = mediaQuery.data?.pages[0]?.total ?? 0
 
+  const canShowBadgesHere =
+    !meta?.debugImpersonating &&
+    showBackupBadge &&
+    ((effWorkspace === 'shared' && isOwner && !meta?.roleId) ||
+      (effWorkspace === 'personal' && Boolean(meta?.roleId)))
+
   useEffect(() => {
-    if (isOwner && showBackupBadge && items.length > 0) {
+    if (canShowBadgesHere && items.length > 0) {
       void resolvePageBadges(items)
     }
-  }, [isOwner, showBackupBadge, items, badgeRevision, resolvePageBadges])
+  }, [canShowBadgesHere, items, badgeRevision, resolvePageBadges])
 
   useFocusEffect(
     useCallback(() => {
-      if (isOwner && showBackupBadge) {
+      if (canShowBadgesHere) {
         void syncPresenceOnly()
       }
-    }, [isOwner, showBackupBadge, syncPresenceOnly]),
+    }, [canShowBadgesHere, syncPresenceOnly]),
   )
 
   const years = useMemo(() => {
@@ -243,7 +256,7 @@ export default function TimelineScreen() {
       toggleSelect(item.id)
       return
     }
-    setViewerItems(items)
+    setViewerItems(items, effWorkspace)
     router.push(`/viewer/${item.id}`)
   }
 
@@ -256,10 +269,10 @@ export default function TimelineScreen() {
 
   async function runBatch(payload: Parameters<typeof mobileApi.batchMedia>[0], label: string) {
     try {
-      await mobileApi.batchMedia(payload)
+      await mobileApi.batchMedia(payload, effWorkspace)
       setSelectionMode(false)
       setSelectedIds(new Set())
-      await queryClient.invalidateQueries({ queryKey: ['mobile-timeline'] })
+      await queryClient.invalidateQueries({ queryKey: ['mobile-timeline', workspaceScope] })
       Alert.alert('완료', label)
     } catch (e) {
       Alert.alert('실패', e instanceof Error ? e.message : '일괄 작업에 실패했습니다.')
@@ -270,17 +283,20 @@ export default function TimelineScreen() {
     const clean = newAlbumName.trim()
     if (!clean) return
     try {
-      await mobileApi.saveAlbumFromFilter({
-        mode: 'create',
-        name: clean,
-        media_ids: selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : null,
-        filter: selectionMode && selectedIds.size > 0 ? undefined : activeFilter,
-      })
+      await mobileApi.saveAlbumFromFilter(
+        {
+          mode: 'create',
+          name: clean,
+          media_ids: selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : null,
+          filter: selectionMode && selectedIds.size > 0 ? undefined : activeFilter,
+        },
+        effWorkspace,
+      )
       setNewAlbumName('')
       setAlbumModalOpen(false)
       setSelectionMode(false)
       setSelectedIds(new Set())
-      await queryClient.invalidateQueries({ queryKey: ['mobile-albums'] })
+      await queryClient.invalidateQueries({ queryKey: ['mobile-albums', workspaceScope] })
       Alert.alert('저장 완료', `'${clean}' 앨범에 저장했습니다.`)
     } catch (e) {
       Alert.alert('실패', e instanceof Error ? e.message : '앨범 저장에 실패했습니다.')
@@ -289,16 +305,19 @@ export default function TimelineScreen() {
 
   async function handleAppendToAlbum(albumId: number, albumName: string) {
     try {
-      await mobileApi.saveAlbumFromFilter({
-        mode: 'append',
-        album_id: albumId,
-        media_ids: selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : null,
-        filter: selectionMode && selectedIds.size > 0 ? undefined : activeFilter,
-      })
+      await mobileApi.saveAlbumFromFilter(
+        {
+          mode: 'append',
+          album_id: albumId,
+          media_ids: selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : null,
+          filter: selectionMode && selectedIds.size > 0 ? undefined : activeFilter,
+        },
+        effWorkspace,
+      )
       setAlbumModalOpen(false)
       setSelectionMode(false)
       setSelectedIds(new Set())
-      await queryClient.invalidateQueries({ queryKey: ['mobile-albums'] })
+      await queryClient.invalidateQueries({ queryKey: ['mobile-albums', workspaceScope] })
       Alert.alert('추가 완료', `'${albumName}' 앨범에 추가했습니다.`)
     } catch (e) {
       Alert.alert('실패', e instanceof Error ? e.message : '앨범 추가에 실패했습니다.')
@@ -309,7 +328,7 @@ export default function TimelineScreen() {
     const clean = smartName.trim()
     if (!clean) return
     try {
-      await mobileApi.createSmartCategory(clean, activeFilter)
+      await mobileApi.createSmartCategory(clean, activeFilter, 'sparkles', effWorkspace)
       setSmartName('')
       setSmartModalOpen(false)
       await queryClient.invalidateQueries({ queryKey: ['mobile-smart-categories'] })
@@ -361,6 +380,20 @@ export default function TimelineScreen() {
             </>
           )
         }
+      />
+
+      <WorkspaceSwitcher
+        kind="photos"
+        value={effWorkspace}
+        onChange={(next) => {
+          if (next !== effWorkspace) {
+            setSelectionMode(false)
+            setSelectedIds(new Set())
+            setJumpTarget(null)
+            setVisibleDate(null)
+            setWorkspace(next)
+          }
+        }}
       />
 
       <ScrollView
@@ -490,6 +523,7 @@ export default function TimelineScreen() {
                 <MediaTile
                   item={item}
                   size={tileSize}
+                  workspace={effWorkspace}
                   selectionMode={selectionMode}
                   selected={selectedIds.has(item.id)}
                   onPress={() => handleTilePress(item)}

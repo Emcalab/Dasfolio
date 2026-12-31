@@ -503,11 +503,16 @@ class MobileBackupService:
         coord: StorageOperationCoordinator,
         indexer: Any,
         broadcaster: Any,
+        *,
+        workspace_id: str = "owner",
+        root_target_mode: bool = False,
     ) -> None:
         self.db = db
         self.coord = coord
         self.indexer = indexer
         self.broadcaster = broadcaster
+        self.workspace_id = workspace_id
+        self.root_target_mode = root_target_mode
 
         self._lock = threading.Lock()
         self._upload_stripes: list[threading.Lock] = [threading.Lock() for _ in range(128)]
@@ -639,7 +644,9 @@ class MobileBackupService:
                     online_sids = [
                         sid
                         for sid, info in st_map.items()
-                        if info["online"] and not self.coord.is_quiescing(sid, info["volume_uuid"])
+                        if info["online"] and not self.coord.is_quiescing(
+                            sid, info["volume_uuid"], workspace_id=self.workspace_id
+                        )
                     ]
                     if online_sids:
                         ph = ",".join("?" for _ in online_sids)
@@ -825,7 +832,7 @@ class MobileBackupService:
 
         st = self._get_storage_row(storage_id)
         vol_uuid = (st.get("volume_uuid") or "").strip()
-        if self.coord.is_quiescing(storage_id, vol_uuid or None):
+        if self.coord.is_quiescing(storage_id, vol_uuid or None, workspace_id=self.workspace_id):
             raise StorageQuiescingError("DAS 안전 분리 또는 종료 중이라 백업 작업을 진행할 수 없습니다.")
 
         is_online, resolved_root, mount_path = resolve_storage_mount(st)
@@ -909,7 +916,10 @@ class MobileBackupService:
         with sem:
             try:
                 with self.coord.track_operation(
-                    storage_id, kind="sha", volume_uuid=volume_uuid
+                    storage_id,
+                    kind="sha",
+                    volume_uuid=volume_uuid,
+                    workspace_id=self.workspace_id,
                 ) as cancel_ev:
                     flags = os.O_RDONLY
                     if hasattr(os, "O_NOFOLLOW"):
@@ -1043,18 +1053,23 @@ class MobileBackupService:
             hashed_files_all += hf
             total_bytes_all += tb
             hashed_bytes_all += hb
-            raw_base = rd.get("mobile_backup_base_rel_path")
-            try:
-                backup_base_dir = normalize_storage_backup_base_rel_path(raw_base)
-            except HTTPException:
-                backup_base_dir = None
+            if self.root_target_mode:
+                backup_base_dir = ""
+                can_write_base = True
+            else:
+                raw_base = rd.get("mobile_backup_base_rel_path")
+                try:
+                    backup_base_dir = normalize_storage_backup_base_rel_path(raw_base)
+                except HTTPException:
+                    backup_base_dir = None
+                can_write_base = bool(backup_base_dir)
             storages_out.append({
                 "id": int(rd["id"]),
                 "name": rd["name"],
                 "status": "online" if online else "offline",
                 "publish_mode": publish_mode,
                 "backup_base_dir": backup_base_dir,
-                "writable": online and bool(backup_base_dir) and (not settings.strict_das_readonly) and (not ext_missing_uuid) and publish_mode not in ("unsupported", "offline"),
+                "writable": online and can_write_base and (not settings.strict_das_readonly) and (not ext_missing_uuid) and publish_mode not in ("unsupported", "offline"),
                 "inventory_complete": bool(rd["inventory_complete"]),
                 "inventory_generation": int(rd["inventory_generation"] or 0),
                 "total_files": tf,
@@ -1099,6 +1114,8 @@ class MobileBackupService:
 
         Never browses nested subtrees and never exposes any folder outside the configured base dir.
         """
+        if self.root_target_mode:
+            raise HTTPException(403, "서버에서 지정한 개인 백업 폴더만 사용할 수 있습니다.")
         st_row, root, _vol_identity, _caps = self._resolve_verified_storage(storage_id, for_write=False)
         base_dir = normalize_storage_backup_base_rel_path(st_row.get("mobile_backup_base_rel_path"))
         if not base_dir:
@@ -1114,7 +1131,11 @@ class MobileBackupService:
         folders: list[dict[str, Any]] = []
         seen_rel_folded: set[str] = set()
         with self.coord.track_operation(
-            storage_id, kind="read", device_id=device_id, volume_uuid=vol_uuid
+            storage_id,
+            kind="read",
+            device_id=device_id,
+            volume_uuid=vol_uuid,
+            workspace_id=self.workspace_id,
         ) as cancel_ev:
             if cancel_ev.is_set():
                 raise StorageQuiescingError("저장소 분리 또는 취소가 진행 중입니다.")
@@ -1192,6 +1213,8 @@ class MobileBackupService:
         recheck_auth: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Safely create a direct 1-level folder inside the storage's configured mobile_backup_base_rel_path."""
+        if self.root_target_mode:
+            raise HTTPException(403, "서버에서 지정한 개인 백업 폴더 외에는 폴더를 생성할 수 없습니다.")
         clean_name = sanitize_backup_folder_name(folder_name)
         st, root, _vol_identity, _caps = self._resolve_verified_storage(storage_id, for_write=True)
         base_dir = self._require_storage_backup_base_dir(st)
@@ -1208,7 +1231,11 @@ class MobileBackupService:
             dir_flags |= os.O_NOFOLLOW
 
         with self.coord.track_operation(
-            storage_id, kind="mkdir", device_id=device_id, volume_uuid=vol_uuid
+            storage_id,
+            kind="mkdir",
+            device_id=device_id,
+            volume_uuid=vol_uuid,
+            workspace_id=self.workspace_id,
         ) as cancel_ev:
             if cancel_ev.is_set():
                 raise StorageQuiescingError("저장소 분리 또는 취소가 진행 중입니다.")
@@ -1563,8 +1590,11 @@ class MobileBackupService:
 
         clean_name = sanitize_backup_filename(filename)
         st, root, vol_identity, _caps = self._resolve_verified_storage(storage_id, for_write=True)
-        base_dir = self._require_storage_backup_base_dir(st)
-        clean_subdir = resolve_anchored_backup_subdir(base_dir, target_subdir)
+        if self.root_target_mode:
+            clean_subdir = ""
+        else:
+            base_dir = self._require_storage_backup_base_dir(st)
+            clean_subdir = resolve_anchored_backup_subdir(base_dir, target_subdir)
         vol_uuid = (st.get("volume_uuid") or "").strip() or None
 
         # Free space guard (507 Insufficient Storage)
@@ -1755,7 +1785,11 @@ class MobileBackupService:
         staging_dir_fd: int | None = None
         try:
             with self.coord.track_operation(
-                storage_id, kind="upload_init", device_id=device_id, volume_uuid=vol_uuid
+                storage_id,
+                kind="upload_init",
+                device_id=device_id,
+                volume_uuid=vol_uuid,
+                workspace_id=self.workspace_id,
             ) as cancel_ev:
                 if cancel_ev.is_set():
                     raise StorageQuiescingError("저장소 분리 또는 취소가 진행 중입니다.")
@@ -1795,7 +1829,15 @@ class MobileBackupService:
             "lease_generation": 1,
         }
 
-    def get_upload_status(self, *, upload_id: str, device_id: str) -> dict[str, Any]:
+    def get_upload_status(
+        self,
+        *,
+        upload_id: str,
+        device_id: str,
+        recheck_auth: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        if recheck_auth is not None:
+            recheck_auth()
         with self.db.read() as conn:
             row = conn.execute(
                 "SELECT * FROM backup_uploads WHERE upload_id = ? AND device_id = ?",
@@ -1882,7 +1924,11 @@ class MobileBackupService:
 
             vol_uuid = (st.get("volume_uuid") or "").strip() or None
             with self.coord.track_operation(
-                sid, kind="upload_chunk", device_id=device_id, volume_uuid=vol_uuid
+                sid,
+                kind="upload_chunk",
+                device_id=device_id,
+                volume_uuid=vol_uuid,
+                workspace_id=self.workspace_id,
             ) as cancel_ev:
                 if cancel_ev.is_set():
                     raise StorageQuiescingError("작업이 취소되었습니다.")
@@ -2258,6 +2304,8 @@ class MobileBackupService:
             if row["phase"] == "publishing" and row["publish_candidate_rel_path"]:
                 cand_rel_prev = str(row["publish_candidate_rel_path"])
                 cand_parent = str(Path(cand_rel_prev).parent).replace("\\", "/")
+                if cand_parent == ".":
+                    cand_parent = ""
                 cand_base = Path(cand_rel_prev).name
                 try:
                     pfd = _open_dir_nofollow(root, cand_parent, create=False)
@@ -2294,8 +2342,12 @@ class MobileBackupService:
                         }
 
             # Validate configured base dir & anchored target_subdir BEFORE hashing large files
-            base_dir = self._require_storage_backup_base_dir(st)
-            target_subdir = resolve_anchored_backup_subdir(base_dir, row["target_subdir"])
+            if self.root_target_mode:
+                base_dir = ""
+                target_subdir = ""
+            else:
+                base_dir = self._require_storage_backup_base_dir(st)
+                target_subdir = resolve_anchored_backup_subdir(base_dir, row["target_subdir"])
 
             # Renew lease before hashing large files so another device cannot expire us mid-SHA
             with self.db.write() as conn:
@@ -2312,7 +2364,11 @@ class MobileBackupService:
                     raise HTTPException(409, "업로드 세션 상태가 변경되었습니다.")
 
             with self.coord.track_operation(
-                sid, kind="publish", device_id=device_id, volume_uuid=vol_uuid
+                sid,
+                kind="publish",
+                device_id=device_id,
+                volume_uuid=vol_uuid,
+                workspace_id=self.workspace_id,
             ) as cancel_ev:
                 # 1. Verify full SHA-256, exact byte length, media signature, timestamp & fsync via O_NOFOLLOW FD
                 sfd_verify = _open_dir_nofollow(root, UPLOAD_STAGING_DIR, create=False)
@@ -2451,12 +2507,13 @@ class MobileBackupService:
                 # 3. Publish safely under per-(volume, directory) lock (APFS/HFS+ RENAME_EXCL or exFAT 1A locked rename)
                 with self._get_publish_lock(vol_identity, target_subdir):
                     # Re-check configured base_dir inside lock in case web settings changed during hashing
-                    latest_st = self._get_storage_row(sid)
-                    if normalize_storage_backup_base_rel_path(latest_st.get("mobile_backup_base_rel_path")) != base_dir:
-                        raise HTTPException(
-                            409,
-                            "모바일 백업 기준 폴더 설정이 변경되었습니다. 백업 폴더를 다시 지정해 주세요.",
-                        )
+                    if not self.root_target_mode:
+                        latest_st = self._get_storage_row(sid)
+                        if normalize_storage_backup_base_rel_path(latest_st.get("mobile_backup_base_rel_path")) != base_dir:
+                            raise HTTPException(
+                                409,
+                                "모바일 백업 기준 폴더 설정이 변경되었습니다. 백업 폴더를 다시 지정해 주세요.",
+                            )
                     # Resolve Live Photo shared stem INSIDE publish lock so concurrent HEIC+MOV never race
                     base_filename = row["original_filename"]
                     if row["live_group_id"]:
@@ -2484,7 +2541,7 @@ class MobileBackupService:
                             def _handle_same_file_collision(existing_name: str) -> dict[str, Any] | None:
                                 ex_sha, ex_stat = self._compute_file_sha_dirfd(dest_dir_fd, existing_name)
                                 if ex_sha == actual_sha and ex_stat is not None and ex_stat.st_size == expected_size:
-                                    ex_rel = f"{target_subdir}/{existing_name}"
+                                    ex_rel = f"{target_subdir}/{existing_name}" if target_subdir else existing_name
                                     try:
                                         os.unlink(tmp_name, dir_fd=staging_dir_fd)
                                     except OSError:
@@ -2525,13 +2582,15 @@ class MobileBackupService:
                                 for attempt in range(0, 200):
                                     # Final pre-publish verification inside critical section
                                     recheck_auth()
-                                    if cancel_ev.is_set() or self.coord.is_quiescing(sid, vol_uuid):
+                                    if cancel_ev.is_set() or self.coord.is_quiescing(
+                                        sid, vol_uuid, workspace_id=self.workspace_id
+                                    ):
                                         raise StorageQuiescingError("게시 직전 저장소 분리 또는 취소가 감지되었습니다.")
                                     if self.db.get_runtime_settings().strict_das_readonly:
                                         raise HTTPException(403, "DAS 읽기 전용 모드가 활성화되어 게시를 중단합니다.")
 
                                     cand_name = build_collision_candidate(base_filename, yymmdd, attempt)
-                                    cand_rel = f"{target_subdir}/{cand_name}"
+                                    cand_rel = f"{target_subdir}/{cand_name}" if target_subdir else cand_name
 
                                     # Case-insensitive & NFC/NFD collision check via dir_fd
                                     if existing_entries is not None:
@@ -2693,8 +2752,11 @@ class MobileBackupService:
         upload_id: str,
         device_id: str,
         catalog_epoch: int | None = None,
+        recheck_auth: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         with self._get_upload_lock(upload_id):
+            if recheck_auth is not None:
+                recheck_auth()
             with self.db.read() as conn:
                 row = conn.execute(
                     "SELECT * FROM backup_uploads WHERE upload_id = ? AND device_id = ?",
@@ -2972,7 +3034,7 @@ class MobileBackupService:
                 sinfo = st_map.get(sid)
                 if not sinfo or not sinfo["online"]:
                     continue
-                if self.coord.is_quiescing(sid, sinfo.get("volume_uuid")):
+                if self.coord.is_quiescing(sid, sinfo.get("volume_uuid"), workspace_id=self.workspace_id):
                     continue
                 # Atomically claim a bounded batch of pending rows BEFORE indexing so concurrent
                 # uploads stay 'pending' instead of being stranded for 300s.
@@ -3128,7 +3190,9 @@ class MobileBackupService:
                 mid = int(r["id"])
                 sid = int(r["storage_id"])
                 sinfo = st_map.get(sid)
-                if not sinfo or not sinfo["online"] or self.coord.is_quiescing(sid, sinfo["volume_uuid"]):
+                if not sinfo or not sinfo["online"] or self.coord.is_quiescing(
+                    sid, sinfo["volume_uuid"], workspace_id=self.workspace_id
+                ):
                     continue
                 ok_live, _ = self._verify_online_media_row(r, st_map)
                 if not ok_live:

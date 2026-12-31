@@ -214,9 +214,11 @@ os.environ["DASFOLIO_DISABLE_KEYCHAIN"] = "1"
 from dasfolio.app import create_app
 from dasfolio.config import BootstrapConfig, save_bootstrap_config
 from dasfolio.db import utcnow_iso
+from dasfolio.media_utils import compute_fast_hash, compute_full_sha256
 
 das = tmp / "das"
 das.mkdir(parents=True)
+(das / "MobileBackup").mkdir(parents=True)
 thumbs = tmp / "thumbs"
 thumbs.mkdir(parents=True)
 Image.new("RGB", (640, 480), (40, 120, 220)).save(das / "sample.jpg", format="JPEG")
@@ -237,35 +239,43 @@ save_bootstrap_config(
 )
 app = create_app(enable_mount_watcher=False)
 state = app.state.dasfolio
+state.db.save_runtime_settings({"strict_das_readonly": False})
 now = utcnow_iso()
 with state.db.write() as conn:
     conn.execute(
         """
         INSERT INTO storages (
             id, name, root_abs_path, root_rel_path, volume_uuid, volume_name,
-            last_mount_path, thumb_location, status, auto_sync_enabled, created_at, updated_at
-        ) VALUES (1, 'E2E Test DAS', ?, '', NULL, 'E2EVol', ?, 'local', 'online', 1, ?, ?)
+            last_mount_path, mobile_backup_base_rel_path, thumb_location, status, auto_sync_enabled, created_at, updated_at
+        ) VALUES (1, 'E2E Test DAS', ?, '', NULL, 'E2EVol', ?, 'MobileBackup', 'local', 'online', 1, ?, ?)
         """,
         (str(das), str(das), now, now),
     )
     rows = [
-        (1, "sample.jpg", "sample", ".jpg", "photo", "2026-05-10T10:00:00+09:00", 2026, 5, 10, 37.5665, 126.9780, "exif", "대한민국", "서울특별시", "중구", "서울특별시 · 중구", 1),
-        (2, "proraw.DNG", "proraw", ".dng", "raw", "2026-05-11T11:00:00+09:00", 2026, 5, 11, None, None, None, None, None, None, None, 0),
-        (3, "dslr.CR3", "dslr", ".cr3", "raw", "2025-11-18T19:00:00+09:00", 2025, 11, 18, None, None, None, None, None, None, None, 0),
-        (4, "tokyo_night.jpg", "tokyo_night", ".jpg", "photo", "2025-11-18T20:00:00+09:00", 2025, 11, 18, 35.6586, 139.7454, "exif", "일본", "도쿄도", "미나토구", "일본 · 도쿄도", 0),
-        (5, "clip.MP4", "clip", ".mp4", "video", "2026-06-01T14:30:00+09:00", 2026, 6, 1, None, None, None, None, None, None, None, 0),
+        (1, "sample.jpg", "sample", ".jpg", "photo", "2026-05-10T10:00:00+09:00", 2026, 5, 10, 37.5665, 126.9780, "exif", "대한민국", "서울특별시", "중구", "서울특별시 · 중구", 1, 640, 480),
+        (2, "proraw.DNG", "proraw", ".dng", "raw", "2026-05-11T11:00:00+09:00", 2026, 5, 11, None, None, None, None, None, None, None, 0, 640, 480),
+        (3, "dslr.CR3", "dslr", ".cr3", "raw", "2025-11-18T19:00:00+09:00", 2025, 11, 18, None, None, None, None, None, None, None, 0, 640, 480),
+        (4, "tokyo_night.jpg", "tokyo_night", ".jpg", "photo", "2025-11-18T20:00:00+09:00", 2025, 11, 18, 35.6586, 139.7454, "exif", "일본", "도쿄도", "미나토구", "일본 · 도쿄도", 0, 640, 480),
+        (5, "clip.MP4", "clip", ".mp4", "video", "2026-06-01T14:30:00+09:00", 2026, 6, 1, None, None, None, None, None, None, None, 0, 640, 480),
     ]
-    for mid, fn, stem, ext, mt, cap, y, m, d, lat, lon, gsrc, country, a1, a2, pdisp, fav in rows:
+    for mid, fn, stem, ext, mt, cap, y, m, d, lat, lon, gsrc, country, a1, a2, pdisp, fav, w, h in rows:
+        fpath = das / fn
+        fst = fpath.stat()
         conn.execute(
             """
             INSERT INTO media_items (
                 id, storage_id, rel_path, dir_path, filename, stem, ext, media_type,
-                file_size, mtime_ns, captured_at, capture_year, capture_month, capture_day,
+                file_size, mtime_ns, fast_hash, full_sha256, width, height, orientation,
+                captured_at, capture_year, capture_month, capture_day,
                 gps_lat, gps_lon, gps_source, place_country, place_admin1, place_admin2, place_display,
                 favorite, index_stage, is_missing, hidden, created_at, updated_at
-            ) VALUES (?, 1, ?, '', ?, ?, ?, ?, 2048, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'geocoded', 0, 0, ?, ?)
+            ) VALUES (?, 1, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'geocoded', 0, 0, ?, ?)
             """,
-            (mid, fn, fn, stem, ext, mt, cap, y, m, d, lat, lon, gsrc, country, a1, a2, pdisp, fav, now, now),
+            (
+                mid, fn, fn, stem, ext, mt,
+                fst.st_size, fst.st_mtime_ns, compute_fast_hash(fpath), compute_full_sha256(fpath), w, h,
+                cap, y, m, d, lat, lon, gsrc, country, a1, a2, pdisp, fav, now, now,
+            ),
         )
 
 uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

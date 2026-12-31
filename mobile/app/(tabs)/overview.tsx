@@ -12,7 +12,8 @@ import { useViewerStore } from '@/store/viewerStore'
 import { canEnableAppLock } from '@/security/biometricLabel'
 import { useTheme } from '@/theme/ThemeProvider'
 import { TABULAR_NUMS } from '@/theme/tokens'
-import { formatBytes, type MobileDashboardPayload, type MobileStatusPayload, type MobileAuditSummaryPayload } from '@contracts/types'
+import { formatBytes, type MobileDashboardPayload, type MobileDebugRoleOption, type MobileStatusPayload, type MobileAuditSummaryPayload } from '@contracts/types'
+import { clearAllClientCaches } from '../_layout'
 import { getBiometricCapability } from '@/security/biometricGate'
 
 const themes = [['dark', '다크'], ['light', '라이트'], ['system', '시스템']] as const
@@ -27,7 +28,21 @@ const states: Record<string, string> = {
 
 export default function Overview() {
   const { colors, preference, setPreference } = useTheme()
-  const { meta, prefs, updatePrefs, hasScope, signOut } = useSessionStore()
+  const {
+    meta,
+    realMeta,
+    debugRoleOverride,
+    isDemoMode,
+    prefs,
+    updatePrefs,
+    hasScope,
+    signOut,
+    enterDebugPreview,
+    exitDebugPreview,
+  } = useSessionStore()
+  const isRealOwner = !isDemoMode && ((realMeta || meta)?.realPreset || (realMeta || meta)?.preset) === 'owner'
+  const [debugRoles, setDebugRoles] = useState<MobileDebugRoleOption[]>([])
+  const [switchingDebug, setSwitchingDebug] = useState(false)
   const refreshBackupTargets = useBackupStore((s) => s.refreshTargets)
   const refreshBackupNet = useBackupStore((s) => s.refreshNetworkAndPermission)
   const canAudit = hasScope('audit:read')
@@ -56,9 +71,16 @@ export default function Overview() {
       mobileApi.queryMedia({ pick_flag: 'pick' }, 1, 0, false).then(value => { if (active) setPicked(value.total) }),
     ]
     if (canAudit) requests.push(mobileApi.getAuditSummary().then(value => { if (active) setAudit(value) }))
-    if (meta?.preset === 'owner') {
+    if ((meta?.preset === 'owner' || meta?.roleId) && !meta?.debugImpersonating) {
       requests.push(refreshBackupTargets().then(() => undefined))
       requests.push(refreshBackupNet())
+    }
+    if (isRealOwner) {
+      requests.push(
+        mobileApi.getDebugRoles().then((r) => {
+          if (active) setDebugRoles(r.roles || [])
+        }),
+      )
     }
     Promise.allSettled(requests).then(results => {
       if (!active) return
@@ -177,6 +199,57 @@ export default function Overview() {
           <Text style={detail}>색인 {summary.total_indexed} · 썸네일 누락 {summary.missing_thumbs} · 중복 파일 {summary.duplicate_files}</Text>
         </SectionCard>}
         <AutoBackupSettingsCard />
+        {isRealOwner ? (
+          <SectionCard style={styles.card}>
+            <Text style={heading}>디버그 권한 미리보기 (읽기 전용)</Text>
+            <Text style={detail}>
+              소유자 전용 기능입니다. 선택한 권한의 화면과 독립 보관함을 읽기 전용으로 확인합니다. 미리보기 중에는 백업과 수정이 모두 잠깁니다.
+            </Text>
+            <View style={styles.choices}>
+              <FilterPill
+                label="소유자 (기본)"
+                active={!debugRoleOverride}
+                onPress={() => {
+                  if (!debugRoleOverride || switchingDebug) return
+                  setSwitchingDebug(true)
+                  void (async () => {
+                    try {
+                      await clearAllClientCaches()
+                      await exitDebugPreview()
+                      reload()
+                    } catch {
+                      Alert.alert('소유자 복귀에 실패했습니다.')
+                    } finally {
+                      setSwitchingDebug(false)
+                    }
+                  })()
+                }}
+              />
+              {debugRoles.map((opt) => (
+                <FilterPill
+                  key={opt.debug_role}
+                  label={opt.kind === 'custom_role' ? `[독립] ${opt.label}` : opt.label}
+                  active={debugRoleOverride?.debugRole === opt.debug_role}
+                  onPress={() => {
+                    if (debugRoleOverride?.debugRole === opt.debug_role || switchingDebug) return
+                    setSwitchingDebug(true)
+                    void (async () => {
+                      try {
+                        await clearAllClientCaches()
+                        await enterDebugPreview(opt.debug_role, opt.label)
+                        reload()
+                      } catch {
+                        Alert.alert('디버그 미리보기 전환에 실패했습니다.')
+                      } finally {
+                        setSwitchingDebug(false)
+                      }
+                    })()
+                  }}
+                />
+              ))}
+            </View>
+          </SectionCard>
+        ) : null}
         <SectionCard style={styles.card}>
           <Text style={heading}>연결 및 보안</Text>
           <Text selectable style={detail}>Tailscale HTTPS{'\n'}{meta?.origin}</Text>
@@ -255,13 +328,15 @@ export default function Overview() {
             const cleared = await Promise.all([Image.clearMemoryCache(), Image.clearDiskCache()])
             Alert.alert(cleared.every(Boolean) ? '이미지 캐시를 비웠습니다.' : '일부 캐시를 비우지 못했습니다.')
           })}><Text style={text}>기기 이미지 캐시 비우기</Text></Pressable>
-          <Pressable style={divider} disabled={pending} onPress={() =>
-            Alert.alert('기기 연결을 해제하시겠습니까?', '다시 사용하려면 기기를 연결해야 합니다.', [
-              { text: '취소', style: 'cancel' },
-              { text: '로그아웃', style: 'destructive', onPress: () => run(() => signOut()) },
-            ])}>
-            <Text style={[text, { fontWeight: '600' }]}>기기 연결 해제 / 로그아웃</Text>
-          </Pressable>
+          {!debugRoleOverride ? (
+            <Pressable style={divider} disabled={pending} onPress={() =>
+              Alert.alert('기기 연결을 해제하시겠습니까?', '다시 사용하려면 기기를 연결해야 합니다.', [
+                { text: '취소', style: 'cancel' },
+                { text: '로그아웃', style: 'destructive', onPress: () => run(() => signOut()) },
+              ])}>
+              <Text style={[text, { fontWeight: '600' }]}>기기 연결 해제 / 로그아웃</Text>
+            </Pressable>
+          ) : null}
         </SectionCard>
       </ScrollView>
     </SafeAreaView>

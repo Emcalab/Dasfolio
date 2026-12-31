@@ -8,6 +8,8 @@ const KEYS = {
   PREFS: 'dasfolio.mobile.prefs.v1',
 } as const
 
+import type { MobileWorkspaceCapabilities } from '@contracts/types'
+
 export interface StoredSessionMeta {
   origin: string
   serverId: string
@@ -17,6 +19,14 @@ export interface StoredSessionMeta {
   preset: 'owner' | 'friend_curate' | 'friend_readonly'
   scopes: string[]
   expiresAt: string
+  roleId?: string | null
+  roleName?: string | null
+  workspaceId?: string
+  pinnedBackupStorageId?: number | null
+  pinnedBackupSubdir?: string | null
+  realPreset?: 'owner' | 'friend_curate' | 'friend_readonly'
+  debugImpersonating?: boolean
+  workspaceCapabilities?: MobileWorkspaceCapabilities
 }
 
 export interface StoredAppPrefs {

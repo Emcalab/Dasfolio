@@ -14,6 +14,7 @@ import {
   type MobileMediaItem,
   type MobileMediaPage,
   type MobileTimelineBucket,
+  type MobileWorkspaceMode,
 } from '@contracts/types'
 import { buildMediaImageSource, mobileApi } from '@/api/client'
 import { MediaTile } from '@/components/MediaTile'
@@ -33,20 +34,23 @@ async function loadPage(
   semantic: boolean,
   offset: number,
   signal?: AbortSignal,
+  workspace: MobileWorkspaceMode = 'shared',
 ) {
-  if (!semantic || !filter.q) return mobileApi.queryMedia(filter, 120, offset, true, signal)
+  if (!semantic || !filter.q) return mobileApi.queryMedia(filter, 120, offset, true, signal, workspace)
 
   // Apply filters and group before top-k so copies cannot crowd out other results.
-  return mobileApi.semanticSearch(filter.q, 200, filter, signal)
+  return mobileApi.semanticSearch(filter.q, 200, filter, signal, workspace)
 }
 
 export const MediaGrid = React.memo(function MediaGrid({
   filter,
   semantic = false,
+  workspace = 'shared',
   onLoadingChange,
 }: {
   filter: MobileFilter
   semantic?: boolean
+  workspace?: MobileWorkspaceMode
   onLoadingChange?: (loading: boolean) => void
 }) {
   const { colors } = useTheme()
@@ -83,7 +87,7 @@ export const MediaGrid = React.memo(function MediaGrid({
     }
     let active = true
     mobileApi
-      .getTimelineBuckets(filter)
+      .getTimelineBuckets(filter, workspace)
       .then((res) => {
         if (active) setBuckets(res.buckets)
       })
@@ -93,7 +97,7 @@ export const MediaGrid = React.memo(function MediaGrid({
     return () => {
       active = false
     }
-  }, [filter, semantic])
+  }, [filter, semantic, workspace])
 
   const effectiveQueryFilter = React.useMemo<MobileFilter>(() => {
     if (!jumpTarget) return filter
@@ -118,7 +122,7 @@ export const MediaGrid = React.memo(function MediaGrid({
     setBusy(offset ? 'more' : 'refresh')
     setFailed(false)
     try {
-      const next = await loadPage(effectiveQueryFilter, semantic, offset, controller.signal)
+      const next = await loadPage(effectiveQueryFilter, semantic, offset, controller.signal, workspace)
       if (generation.current !== id || controller.signal.aborted) return
       setPage(prev => offset ? {
         items: prev.items.concat(next.items),
@@ -133,7 +137,7 @@ export const MediaGrid = React.memo(function MediaGrid({
         setBusy(null)
       }
     }
-  }, [effectiveQueryFilter, semantic])
+  }, [effectiveQueryFilter, semantic, workspace])
 
   const handleScrubberJump = useCallback((stop: ScrubberStop, isFirstStop: boolean) => {
     if (isFirstStop) {
@@ -173,14 +177,15 @@ export const MediaGrid = React.memo(function MediaGrid({
         <MediaTile
           item={item}
           size={tileSize}
+          workspace={workspace}
           onPress={() => {
-            setIds(page.items.map(media => media.id))
+            setIds(page.items.map(media => media.id), workspace)
             router.push(`/viewer/${item.id}`)
           }}
         />
       </View>
     ),
-    [page.items, setIds, tileSize],
+    [page.items, setIds, tileSize, workspace],
   )
 
   return (
@@ -247,7 +252,7 @@ export default function Collection() {
   const { colors } = useTheme()
   const { width } = useWindowDimensions()
   const insets = useSafeAreaInsets()
-  const { collectionTitle, collectionFilter } = useViewerStore()
+  const { collectionTitle, collectionFilter, collectionWorkspace } = useViewerStore()
   const canBrowseFolders = useSessionStore((s) => s.hasScope('search:folders'))
   const prefs = useSessionStore((s) => s.prefs)
   const updatePrefs = useSessionStore((s) => s.updatePrefs)
@@ -282,7 +287,7 @@ export default function Collection() {
     }
     let active = true
     mobileApi
-      .getDirectories(undefined, collectionFilter.album_id)
+      .getDirectories(undefined, collectionFilter.album_id, collectionWorkspace)
       .then((res) => {
         if (active) setAlbumFolders(res.directories)
       })
@@ -400,7 +405,7 @@ export default function Collection() {
                   >
                     {dir.cover_media_id ? (
                       <Image
-                        source={buildMediaImageSource('thumb', dir.cover_media_id)}
+                        source={buildMediaImageSource('thumb', dir.cover_media_id, undefined, collectionWorkspace, useSessionStore.getState().meta?.roleId)}
                         style={{
                           width: '100%',
                           aspectRatio: 1,
@@ -451,7 +456,7 @@ export default function Collection() {
           </View>
         </ScrollView>
       ) : (
-        <MediaGrid filter={effectiveFilter} />
+        <MediaGrid filter={effectiveFilter} workspace={collectionWorkspace} />
       )}
     </SafeAreaView>
   )

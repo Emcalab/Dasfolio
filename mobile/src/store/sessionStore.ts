@@ -1,7 +1,10 @@
 import { create } from 'zustand'
-import { configureMobileApi, mobileApi } from '@/api/client'
+import type { MobileWorkspaceMode } from '@contracts/types'
+import { configureMobileApi, mobileApi, resetFaceQueue } from '@/api/client'
 import { DEMO_ORIGIN, isDemoOrigin } from '@/demo/demoServer'
 import { useBackupStore } from '@/store/backupStore'
+import { useBackupBadgeStore } from '@/store/backupBadgeStore'
+import { useViewerStore } from '@/store/viewerStore'
 import {
   DEFAULT_APP_PREFS,
   StoredAppPrefs,
@@ -15,10 +18,19 @@ import {
 
 export type AuthPhase = 'booting' | 'unpaired' | 'locked' | 'ready'
 
+export interface DebugRoleOverride {
+  debugRole: string
+  label: string
+}
+
+let sessionAuthGen = 0
+
 interface SessionStore {
   phase: AuthPhase
   token: string | null
   meta: StoredSessionMeta | null
+  realMeta: StoredSessionMeta | null
+  debugRoleOverride: DebugRoleOverride | null
   isDemoMode: boolean
   prefs: StoredAppPrefs
   revokedBanner: string | null
@@ -31,13 +43,21 @@ interface SessionStore {
   handleRevoked: (reason: string) => Promise<void>
   updatePrefs: (patch: Partial<StoredAppPrefs>) => Promise<void>
   refreshSessionMeta: () => Promise<void>
+  enterDebugPreview: (debugRole: string, label: string) => Promise<void>
+  exitDebugPreview: () => Promise<void>
   hasScope: (scope: string) => boolean
+  canUsePersonalWorkspace: () => boolean
+  canCurateIn: (workspace: MobileWorkspaceMode) => boolean
+  canReviewPeopleIn: (workspace: MobileWorkspaceMode) => boolean
+  canUploadBackup: () => boolean
 }
 
 export const useSessionStore = create<SessionStore>((set, get) => ({
   phase: 'booting',
   token: null,
   meta: null,
+  realMeta: null,
+  debugRoleOverride: null,
   isDemoMode: false,
   prefs: DEFAULT_APP_PREFS,
   revokedBanner: null,
@@ -48,7 +68,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (creds && isDemoOrigin(creds.meta.origin)) {
         await wipeAllCredentialsAndCache()
       }
-      set({ phase: 'unpaired', token: null, meta: null, isDemoMode: false, prefs })
+      set({
+        phase: 'unpaired',
+        token: null,
+        meta: null,
+        realMeta: null,
+        debugRoleOverride: null,
+        isDemoMode: false,
+        prefs,
+      })
       return
     }
     configureMobileApi({
@@ -56,6 +84,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       token: creds.token,
       serverId: creds.meta.serverId,
       catalogEpoch: creds.meta.catalogEpoch,
+      debugRole: null,
       onRevoked: (reason) => {
         void get().handleRevoked(reason)
       },
@@ -64,6 +93,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       phase: prefs.biometricLockEnabled ? 'locked' : 'ready',
       token: creds.token,
       meta: creds.meta,
+      realMeta: creds.meta,
+      debugRoleOverride: null,
       prefs,
       revokedBanner: null,
     })
@@ -73,6 +104,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   completePairing: async (token, meta) => {
+    sessionAuthGen += 1
     await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: false })
     await saveCredentials(token, meta)
     configureMobileApi({
@@ -80,11 +112,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       token,
       serverId: meta.serverId,
       catalogEpoch: meta.catalogEpoch,
+      debugRole: null,
       onRevoked: (reason) => {
         void get().handleRevoked(reason)
       },
     })
-    set({ phase: 'ready', token, meta, isDemoMode: false, revokedBanner: null })
+    set({
+      phase: 'ready',
+      token,
+      meta,
+      realMeta: meta,
+      debugRoleOverride: null,
+      isDemoMode: false,
+      revokedBanner: null,
+    })
     void useBackupStore.getState().hydrateForSession(meta)
   },
 
@@ -96,6 +137,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       deviceId: 'demo-device',
       displayName: 'Dasfolio 데모 체험',
       preset: 'owner',
+      realPreset: 'owner',
       scopes: [
         'library:read',
         'preview:read',
@@ -116,12 +158,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       token: 'demo-token',
       serverId: demoMeta.serverId,
       catalogEpoch: demoMeta.catalogEpoch,
+      debugRole: null,
       onRevoked: null,
     })
     set({
       phase: 'ready',
       token: 'demo-token',
       meta: demoMeta,
+      realMeta: demoMeta,
+      debugRoleOverride: null,
       isDemoMode: true,
       revokedBanner: null,
     })
@@ -131,7 +176,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const { token, meta } = get()
     if (token && meta) {
       set({ phase: 'ready' })
-      void useBackupStore.getState().hydrateForSession(meta)
+      if (!meta.debugImpersonating) {
+        void useBackupStore.getState().hydrateForSession(meta)
+      }
     }
   },
 
@@ -143,8 +190,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   signOut: async () => {
+    // Refuse signOut while in debug preview mode to prevent accidental owner logout
+    if (get().debugRoleOverride) {
+      return
+    }
+    sessionAuthGen += 1
     const wasDemo = get().isDemoMode || isDemoOrigin(get().meta?.origin)
-    // Abort in-flight backup chunks & wipe local backup SQLite/prefs BEFORE clearing session!
     await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: !wasDemo })
     let offlineBanner: string | null = null
     if (!wasDemo) {
@@ -161,24 +212,33 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         await wipeAllCredentialsAndCache()
       }
     }
-    configureMobileApi({ origin: '', token: '', onRevoked: null })
+    configureMobileApi({ origin: '', token: '', debugRole: null, onRevoked: null })
+    useViewerStore.getState().reset()
+    useBackupBadgeStore.getState().clearAll()
     set({
       phase: 'unpaired',
       token: null,
       meta: null,
+      realMeta: null,
+      debugRoleOverride: null,
       isDemoMode: false,
       revokedBanner: offlineBanner,
     })
   },
 
   handleRevoked: async (reason) => {
+    sessionAuthGen += 1
     await useBackupStore.getState().abortAndResetSession({ wipeDb: true, wipePrefs: true })
     await wipeAllCredentialsAndCache()
-    configureMobileApi({ origin: '', token: '', onRevoked: null })
+    configureMobileApi({ origin: '', token: '', debugRole: null, onRevoked: null })
+    useViewerStore.getState().reset()
+    useBackupBadgeStore.getState().clearAll()
     set({
       phase: 'unpaired',
       token: null,
       meta: null,
+      realMeta: null,
+      debugRoleOverride: null,
       revokedBanner: reason || 'Mac에서 이 기기의 연결이 해제되어 로컬 캐시와 토큰을 초기화했습니다.',
     })
   },
@@ -190,25 +250,42 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   refreshSessionMeta: async () => {
-    const { token, meta, isDemoMode } = get()
+    const { token, meta, realMeta, debugRoleOverride, isDemoMode } = get()
     if (!token || !meta || isDemoMode || isDemoOrigin(meta.origin)) return
+    const myGen = sessionAuthGen
     const startedToken = token
     const startedDeviceId = meta.deviceId
     try {
       const latest = await mobileApi.getSession()
-      // Guard against logout / revocation / re-pairing while getSession() was in flight
       const current = get()
-      if (current.token !== startedToken || current.meta?.deviceId !== startedDeviceId) {
+      if (
+        myGen !== sessionAuthGen ||
+        current.token !== startedToken ||
+        current.meta?.deviceId !== startedDeviceId
+      ) {
         return
       }
       const updatedMeta: StoredSessionMeta = {
-        ...meta,
+        ...(realMeta || meta),
         displayName: latest.display_name,
         preset: latest.preset,
         scopes: latest.scopes,
         expiresAt: latest.expires_at,
         serverId: latest.server_id,
         catalogEpoch: latest.catalog_epoch,
+        roleId: latest.role_id ?? null,
+        roleName: latest.role_name ?? null,
+        workspaceId: latest.workspace_id ?? 'owner',
+        pinnedBackupStorageId: latest.pinned_backup_storage_id ?? null,
+        pinnedBackupSubdir: latest.pinned_backup_subdir ?? null,
+        realPreset: latest.real_preset ?? latest.preset,
+        debugImpersonating: Boolean(latest.debug_impersonating),
+        workspaceCapabilities: latest.workspace_capabilities,
+      }
+      // CRITICAL: Never persist debug preview metadata to SecureStore!
+      if (debugRoleOverride || updatedMeta.debugImpersonating) {
+        set({ meta: updatedMeta })
+        return
       }
       await saveCredentials(token, updatedMeta)
       configureMobileApi({
@@ -216,8 +293,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         token,
         serverId: updatedMeta.serverId,
         catalogEpoch: updatedMeta.catalogEpoch,
+        debugRole: null,
       })
-      set({ meta: updatedMeta })
+      set({ meta: updatedMeta, realMeta: updatedMeta })
       if (get().phase === 'ready') {
         void useBackupStore.getState().hydrateForSession(updatedMeta)
       }
@@ -226,8 +304,131 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
   },
 
+  enterDebugPreview: async (debugRole: string, label: string) => {
+    const { token, realMeta, meta, isDemoMode } = get()
+    const baseReal = realMeta || meta
+    if (!token || !baseReal || isDemoMode) return
+    if ((baseReal.realPreset || baseReal.preset) !== 'owner') return
+
+    const myGen = ++sessionAuthGen
+    // Freeze backup engine cleanly WITHOUT wiping the owner's SQLite ledger!
+    await useBackupStore.getState().abortAndResetSession({ wipeDb: false, wipePrefs: false })
+    useViewerStore.getState().reset()
+    useBackupBadgeStore.getState().clearAll()
+    resetFaceQueue()
+
+    configureMobileApi({
+      origin: baseReal.origin,
+      token,
+      serverId: baseReal.serverId,
+      catalogEpoch: baseReal.catalogEpoch,
+      debugRole,
+    })
+
+    try {
+      const previewSession = await mobileApi.getSession()
+      if (myGen !== sessionAuthGen) return
+      const previewMeta: StoredSessionMeta = {
+        ...baseReal,
+        displayName: previewSession.display_name,
+        preset: previewSession.preset,
+        scopes: previewSession.scopes,
+        expiresAt: previewSession.expires_at,
+        serverId: previewSession.server_id,
+        catalogEpoch: previewSession.catalog_epoch,
+        roleId: previewSession.role_id ?? null,
+        roleName: previewSession.role_name ?? label,
+        workspaceId: previewSession.workspace_id ?? 'owner',
+        pinnedBackupStorageId: previewSession.pinned_backup_storage_id ?? null,
+        pinnedBackupSubdir: previewSession.pinned_backup_subdir ?? null,
+        realPreset: 'owner',
+        debugImpersonating: true,
+        workspaceCapabilities: previewSession.workspace_capabilities,
+      }
+      set({
+        meta: previewMeta,
+        realMeta: baseReal,
+        debugRoleOverride: { debugRole, label: previewMeta.roleName || label },
+      })
+    } catch (err) {
+      // Roll back header on failure
+      configureMobileApi({
+        origin: baseReal.origin,
+        token,
+        serverId: baseReal.serverId,
+        catalogEpoch: baseReal.catalogEpoch,
+        debugRole: null,
+      })
+      throw err
+    }
+  },
+
+  exitDebugPreview: async () => {
+    const { token, realMeta, meta } = get()
+    const baseReal = realMeta || meta
+    if (!token || !baseReal) return
+    sessionAuthGen += 1
+
+    configureMobileApi({
+      origin: baseReal.origin,
+      token,
+      serverId: baseReal.serverId,
+      catalogEpoch: baseReal.catalogEpoch,
+      debugRole: null,
+    })
+    useViewerStore.getState().reset()
+    useBackupBadgeStore.getState().clearAll()
+    resetFaceQueue()
+
+    set({
+      meta: baseReal,
+      realMeta: baseReal,
+      debugRoleOverride: null,
+    })
+    if (get().phase === 'ready') {
+      void useBackupStore.getState().hydrateForSession(baseReal)
+    }
+  },
+
   hasScope: (scope: string) => {
     const scopes = get().meta?.scopes || []
     return scopes.includes(scope)
+  },
+
+  canUsePersonalWorkspace: () => {
+    const m = get().meta
+    return Boolean(m?.roleId)
+  },
+
+  canCurateIn: (workspace: MobileWorkspaceMode) => {
+    const m = get().meta
+    if (!m || m.debugImpersonating) return false
+    if (m.workspaceCapabilities) {
+      return workspace === 'personal'
+        ? m.workspaceCapabilities.personal.can_curate
+        : m.workspaceCapabilities.shared.can_curate
+    }
+    if (workspace === 'personal') return Boolean(m.roleId)
+    return (m.scopes || []).includes('curate:write')
+  },
+
+  canReviewPeopleIn: (workspace: MobileWorkspaceMode) => {
+    const m = get().meta
+    if (!m || m.debugImpersonating) return false
+    if (m.workspaceCapabilities) {
+      return workspace === 'personal'
+        ? m.workspaceCapabilities.personal.can_review_people
+        : m.workspaceCapabilities.shared.can_review_people
+    }
+    if (workspace === 'personal') return Boolean(m.roleId)
+    return (m.scopes || []).includes('people:review')
+  },
+
+  canUploadBackup: () => {
+    const m = get().meta
+    if (!m || m.debugImpersonating) return false
+    const hasUpload = (m.scopes || []).includes('upload:append')
+    if (m.preset === 'owner') return hasUpload
+    return Boolean(m.roleId && m.pinnedBackupStorageId && hasUpload)
   },
 }))

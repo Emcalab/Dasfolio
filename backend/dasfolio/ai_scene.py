@@ -429,10 +429,13 @@ def semantic_search_db(
 
 
 _SCENE_ENGINE: SigLIP2Engine | None = None
+_SCENE_ENGINE_LOCK = threading.Lock()
 
 
 def get_scene_engine() -> SigLIP2Engine:
     global _SCENE_ENGINE
     if _SCENE_ENGINE is None:
-        _SCENE_ENGINE = SigLIP2Engine()
+        with _SCENE_ENGINE_LOCK:
+            if _SCENE_ENGINE is None:
+                _SCENE_ENGINE = SigLIP2Engine()
     return _SCENE_ENGINE

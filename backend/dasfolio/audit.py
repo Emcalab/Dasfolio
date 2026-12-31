@@ -11,7 +11,10 @@ from .db import Database, utcnow_iso
 from .media_utils import (
     classify_media_type,
     compute_full_sha256_fd,
+    dir_has_personal_vault_marker,
+    is_path_under_excluded_prefixes,
     matches_exclude,
+    path_or_ancestor_has_personal_vault_marker,
 )
 from .mobile_backup import record_presence_event
 from .volumes import get_storage_thumb_dir, resolve_storage_mount
@@ -23,6 +26,7 @@ def run_integrity_audit(
     storage_id: int | None = None,
     verify_duplicates_sha256: bool = True,
     max_samples: int = 200,
+    excluded_paths_provider: Any = None,
 ) -> dict[str, Any]:
     """Run a comprehensive non-destructive integrity audit across registered storages."""
     settings = db.get_runtime_settings()
@@ -187,17 +191,32 @@ def run_integrity_audit(
         root = Path(st["root_abs_path"])
         if not root.is_dir():
             continue
+        if path_or_ancestor_has_personal_vault_marker(root):
+            continue
         excludes = list(settings.global_exclude_patterns)
+        excluded_prefixes: set[str] = set()
+        if excluded_paths_provider is not None:
+            try:
+                excluded_prefixes = set(excluded_paths_provider(st) or ())
+            except Exception:
+                # Fail-closed: never expose unindexed personal vault paths if exclusion lookup fails
+                continue
         known = known_rels_by_storage[st["id"]]
         for dirpath, dirnames, filenames in os.walk(root):
             rel_dir = os.path.relpath(dirpath, root)
             if rel_dir == ".":
                 rel_dir = ""
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if not matches_exclude(d, f"{rel_dir}/{d}".lstrip("/"), excludes)
-            ]
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                sub_rel = f"{rel_dir}/{d}".lstrip("/")
+                if matches_exclude(d, sub_rel, excludes):
+                    continue
+                if is_path_under_excluded_prefixes(sub_rel, excluded_prefixes):
+                    continue
+                if dir_has_personal_vault_marker(Path(dirpath) / d):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             for fn in filenames:
                 rel_path = f"{rel_dir}/{fn}".lstrip("/")
                 if matches_exclude(fn, rel_path, excludes):

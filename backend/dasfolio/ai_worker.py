@@ -87,6 +87,9 @@ def _bbox_iou(
 DEFAULT_REID_IDLE_DELAY_SEC = 600.0
 
 
+_WORKSPACE_AI_LOCK = threading.Lock()
+
+
 class ReIDQueue:
     """Quiet-window idle batch Re-ID queue with instant manual flush.
 
@@ -482,6 +485,128 @@ class ResumableAIWorker:
                 self._status.message = str(exc)
                 self._emit()
             raise
+
+    def process_workspace_pending(
+        self,
+        target_db: Database,
+        target_bootstrap: BootstrapConfig,
+        *,
+        max_items: int = 24,
+    ) -> dict[str, int]:
+        """Run shared-model Face detection + Re-ID on a personal workspace DB without duplicating models in RAM."""
+        if self._pause_event.is_set():
+            return {"processed": 0, "faces_found": 0}
+        owner_rt = self.db.get_runtime_settings()
+        face_model_id = owner_rt.face_model_id
+        if not inspect_local_model("face", face_model_id).get("ready"):
+            return {"processed": 0, "faces_found": 0}
+
+        if not _WORKSPACE_AI_LOCK.acquire(blocking=False):
+            return {"processed": 0, "faces_found": 0}
+        try:
+            with target_db.read() as conn:
+                pending_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT m.*
+                        FROM media_items m
+                        LEFT JOIN ai_media_state a ON a.media_id = m.id
+                        WHERE m.is_missing = 0 AND m.hidden = 0
+                          AND m.index_stage = 'geocoded' AND m.index_error IS NULL
+                          AND m.thumb_rel_path IS NOT NULL
+                          AND COALESCE(a.face_stage, 'pending') = 'pending'
+                        ORDER BY COALESCE(m.captured_at, '') DESC, m.id DESC
+                        LIMIT ?
+                        """,
+                        (max(1, min(100, max_items)),),
+                    ).fetchall()
+                ]
+            if not pending_rows:
+                return {"processed": 0, "faces_found": 0}
+
+            face_engine = get_face_engine()
+            face_crop_dir = Path(target_bootstrap.local_thumb_dir).expanduser() / "faces"
+            face_crop_dir.mkdir(parents=True, exist_ok=True)
+            processed = 0
+            faces_found = 0
+            for row in pending_rows:
+                if self._pause_event.is_set():
+                    break
+                mid = int(row["id"])
+                thumb_rel = row.get("thumb_rel_path")
+                if not thumb_rel:
+                    continue
+                img_path = Path(target_bootstrap.local_thumb_dir).expanduser() / thumb_rel
+                if not img_path.is_file():
+                    continue
+                now = utcnow_iso()
+                try:
+                    detected, pil_img = face_engine.detect_faces(img_path, model_id=face_model_id)
+                    with target_db.write() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO ai_media_state (media_id, face_stage, face_model_id, updated_at)
+                            VALUES (?, 'done', ?, ?)
+                            ON CONFLICT(media_id) DO UPDATE SET
+                                face_stage = 'done', face_model_id = excluded.face_model_id, updated_at = excluded.updated_at
+                            """,
+                            (mid, face_model_id, now),
+                        )
+                        for face in detected:
+                            cur = conn.execute(
+                                """
+                                INSERT INTO face_detections (
+                                    media_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                                    det_score, blur_score, pose_yaw, quality_pass,
+                                    embedding_blob, match_state, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unassigned', ?)
+                                """,
+                                (
+                                    mid,
+                                    face.bbox_x,
+                                    face.bbox_y,
+                                    face.bbox_w,
+                                    face.bbox_h,
+                                    face.det_score,
+                                    face.blur_score,
+                                    face.pose_yaw,
+                                    1 if face.quality_pass else 0,
+                                    embedding_to_blob(face.embedding),
+                                    now,
+                                ),
+                            )
+                            fid = int(cur.lastrowid)
+                            crop_rel = f"{fid}.jpg"
+                            try:
+                                save_face_crop(pil_img, face.pixel_box, face_crop_dir / crop_rel)
+                                conn.execute(
+                                    "UPDATE face_detections SET crop_rel_path = ? WHERE id = ?",
+                                    (crop_rel, fid),
+                                )
+                            except Exception:
+                                pass
+                            faces_found += 1
+                    processed += 1
+                except Exception:
+                    with target_db.write() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO ai_media_state (media_id, face_stage, face_error, updated_at)
+                            VALUES (?, 'error', 'face_detect_failed', ?)
+                            ON CONFLICT(media_id) DO UPDATE SET
+                                face_stage = 'error', face_error = 'face_detect_failed', updated_at = excluded.updated_at
+                            """,
+                            (mid, now),
+                        )
+            if faces_found > 0:
+                try:
+                    run_high_precision_reid(target_db)
+                except Exception:
+                    pass
+            return {"processed": processed, "faces_found": faces_found}
+        finally:
+            _WORKSPACE_AI_LOCK.release()
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:

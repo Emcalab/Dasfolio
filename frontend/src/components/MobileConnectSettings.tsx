@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api'
-import type { MobileAdminStatus, MobilePairingCreated, MobilePreset } from '../types'
+import type { MobileAdminStatus, MobileCustomRole, MobilePairingCreated, MobilePreset, StorageItem } from '../types'
 import { useConfirmDialog } from './ConfirmDialog'
 
 interface Props {
@@ -42,7 +42,7 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   const [passHint, setPassHint] = useState('')
   const [savingPass, setSavingPass] = useState(false)
 
-  const [pairPreset, setPairPreset] = useState<MobilePreset>('owner')
+  const [pairPreset, setPairPreset] = useState<string>('owner')
   const [pairLabel, setPairLabel] = useState('')
   const [allowMetadata, setAllowMetadata] = useState(false)
   const [allowOriginal, setAllowOriginal] = useState(false)
@@ -50,6 +50,14 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
   const [activeInvite, setActiveInvite] = useState<MobilePairingCreated | null>(null)
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+
+  const [storages, setStorages] = useState<StorageItem[]>([])
+  const [roleName, setRoleName] = useState('')
+  const [roleBasePreset, setRoleBasePreset] = useState<'friend_readonly' | 'friend_curate'>('friend_readonly')
+  const [roleAllowBackup, setRoleAllowBackup] = useState(true)
+  const [roleStorageId, setRoleStorageId] = useState<string>('')
+  const [roleSubdir, setRoleSubdir] = useState('')
+  const [savingRole, setSavingRole] = useState(false)
 
   useEffect(() => {
     if (!activeInvite?.qr_payload) {
@@ -77,8 +85,18 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     if (!isLocalClient) return
     setLoading(true)
     try {
-      const data = await api.getMobileAdminStatus()
+      const [data, stList] = await Promise.all([
+        api.getMobileAdminStatus(),
+        typeof api.listStorages === 'function'
+          ? api.listStorages().catch(() => ({ storages: [] as StorageItem[] }))
+          : Promise.resolve({ storages: [] as StorageItem[] }),
+      ])
       setStatus(data)
+      const list = stList?.storages || []
+      setStorages(list)
+      setRoleStorageId((prev) =>
+        list.some((s) => String(s.id) === prev) ? prev : list[0] ? String(list[0].id) : '',
+      )
       setLoadError(null)
       if (syncInputs) {
         setPortInput(String(data.mobile_port || 8766))
@@ -184,15 +202,73 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     }
   }
 
+  const selectedRoleStorageId = storages.some((s) => String(s.id) === roleStorageId)
+    ? roleStorageId
+    : storages[0]
+      ? String(storages[0].id)
+      : ''
+
+  async function handleCreateRole() {
+    const cleanName = roleName.trim()
+    if (!cleanName) {
+      onNotify('권한 이름을 입력해 주세요.')
+      return
+    }
+    const cleanSubdir = roleSubdir.trim() || `MobileBackup/${cleanName}`
+    if (roleAllowBackup && !selectedRoleStorageId) {
+      onNotify('백업 대상 DAS 저장소를 선택해 주세요.')
+      return
+    }
+    setSavingRole(true)
+    try {
+      await api.createMobileCustomRole({
+        name: cleanName,
+        base_preset: roleBasePreset,
+        allow_backup: roleAllowBackup,
+        backup_storage_id: roleAllowBackup ? Number(selectedRoleStorageId) : null,
+        backup_target_subdir: roleAllowBackup ? cleanSubdir : null,
+      })
+      setRoleName('')
+      setRoleSubdir('')
+      onNotify(`'${cleanName}' 커스텀 권한(독립 보관함)을 생성했습니다.`)
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '커스텀 권한 생성 실패')
+    } finally {
+      setSavingRole(false)
+    }
+  }
+
+  async function handleDeleteRole(role: MobileCustomRole) {
+    const ok = await confirmAction({
+      title: '커스텀 권한 삭제',
+      message: `'${role.name}' 권한을 삭제할까요? 연결된 기기는 열람 전용으로 전환되며, 기존 백업 폴더는 소유자 라이브러리에 합쳐지지 않고 안전하게 유지됩니다.`,
+      confirmLabel: '삭제',
+      destructive: true,
+    })
+    if (!ok) return
+    try {
+      await api.deleteMobileCustomRole(role.id)
+      onNotify(`'${role.name}' 권한을 삭제했습니다.`)
+      await loadStatus()
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : '권한 삭제 실패')
+    }
+  }
+
   async function handleCreatePairing() {
     setCreatingPair(true)
     try {
-      const extra_scopes = pairPreset === 'owner' ? [
+      const isCustomRole = pairPreset.startsWith('role:')
+      const roleId = isCustomRole ? pairPreset.slice(5) : null
+      const presetVal: MobilePreset = isCustomRole ? 'friend_readonly' : (pairPreset as MobilePreset)
+      const extra_scopes = presetVal === 'owner' && !isCustomRole ? [
         ...(allowOriginal ? ['original:read'] : []),
         ...(allowMetadata ? ['metadata:write'] : []),
       ] : []
       const created = await api.createMobilePairing({
-        preset: pairPreset,
+        preset: presetVal,
+        role_id: roleId,
         extra_scopes,
         label: pairLabel.trim(),
         ttl_seconds: 120,
@@ -231,10 +307,14 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
     }
   }
 
-  async function handlePresetChange(deviceId: string, preset: MobilePreset) {
+  async function handlePresetChange(deviceId: string, rawValue: string) {
     try {
-      await api.updateMobileDevice(deviceId, { preset })
-      onNotify('기기 권한 프리셋을 변경했습니다.')
+      if (rawValue.startsWith('role:')) {
+        await api.updateMobileDevice(deviceId, { role_id: rawValue.slice(5) })
+      } else {
+        await api.updateMobileDevice(deviceId, { preset: rawValue as MobilePreset, role_id: '' })
+      }
+      onNotify('기기 권한을 변경했습니다.')
       await loadStatus()
     } catch (e) {
       onNotify(e instanceof Error ? e.message : '권한 변경 실패')
@@ -485,18 +565,138 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
         </div>
       )}
 
+      {/* 3.5. Custom Isolated Backup Roles */}
+      <div className="rounded-lg border border-white/[0.07] bg-[#111113]/80 p-3.5 space-y-3 text-xs">
+        <div>
+          <div className="font-medium text-[#F5F5F7]">커스텀 개인 백업 권한 (독립 보관함)</div>
+          <p className="text-[11px] text-[#8E8E93] mt-0.5">
+            가족·지인별 독립 보관함을 만들면 백업 사진·앨범·인물 Re-ID가 소유자 라이브러리와 완전히 격리됩니다.
+          </p>
+        </div>
+
+        {(status?.custom_roles?.length ?? 0) > 0 && (
+          <div className="space-y-1.5">
+            {(status?.custom_roles || []).map((role) => {
+              const stName = storages.find((s) => s.id === role.backup_storage_id)?.name
+              return (
+                <div
+                  key={role.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#1C1C1E]/80 px-3 py-2"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-medium text-[#F5F5F7]">
+                      {role.name}{' '}
+                      <span className="text-[11px] text-[#64D2FF] font-normal">
+                        ({role.base_preset === 'friend_curate' ? '공유 편집' : '공유 열람'} · 기기 {role.device_count}대)
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#8E8E93] truncate">
+                      {role.allow_backup
+                        ? `개인 백업 폴더: ${stName ? `${stName} / ` : ''}${role.backup_target_subdir}`
+                        : '개인 백업 비활성화'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteRole(role)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/15 hover:bg-red-500/25 text-red-300 text-[11px] transition"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    삭제
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+          <input
+            type="text"
+            value={roleName}
+            onChange={(e) => {
+              const v = e.target.value
+              setRoleName(v)
+              if (!roleSubdir || roleSubdir.startsWith('MobileBackup/')) {
+                setRoleSubdir(v.trim() ? `MobileBackup/${v.trim()}` : '')
+              }
+            }}
+            placeholder="권한 이름 (예: 엄마, 아내, 동생)"
+            className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+          />
+          <select
+            value={roleBasePreset}
+            onChange={(e) => setRoleBasePreset(e.target.value as 'friend_readonly' | 'friend_curate')}
+            className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+          >
+            <option value="friend_readonly">공유 라이브러리: 열람 전용</option>
+            <option value="friend_curate">공유 라이브러리: 열람 + 앨범·선별</option>
+          </select>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-[11px] text-[#AEAEB2] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={roleAllowBackup}
+            onChange={(e) => setRoleAllowBackup(e.target.checked)}
+            className="accent-[#0A84FF]"
+          />
+          독립 개인 백업 폴더 허용 (소유자 인덱싱·Re-ID와 완전 격리)
+        </label>
+
+        {roleAllowBackup && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            <select
+              value={selectedRoleStorageId}
+              onChange={(e) => setRoleStorageId(e.target.value)}
+              className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+            >
+              {storages.length === 0 && <option value="">등록된 DAS 저장소 없음</option>}
+              {storages.map((st) => (
+                <option key={st.id} value={String(st.id)}>
+                  {st.name} ({st.status === 'online' ? '온라인' : '오프라인'})
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={roleSubdir}
+              onChange={(e) => setRoleSubdir(e.target.value)}
+              placeholder="대상 폴더 (예: MobileBackup/엄마)"
+              className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
+            />
+          </div>
+        )}
+
+        <div>
+          <button
+            type="button"
+            disabled={savingRole || !roleName.trim() || (roleAllowBackup && !selectedRoleStorageId)}
+            onClick={handleCreateRole}
+            className="px-3 py-1.5 rounded-lg bg-[#30D158]/20 hover:bg-[#30D158]/30 border border-[#30D158]/40 disabled:opacity-40 text-[#30D158] font-medium transition"
+          >
+            {savingRole ? '생성 중…' : '+ 커스텀 권한 추가'}
+          </button>
+        </div>
+      </div>
+
       {/* 4. Create One-Time Pairing Invite */}
       <div className="rounded-lg border border-white/[0.07] bg-[#111113]/80 p-3.5 space-y-3 text-xs">
         <div className="font-medium text-[#F5F5F7]">새 기기 초대 발급 (120초 만료 · 1회용)</div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
           <select
             value={pairPreset}
-            onChange={(e) => setPairPreset(e.target.value as MobilePreset)}
+            onChange={(e) => setPairPreset(e.target.value)}
             className="rounded-lg bg-[#1C1C1E] border border-white/[0.09] px-2.5 py-1.5 text-[#F5F5F7]"
           >
             <option value="owner">{PRESET_LABEL.owner}</option>
             <option value="friend_curate">{PRESET_LABEL.friend_curate}</option>
             <option value="friend_readonly">{PRESET_LABEL.friend_readonly}</option>
+            {(status?.custom_roles || []).map((role) => (
+              <option key={role.id} value={`role:${role.id}`}>
+                [독립 보관함] {role.name}
+              </option>
+            ))}
           </select>
           <input
             type="text"
@@ -620,13 +820,18 @@ export function MobileConnectSettings({ isLocalClient, onNotify, onReloadSetting
                 </div>
                 <div className="flex items-center gap-2">
                   <select
-                    value={dev.preset}
-                    onChange={(e) => handlePresetChange(dev.id, e.target.value as MobilePreset)}
+                    value={dev.role_id ? `role:${dev.role_id}` : dev.preset}
+                    onChange={(e) => handlePresetChange(dev.id, e.target.value)}
                     className="rounded-md bg-[#1C1C1E] border border-white/[0.09] px-2 py-1 text-[11px] text-[#F5F5F7]"
                   >
                     <option value="owner">소유자</option>
                     <option value="friend_curate">지인 (편집)</option>
                     <option value="friend_readonly">지인 (열람)</option>
+                    {(status?.custom_roles || []).map((role) => (
+                      <option key={role.id} value={`role:${role.id}`}>
+                        [독립] {role.name}
+                      </option>
+                    ))}
                   </select>
                   <button
                     type="button"

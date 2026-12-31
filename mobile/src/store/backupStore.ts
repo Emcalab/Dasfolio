@@ -101,7 +101,14 @@ export const useBackupStore = create<BackupStoreState>((set, get) => {
 
     hydrateForSession: async (meta) => {
       const myGen = ++sessionGen
-      if (!meta || meta.preset !== 'owner') {
+      const isOwner = meta?.preset === 'owner'
+      const isCustomBackupRole = Boolean(
+        meta?.roleId &&
+          meta?.pinnedBackupStorageId &&
+          (meta?.scopes || []).includes('upload:append'),
+      )
+      // Freeze backup engine cleanly (NEVER wipeDb) during Read-Only Debug Preview or non-backup roles
+      if (!meta || meta.debugImpersonating || (!isOwner && !isCustomBackupRole)) {
         await get().abortAndResetSession({ wipeDb: false, wipePrefs: false })
         return
       }
@@ -112,8 +119,25 @@ export const useBackupStore = create<BackupStoreState>((set, get) => {
         await mobileBackupEngine.teardownAndWipe(true)
         if (myGen !== sessionGen) return
       }
-      const prefs = await loadDeviceBackupPrefs(nextScope)
+      let prefs = await loadDeviceBackupPrefs(nextScope)
       if (myGen !== sessionGen) return
+      // For custom backup roles, enforce server-pinned storage & folder automatically
+      if (isCustomBackupRole && meta.pinnedBackupStorageId && meta.pinnedBackupSubdir) {
+        const pinnedStorageId = 1 // personal workspace always exposes its vault at storage_id = 1
+        if (
+          prefs.storageId !== pinnedStorageId ||
+          prefs.targetSubdir !== meta.pinnedBackupSubdir
+        ) {
+          prefs = {
+            ...prefs,
+            storageId: pinnedStorageId,
+            storageName: meta.roleName ? `${meta.roleName} 개인 보관함` : '개인 백업 폴더',
+            targetSubdir: meta.pinnedBackupSubdir,
+          }
+          await saveDeviceBackupPrefs(nextScope, prefs)
+          if (myGen !== sessionGen) return
+        }
+      }
       await mobileBackupEngine.openForScope(nextScope)
       if (myGen !== sessionGen) {
         await mobileBackupEngine.teardownAndWipe(false)

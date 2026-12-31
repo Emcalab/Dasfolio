@@ -5,6 +5,7 @@ import { StatusBar } from 'expo-status-bar'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { Image } from 'expo-image'
 import * as ScreenCapture from 'expo-screen-capture'
 import * as Network from 'expo-network'
 import { Lock, ShieldCheck } from 'lucide-react-native'
@@ -23,6 +24,12 @@ const queryClient = new QueryClient({
     },
   },
 })
+
+export async function clearAllClientCaches(): Promise<void> {
+  await queryClient.cancelQueries().catch(() => undefined)
+  queryClient.clear()
+  await Image.clearMemoryCache().catch(() => undefined)
+}
 
 function BiometricLockOverlay() {
   const { colors } = useTheme()
@@ -112,7 +119,8 @@ function RootNavigator() {
   const lastAutoSyncRef = useRef<number>(0)
 
   const maybeResumeBackup = React.useCallback((forceImmediate = false) => {
-    if (useSessionStore.getState().phase !== 'ready') return
+    const sess = useSessionStore.getState()
+    if (sess.phase !== 'ready' || sess.meta?.debugImpersonating) return
     const now = Date.now()
     const bk = useBackupStore.getState()
     const hasPending = bk.counts.pendingUpload > 0 || bk.counts.verificationPending > 0
@@ -174,7 +182,8 @@ function RootNavigator() {
   useEffect(() => {
     if (phase !== 'ready') return
     const sub = Network.addNetworkStateListener((ev) => {
-      if (useSessionStore.getState().phase !== 'ready') return
+      const sess = useSessionStore.getState()
+      if (sess.phase !== 'ready' || sess.meta?.debugImpersonating) return
       const bk = useBackupStore.getState()
       void bk.refreshNetworkAndPermission().then(() => {
         if (useSessionStore.getState().phase !== 'ready') return
@@ -223,9 +232,33 @@ function RootNavigator() {
     }
   }, [phase, refreshSessionMeta, maybeResumeBackup])
 
+  const debugRoleOverride = useSessionStore((s) => s.debugRoleOverride)
+  const exitDebugPreview = useSessionStore((s) => s.exitDebugPreview)
+
   return (
     <View style={[styles.root, { backgroundColor: colors.bg }]}>
       <StatusBar style={colors.mode === 'dark' ? 'light' : 'dark'} />
+      {debugRoleOverride ? (
+        <SafeAreaView edges={['top']} style={styles.debugBannerSafe}>
+          <View style={styles.debugBanner}>
+            <Text numberOfLines={1} style={styles.debugBannerText}>
+              디버그 미리보기 (읽기 전용): {debugRoleOverride.label}
+            </Text>
+            <Pressable
+              onPress={() => {
+                void (async () => {
+                  await clearAllClientCaches()
+                  await exitDebugPreview()
+                  router.replace('/(tabs)/overview')
+                })()
+              }}
+              style={styles.debugBannerBtn}
+            >
+              <Text style={styles.debugBannerBtnText}>소유자로 복귀</Text>
+            </Pressable>
+          </View>
+        </SafeAreaView>
+      ) : null}
       {phase === 'booting' ? (
         <View style={[styles.booting, { backgroundColor: colors.bg }]} />
       ) : phase === 'locked' ? (
@@ -348,5 +381,33 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: 999,
+  },
+  debugBannerSafe: {
+    backgroundColor: '#B45309',
+  },
+  debugBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    gap: 8,
+  },
+  debugBannerText: {
+    flex: 1,
+    color: '#FFFBEB',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  debugBannerBtn: {
+    backgroundColor: 'rgba(0,0,0,0.28)',
+    borderRadius: RADII.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  debugBannerBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
   },
 })

@@ -56,5 +56,10 @@ export const useBackupBadgeStore = create<BackupBadgeStore>((set) => ({
 
   bumpRevision: () => set((state) => ({ revision: state.revision + 1 })),
 
-  clearAll: () => set({ badgesByMediaId: {}, detailBadgesByMediaId: {}, revision: 0 }),
+  clearAll: () =>
+    set((state) => ({
+      badgesByMediaId: {},
+      detailBadgesByMediaId: {},
+      revision: state.revision + 1,
+    })),
 }))

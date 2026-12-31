@@ -6,6 +6,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { ChevronDown, ChevronRight, Folder, FolderOpen, Grid2x2, Grid3x3, Hash, LayoutGrid } from 'lucide-react-native'
 import { buildMediaImageSource, mobileApi } from '@/api/client'
 import { EmptyState, FilterPill, ScreenHeader, SectionCard } from '@/components/MinimalPrimitives'
+import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher'
 import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -23,6 +24,7 @@ import {
   formatBytes,
   type MobileDirectoryItem,
   type MobileFilter,
+  type MobileWorkspaceMode,
 } from '@contracts/types'
 
 const TAG_CATEGORY_LABELS: Record<string, string> = {
@@ -101,19 +103,23 @@ function collectBranchKeys(nodes: MobileFolderNode[], out: string[] = []): strin
   return out
 }
 
-function load(tab: number) {
+function load(tab: number, workspace: MobileWorkspaceMode) {
   switch (tab) {
-    case 1: return mobileApi.listTags({ limit: 500 })
-    case 2: return mobileApi.listSmartCategories()
-    case 3: return mobileApi.getRawSummary()
-    case 4: return mobileApi.getDirectories()
-    default: return mobileApi.listAlbums()
+    case 1: return mobileApi.listTags({ limit: 500, workspace })
+    case 2: return mobileApi.listSmartCategories(workspace)
+    case 3: return mobileApi.getRawSummary(workspace)
+    case 4: return mobileApi.getDirectories(undefined, undefined, workspace)
+    default: return mobileApi.listAlbums(workspace)
   }
 }
 
 export default function Library() {
   const { width } = useWindowDimensions()
-  const writable = useSessionStore((s) => s.hasScope('curate:write'))
+  const meta = useSessionStore((s) => s.meta)
+  const canCurateIn = useSessionStore((s) => s.canCurateIn)
+  const [workspace, setWorkspace] = useState<MobileWorkspaceMode>('shared')
+  const effWorkspace: MobileWorkspaceMode = meta?.roleId ? workspace : 'shared'
+  const writable = canCurateIn(effWorkspace)
   const folders = useSessionStore((s) => s.hasScope('search:folders'))
   const prefs = useSessionStore((s) => s.prefs)
   const updatePrefs = useSessionStore((s) => s.updatePrefs)
@@ -145,7 +151,7 @@ export default function Library() {
       let active = true
       setLoading(true)
       setError(false)
-      load(tab)
+      load(tab, effWorkspace)
         .then((result) => {
           if (active) setData(result)
         })
@@ -158,7 +164,7 @@ export default function Library() {
       return () => {
         active = false
       }
-    }, [tab, version]),
+    }, [tab, effWorkspace, meta?.roleId, version]),
   )
 
   async function save(action: () => Promise<unknown>) {
@@ -175,7 +181,7 @@ export default function Library() {
   }
 
   function open(label: string, filter: MobileFilter) {
-    openCollection(label, filter)
+    openCollection(label, filter, effWorkspace)
     router.push('/collection')
   }
 
@@ -352,6 +358,16 @@ export default function Library() {
           ) : null
         }
       />
+      <WorkspaceSwitcher
+        kind="albums"
+        value={effWorkspace}
+        onChange={(next) => {
+          if (next !== effWorkspace) {
+            setData(undefined)
+            setWorkspace(next)
+          }
+        }}
+      />
       <View>
         <ScrollView
           horizontal
@@ -409,14 +425,14 @@ export default function Library() {
                         ? () =>
                             Alert.alert('삭제하시겠습니까?', album.name, [
                               { text: '취소', style: 'cancel' },
-                              { text: '삭제', style: 'destructive', onPress: () => save(() => mobileApi.deleteAlbum(album.id)) },
+                              { text: '삭제', style: 'destructive', onPress: () => save(() => mobileApi.deleteAlbum(album.id, effWorkspace)) },
                             ])
                         : undefined
                     }
                   >
                     <Image
                       source={
-                        album.cover_media_id ? buildMediaImageSource('thumb', album.cover_media_id) : null
+                        album.cover_media_id ? buildMediaImageSource('thumb', album.cover_media_id, undefined, effWorkspace, meta?.roleId) : null
                       }
                       style={{
                         width: '100%',
@@ -443,7 +459,7 @@ export default function Library() {
                     <Text style={[detail, { fontSize: cardMetrics.metaFontSize }]}>
                       {album.media_count.toLocaleString()}개
                     </Text>
-                    {cardMetrics.showInlineDelete ? remove(album.name, () => mobileApi.deleteAlbum(album.id)) : null}
+                    {cardMetrics.showInlineDelete ? remove(album.name, () => mobileApi.deleteAlbum(album.id, effWorkspace)) : null}
                   </View>
                 </View>
               ))}
@@ -528,7 +544,7 @@ export default function Library() {
                   ))}
                 </View>
               </Pressable>
-              {remove(cat.name, () => mobileApi.deleteSmartCategory(cat.id))}
+              {remove(cat.name, () => mobileApi.deleteSmartCategory(cat.id, effWorkspace))}
             </SectionCard>
           ))}
 
@@ -587,7 +603,7 @@ export default function Library() {
                 disabled={!name.trim() || busy}
                 onPress={() =>
                   save(async () => {
-                    await mobileApi.createAlbum(name.trim())
+                    await mobileApi.createAlbum(name.trim(), '', [], effWorkspace)
                     setCreating(false)
                   })
                 }

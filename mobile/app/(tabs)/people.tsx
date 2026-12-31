@@ -2,7 +2,7 @@ import React, { useCallback, useState } from 'react'
 import { ActivityIndicator, Alert, FlatList, Modal, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useQueryClient } from '@tanstack/react-query'
 import { Image } from 'expo-image'
-import type { MobilePersonItem, MobileFaceReviewItem, MobileFaceProposalItem } from '@contracts/types'
+import type { MobilePersonItem, MobileFaceReviewItem, MobileFaceProposalItem, MobileWorkspaceMode } from '@contracts/types'
 
 import { proposalPages, proposalSizes, reidLabel, type ReIDStatus } from '../../../packages/shared/faceQueue'
 import { router, useFocusEffect } from 'expo-router'
@@ -10,6 +10,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { Check, Square, CheckSquare } from 'lucide-react-native'
 import { buildMediaImageSource, getFaceQueue, MobileApiError, mobileApi } from '@/api/client'
 import { EmptyState, FilterPill, ScreenHeader, SectionCard } from '@/components/MinimalPrimitives'
+import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher'
 import { useSessionStore } from '@/store/sessionStore'
 import { useViewerStore } from '@/store/viewerStore'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -24,22 +25,35 @@ const actions = [
   ['무시', 'ignore'],
 ] as const
 
-function load(tab: number, size: number, page: number) {
-  if (tab === 1) return mobileApi.getFaceProposals(size, page * size)
-  if (tab === 2) return mobileApi.getFaceReviewQueue(100)
-  return mobileApi.listPeople()
+function load(tab: number, size: number, page: number, workspace: MobileWorkspaceMode) {
+  if (tab === 1) return mobileApi.getFaceProposals(size, page * size, workspace)
+  if (tab === 2) return mobileApi.getFaceReviewQueue(100, workspace)
+  return mobileApi.listPeople(workspace)
 }
 
 export default function People() {
   const meta = useSessionStore((s) => s.meta)
   const readable = useSessionStore((s) => s.hasScope('people:read'))
-  const review = useSessionStore((s) => s.hasScope('people:review'))
+  const canReviewPeopleIn = useSessionStore((s) => s.canReviewPeopleIn)
+  const [workspace, setWorkspace] = useState<MobileWorkspaceMode>('shared')
+  const effWorkspace: MobileWorkspaceMode = meta?.roleId ? workspace : 'shared'
+  const review = canReviewPeopleIn(effWorkspace)
   const { colors } = useTheme()
   return (
     <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: colors.bg }}>
       <ScreenHeader title="인물" />
+      <WorkspaceSwitcher
+        kind="people"
+        value={effWorkspace}
+        onChange={(next) => setWorkspace(next)}
+      />
       {readable ? (
-        <Directory key={JSON.stringify([meta?.serverId, meta?.catalogEpoch, review])} review={review} />
+        <Directory
+          key={JSON.stringify([meta?.serverId, meta?.catalogEpoch, effWorkspace, meta?.roleId, review])}
+          review={review}
+          workspace={effWorkspace}
+          roleId={meta?.roleId ?? null}
+        />
       ) : (
         <EmptyState
           title="인물 보기가 잠겨 있습니다"
@@ -50,7 +64,15 @@ export default function People() {
   )
 }
 
-function Directory({ review }: { review: boolean }) {
+function Directory({
+  review,
+  workspace,
+  roleId,
+}: {
+  review: boolean
+  workspace: MobileWorkspaceMode
+  roleId: string | null
+}) {
   const tabs = review ? ['등록된 인물', '대표 얼굴 제안', '확인 필요'] : ['등록된 인물']
   const queryClient = useQueryClient()
   const [edit, setEdit] = useState<{ id: number; name: string; draft: string } | null>(null)
@@ -108,7 +130,7 @@ function Directory({ review }: { review: boolean }) {
       let retries = 0
       async function refresh() {
         try {
-          const result = await load(tab, size, page)
+          const result = await load(tab, size, page, workspace)
           if (!active || faceQueue !== getFaceQueue() || faceQueue.getSnapshot().length) return
           if ('proposals' in result) {
             // Keep surviving cards in place while the list is scrolled. Newly
@@ -165,7 +187,7 @@ function Directory({ review }: { review: boolean }) {
     async function check() {
       let delay = queued || busy ? 1000 : 8000
       try {
-        const next = await mobileApi.getReIDStatus()
+        const next = await mobileApi.getReIDStatus(workspace)
         if (!active || faceQueue !== getFaceQueue()) return
         setMatching(next)
         if (next.state === 'idle') lastCompleted.current = 0
@@ -242,7 +264,7 @@ function Directory({ review }: { review: boolean }) {
   function face(id: number | null, size?: number) {
     return (
       <Image
-        source={id ? buildMediaImageSource('face', id) : null}
+        source={id ? buildMediaImageSource('face', id, undefined, workspace, roleId) : null}
         style={{
           width: size ?? '84%',
           aspectRatio: 1,
@@ -254,7 +276,7 @@ function Directory({ review }: { review: boolean }) {
   }
 
   function openPhoto(mediaId: number, poolIds: number[]) {
-    setViewerIds(poolIds.length > 0 ? poolIds : [mediaId])
+    setViewerIds(poolIds.length > 0 ? poolIds : [mediaId], workspace)
     router.push(`/viewer/${mediaId}`)
   }
 
@@ -286,7 +308,7 @@ function Directory({ review }: { review: boolean }) {
                 </Pressable>
                 <Pressable hitSlop={10} disabled={busy || queued || !edit.draft.trim()}
                   onPress={() => save(async () => {
-                    await mobileApi.renamePerson(edit.id, edit.draft.trim(), edit.name)
+                    await mobileApi.renamePerson(edit.id, edit.draft.trim(), edit.name, workspace)
                     void queryClient.invalidateQueries({ queryKey: ['mobile-media-detail'] })
                     setEdit(null)
                   })}>
@@ -395,7 +417,7 @@ function Directory({ review }: { review: boolean }) {
             <Pressable
               disabled={selectedReviewIds.size === 0 || busy || queued}
               onPress={() =>
-                save(() => mobileApi.reviewFacesBatch(Array.from(selectedReviewIds), 'confirm'))
+                save(() => mobileApi.reviewFacesBatch(Array.from(selectedReviewIds), 'confirm', undefined, workspace))
               }
               style={[
                 styles.batchPrimaryBtn,
@@ -413,7 +435,7 @@ function Directory({ review }: { review: boolean }) {
             <Pressable
               disabled={selectedReviewIds.size === 0 || busy || queued}
               onPress={() =>
-                save(() => mobileApi.reviewFacesBatch(Array.from(selectedReviewIds), 'reject'))
+                save(() => mobileApi.reviewFacesBatch(Array.from(selectedReviewIds), 'reject', undefined, workspace))
               }
               style={[
                 styles.batchSecondaryBtn,
@@ -440,7 +462,7 @@ function Directory({ review }: { review: boolean }) {
                         const expected = Object.fromEntries(reviewItems
                           .filter(item => selectedReviewIds.has(item.face_id))
                           .map(item => [item.face_id, item.person_id]))
-                        await mobileApi.reviewFacesBatch(ids, 'ignore', expected)
+                        await mobileApi.reviewFacesBatch(ids, 'ignore', expected, workspace)
                       } finally {
                         setIgnoringBatch(false)
                       }
@@ -493,7 +515,7 @@ function Directory({ review }: { review: boolean }) {
               <Pressable
                 style={{ width: '100%', alignItems: 'center', gap: 5 }}
                 onPress={() => {
-                  openCollection(person.name, { person_id: person.id })
+                  openCollection(person.name, { person_id: person.id }, workspace)
                   router.push('/collection')
                 }}
               >
@@ -592,7 +614,7 @@ function Directory({ review }: { review: boolean }) {
                       key={action}
                       label={label}
                       active={action === 'confirm'}
-                      onPress={() => queueFace(item.face_id, action, () => mobileApi.reviewFace(item.face_id, action, item.person_id))}
+                      onPress={() => queueFace(item.face_id, action, () => mobileApi.reviewFace(item.face_id, action, item.person_id, workspace))}
                     />
                   ))}
                 </View>
@@ -662,7 +684,7 @@ function Directory({ review }: { review: boolean }) {
                         face_id: id,
                         name: name.trim(),
                         add_as_prototype: true,
-                      }),
+                      }, workspace),
                     )
                   }
                 >
@@ -678,7 +700,7 @@ function Directory({ review }: { review: boolean }) {
                   disabled={pending}
                   style={pending ? styles.busyButton : styles.ignoreButton}
                   onPress={() => queueFace(id, 'ignore', async () => {
-                    const { processed, skipped } = await mobileApi.ignoreFaceProposal(proposal.face_ids)
+                    const { processed, skipped } = await mobileApi.ignoreFaceProposal(proposal.face_ids, workspace)
                     if (faceQueue === getFaceQueue() && skipped > 0) {
                       Alert.alert('전체 무시 결과', `${processed}건을 무시하고 상태가 바뀐 ${skipped}건은 제외했습니다.`)
                     }

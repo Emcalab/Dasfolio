@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import type { StoredSessionMeta } from '@/security/secureStorage'
+import { serializeBackupScopeKey } from '@/utils/workspaceScope'
 export { isTargetSubdirUnderBase } from './backupPolicy'
 
 export interface DeviceBackupPrefs {
@@ -30,19 +31,22 @@ export interface BackupScopeKey {
   principalId: string
   deviceId: string
   catalogEpoch: number
+  workspaceId?: string
 }
 
 export function buildBackupScopeFromMeta(meta: StoredSessionMeta): BackupScopeKey {
+  const wsId = meta.roleId || meta.workspaceId || 'owner'
   return {
     serverId: meta.serverId || 'unknown',
-    principalId: meta.preset || 'owner',
+    principalId: meta.roleId ? meta.roleId : (meta.preset || 'owner'),
     deviceId: meta.deviceId,
     catalogEpoch: meta.catalogEpoch || 1,
+    workspaceId: wsId,
   }
 }
 
 export function serializeBackupScope(scope: BackupScopeKey): string {
-  return `${scope.serverId}:${scope.principalId}:${scope.deviceId}:${scope.catalogEpoch}`
+  return serializeBackupScopeKey(scope)
 }
 
 const PREF_PREFIX = 'dasfolio.mobile.backup_prefs.v1.'

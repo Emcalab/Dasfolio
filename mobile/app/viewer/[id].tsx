@@ -54,7 +54,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react-native'
-import { formatBytes } from '@contracts/types'
+import { formatBytes, type MobileWorkspaceMode } from '@contracts/types'
 import {
   buildMediaImageSource,
   buildVideoStreamSource,
@@ -104,6 +104,8 @@ const NeighborImageSlot = memo(function NeighborImageSlot({
   width,
   height,
   offsetX,
+  workspace = 'shared',
+  roleId,
 }: {
   mediaId: number
   updatedAt?: string
@@ -111,14 +113,16 @@ const NeighborImageSlot = memo(function NeighborImageSlot({
   width: number
   height: number
   offsetX: number
+  workspace?: MobileWorkspaceMode
+  roleId?: string | null
 }) {
   const thumbSource = useMemo(
-    () => buildMediaImageSource('thumb', mediaId, updatedAt),
-    [mediaId, updatedAt],
+    () => buildMediaImageSource('thumb', mediaId, updatedAt, workspace, roleId),
+    [mediaId, updatedAt, workspace, roleId],
   )
   const previewSource = useMemo(
-    () => buildMediaImageSource('preview', mediaId, updatedAt),
-    [mediaId, updatedAt],
+    () => buildMediaImageSource('preview', mediaId, updatedAt, workspace, roleId),
+    [mediaId, updatedAt, workspace, roleId],
   )
   return (
     <View
@@ -142,17 +146,18 @@ const NeighborImageSlot = memo(function NeighborImageSlot({
   )
 })
 
-function VideoLightboxPlayer({ mediaId, updatedAt, visible, pausedByGesture }: {
+function VideoLightboxPlayer({ mediaId, updatedAt, visible, pausedByGesture, workspace = 'shared' }: {
   mediaId: number
   updatedAt?: string
   visible: boolean
   pausedByGesture: boolean
+  workspace?: MobileWorkspaceMode
 }) {
   if (isDemoOrigin(getApiOrigin())) {
     return (
       <View style={[styles.fullMedia, { alignItems: 'center', justifyContent: 'center' }]}>
         <Image
-          source={buildMediaImageSource('preview', mediaId, updatedAt)}
+          source={buildMediaImageSource('preview', mediaId, updatedAt, workspace)}
           style={styles.fullMedia}
           contentFit="contain"
         />
@@ -183,17 +188,19 @@ function VideoLightboxPlayer({ mediaId, updatedAt, visible, pausedByGesture }: {
       updatedAt={updatedAt}
       visible={visible}
       pausedByGesture={pausedByGesture}
+      workspace={workspace}
     />
   )
 }
 
-function LiveVideoLightboxPlayer({ mediaId, updatedAt, visible, pausedByGesture }: {
+function LiveVideoLightboxPlayer({ mediaId, updatedAt, visible, pausedByGesture, workspace = 'shared' }: {
   mediaId: number
   updatedAt?: string
   visible: boolean
   pausedByGesture: boolean
+  workspace?: MobileWorkspaceMode
 }) {
-  const source = useMemo(() => buildVideoStreamSource(mediaId, updatedAt), [mediaId, updatedAt])
+  const source = useMemo(() => buildVideoStreamSource(mediaId, workspace, updatedAt), [mediaId, workspace, updatedAt])
   const view = React.useRef<VideoView>(null)
   const trackWidth = React.useRef(0)
   const insets = useSafeAreaInsets()
@@ -280,7 +287,12 @@ export default function MediaViewerScreen() {
   const toggleMenus = useCallback(() => setMenus((v) => !v), [])
   const viewerIds = useViewerStore((s) => s.ids)
   const viewerMetaById = useViewerStore((s) => s.metaById)
+  const workspace = useViewerStore((s) => s.workspace)
+  const meta = useSessionStore((s) => s.meta)
+  const roleId = meta?.roleId ?? null
+  const workspaceScope = `${workspace}:${roleId || 'owner'}`
   const hasScope = useSessionStore((s) => s.hasScope)
+  const canCurateIn = useSessionStore((s) => s.canCurateIn)
   const [pausedByGesture, setPausedByGesture] = useState(false)
 
   const [currentId, setCurrentId] = useState<number>(initialId)
@@ -289,12 +301,12 @@ export default function MediaViewerScreen() {
   const [newTag, setNewTag] = useState('')
   const [downloading, setDownloading] = useState(false)
 
-  const canCurate = hasScope('curate:write')
+  const canCurate = canCurateIn(workspace)
   const canStreamVideo = hasScope('video:stream')
 
   const detailQuery = useQuery({
-    queryKey: ['mobile-media-detail', currentId],
-    queryFn: () => mobileApi.getMediaDetail(currentId),
+    queryKey: ['mobile-media-detail', workspaceScope, currentId],
+    queryFn: () => mobileApi.getMediaDetail(currentId, workspace),
     enabled: Number.isFinite(currentId) && currentId > 0,
   })
 
@@ -308,7 +320,11 @@ export default function MediaViewerScreen() {
   const etag = item ? (detailQuery.data?.etag ?? null) : null
   const isOwner = useSessionStore((s) => s.meta?.preset === 'owner')
   const canWriteOriginals = useSessionStore(
-    (s) => s.meta?.preset === 'owner' && (s.meta?.scopes ?? []).includes('metadata:write'),
+    (s) =>
+      workspace === 'shared' &&
+      !s.meta?.debugImpersonating &&
+      s.meta?.preset === 'owner' &&
+      (s.meta?.scopes ?? []).includes('metadata:write'),
   )
   const showBackupBadge = useBackupStore((s) => s.prefs.showBackedUpBadge)
   const backupPermission = useBackupStore((s) => s.permission)
@@ -324,8 +340,8 @@ export default function MediaViewerScreen() {
 
   const [anchor, setAnchor] = useState(initialId)
   const stackQuery = useQuery({
-    queryKey: ['mobile-photo-stack', anchor],
-    queryFn: () => mobileApi.getPhotoStack(anchor),
+    queryKey: ['mobile-photo-stack', workspaceScope, anchor],
+    queryFn: () => mobileApi.getPhotoStack(anchor, workspace),
     enabled: item?.id === anchor && item.media_type !== 'video',
     staleTime: 60_000,
     retry: false,
@@ -346,8 +362,8 @@ export default function MediaViewerScreen() {
     )
     for (const nid of neighbors) {
       void queryClient.prefetchQuery({
-        queryKey: ['mobile-media-detail', nid],
-        queryFn: () => mobileApi.getMediaDetail(nid),
+        queryKey: ['mobile-media-detail', workspaceScope, nid],
+        queryFn: () => mobileApi.getMediaDetail(nid, workspace),
         staleTime: 60_000,
       })
     }
@@ -673,7 +689,7 @@ export default function MediaViewerScreen() {
     if (!item || !canCurate) return
     void Haptics.selectionAsync()
     try {
-      await mobileApi.patchMedia(item.id, patch, etag)
+      await mobileApi.patchMedia(item.id, patch, etag, workspace)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', item.id] }),
         queryClient.invalidateQueries({ queryKey: ['mobile-timeline'] }),
@@ -701,13 +717,13 @@ export default function MediaViewerScreen() {
     setRotating(true)
     void Haptics.selectionAsync()
     try {
-      await mobileApi.rotateMedia(targetId, degrees)
+      await mobileApi.rotateMedia(targetId, degrees, workspace)
       if (currentIdRef.current === targetId) {
         resetZoomImmediate()
       }
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', targetId] }),
-        queryClient.invalidateQueries({ queryKey: ['mobile-photo-stack'] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', workspaceScope, targetId] }),
+        queryClient.invalidateQueries({ queryKey: ['mobile-photo-stack', workspaceScope] }),
         queryClient.invalidateQueries({ queryKey: ['mobile-timeline'] }),
         queryClient.invalidateQueries({ queryKey: ['mobile-albums'] }),
         queryClient.invalidateQueries({ queryKey: ['mobile-dashboard'] }),
@@ -725,7 +741,7 @@ export default function MediaViewerScreen() {
   async function handleAddTag() {
     if (!item || !newTag.trim() || !canCurate) return
     try {
-      await mobileApi.batchMedia({ media_ids: [item.id], add_tags: [newTag.trim()] })
+      await mobileApi.batchMedia({ media_ids: [item.id], add_tags: [newTag.trim()] }, workspace)
       setNewTag('')
       await queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', item.id] })
     } catch (e) {
@@ -736,7 +752,7 @@ export default function MediaViewerScreen() {
   async function handleRemoveTag(tagId: number) {
     if (!item || !canCurate) return
     try {
-      await mobileApi.batchMedia({ media_ids: [item.id], remove_tag_ids: [tagId] })
+      await mobileApi.batchMedia({ media_ids: [item.id], remove_tag_ids: [tagId] }, workspace)
       await queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', item.id] })
     } catch {
       // ignore
@@ -746,7 +762,7 @@ export default function MediaViewerScreen() {
   async function handleRemoveFromAlbum(albumId: number) {
     if (!item || !canCurate) return
     try {
-      await mobileApi.removeFromAlbum(albumId, item.id)
+      await mobileApi.removeFromAlbum(albumId, item.id, workspace)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', item.id] }),
         queryClient.invalidateQueries({ queryKey: ['mobile-albums'] }),
@@ -759,7 +775,7 @@ export default function MediaViewerScreen() {
   async function handleDismissAILocation() {
     if (!item || !canCurate) return
     try {
-      await mobileApi.dismissAILocation(item.id)
+      await mobileApi.dismissAILocation(item.id, workspace)
       await queryClient.invalidateQueries({ queryKey: ['mobile-media-detail', item.id] })
       Alert.alert('삭제 완료', '추정 위치 정보를 제거했습니다.')
     } catch (e) {
@@ -769,19 +785,20 @@ export default function MediaViewerScreen() {
 
   async function downloadPreviewToCache(): Promise<string | null> {
     if (!item) return null
-    const src = buildMediaImageSource('preview', item.id, item.updated_at)
+    const src = buildMediaImageSource('preview', item.id, item.updated_at, workspace, roleId)
+    const wsTag = `${workspace}_${roleId || 'owner'}`
     if (src.uri.startsWith('data:')) {
       const match = /^data:image\/([a-zA-Z0-9.+-]+);base64,(.+)$/.exec(src.uri)
       if (!match) throw new Error('샘플 이미지 데이터를 읽을 수 없습니다.')
       const rawExt = match[1].toLowerCase()
       const ext = rawExt === 'jpeg' ? 'jpg' : rawExt === 'png' || rawExt === 'webp' ? rawExt : 'jpg'
-      const dest = `${FileSystem.cacheDirectory}dasfolio_preview_${item.id}.${ext}`
+      const dest = `${FileSystem.cacheDirectory}dasfolio_preview_${wsTag}_${item.id}.${ext}`
       await FileSystem.writeAsStringAsync(dest, match[2], {
         encoding: FileSystem.EncodingType.Base64,
       })
       return dest
     }
-    const dest = `${FileSystem.cacheDirectory}dasfolio_preview_${item.id}.webp`
+    const dest = `${FileSystem.cacheDirectory}dasfolio_preview_${wsTag}_${item.id}.webp`
     const result = await FileSystem.downloadAsync(src.uri, dest, { headers: getAuthHeaders() })
     if (result.status !== 200) throw new Error('프리뷰 다운로드에 실패했습니다.')
     return result.uri
@@ -828,10 +845,10 @@ export default function MediaViewerScreen() {
   const imageHeight = fit && item?.height ? fit * item.height : height
   const currentUpdatedAt = item?.updated_at ?? currentMeta?.updated_at
   const thumbSource = Number.isFinite(currentId) && currentId > 0
-    ? buildMediaImageSource('thumb', currentId, currentUpdatedAt)
+    ? buildMediaImageSource('thumb', currentId, currentUpdatedAt, workspace, roleId)
     : null
   const previewSource = Number.isFinite(currentId) && currentId > 0
-    ? buildMediaImageSource('preview', currentId, currentUpdatedAt)
+    ? buildMediaImageSource('preview', currentId, currentUpdatedAt, workspace, roleId)
     : null
   const prevMeta = prevId != null ? viewerMetaById[prevId] : undefined
   const nextMeta = nextId != null ? viewerMetaById[nextId] : undefined
@@ -875,27 +892,30 @@ export default function MediaViewerScreen() {
           <Animated.View style={[styles.pagerTrack, { width, height }, pagerTrackStyle]}>
             {prevId != null ? (
               <NeighborImageSlot
-                key={`slot-${prevId}`}
+                key={`slot-${workspaceScope}-${prevId}`}
                 mediaId={prevId}
                 updatedAt={prevMeta?.updated_at}
                 isVideo={prevMeta?.media_type === 'video'}
                 width={width}
                 height={height}
                 offsetX={-slotStep}
+                workspace={workspace}
+                roleId={roleId}
               />
             ) : null}
 
             <Animated.View
-              key={`slot-${currentId}`}
+              key={`slot-${workspaceScope}-${currentId}`}
               style={[styles.slotContainer, { width, height }, activeZoomStyle]}
             >
               {isActiveVideo ? (
                 <VideoLightboxPlayer
-                  key={`vid-${currentId}-${item?.updated_at ?? ''}`}
+                  key={`vid-${workspaceScope}-${currentId}-${item?.updated_at ?? ''}`}
                   mediaId={currentId}
                   updatedAt={item?.updated_at}
                   visible={menus}
                   pausedByGesture={pausedByGesture}
+                  workspace={workspace}
                 />
               ) : previewSource || thumbSource ? (
                 <Image
@@ -932,13 +952,15 @@ export default function MediaViewerScreen() {
 
             {nextId != null ? (
               <NeighborImageSlot
-                key={`slot-${nextId}`}
+                key={`slot-${workspaceScope}-${nextId}`}
                 mediaId={nextId}
                 updatedAt={nextMeta?.updated_at}
                 isVideo={nextMeta?.media_type === 'video'}
                 width={width}
                 height={height}
                 offsetX={slotStep}
+                workspace={workspace}
+                roleId={roleId}
               />
             ) : null}
           </Animated.View>
@@ -971,6 +993,8 @@ export default function MediaViewerScreen() {
                     'thumb',
                     photo.id,
                     photo.id === item?.id ? item.updated_at : undefined,
+                    workspace,
+                    roleId,
                   )}
                   style={styles.fullMedia}
                   contentFit="cover"
