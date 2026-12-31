@@ -62,6 +62,16 @@ export interface ReIDStatus {
   auto_run_at?: number | null
 }
 
+export function formatCountdownKo(seconds: number): string {
+  const s = Math.max(0, Math.ceil(seconds))
+  if (s >= 60) {
+    const mins = Math.floor(s / 60)
+    const rem = s % 60
+    return rem > 0 ? `${mins}분 ${rem}초` : `${mins}분`
+  }
+  return `${s}초`
+}
+
 export function reidLabel(status: ReIDStatus, nowMs = Date.now()) {
   switch (status.state) {
     case 'queued': {
@@ -71,7 +81,7 @@ export function reidLabel(status: ReIDStatus, nowMs = Date.now()) {
           ? Math.max(0, Math.ceil((status.auto_run_at * 1000 - nowMs) / 1000))
           : null
       if (pending > 0 && remainSec !== null && remainSec > 0) {
-        return `미반영 인물 변경 ${pending}건 · ${remainSec}초 후 자동 일괄 매칭`
+        return `미반영 인물 변경 ${pending}건 · ${formatCountdownKo(remainSec)} 후 자동 일괄 매칭`
       }
       if (pending > 0) {
         return `미반영 인물 변경 ${pending}건 · 일괄 매칭 시작 준비 중…`

@@ -409,7 +409,7 @@ export function PeopleAIView({
         add_as_prototype: true,
         background_reid: true,
       })
-      onNotify('대표 얼굴을 저장했습니다. (45초 후 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
+      onNotify('대표 얼굴을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
       setNameInputs((m) => ({ ...m, [faceId]: '' }))
       setLinkPersonIds((m) => ({ ...m, [faceId]: '' }))
     })

@@ -410,7 +410,7 @@ class Database:
         self.album_sync.start(state)
 
     def checkpoint_wal_passive(self) -> tuple[int, int, int] | None:
-        """Run a non-blocking PASSIVE WAL checkpoint to keep -wal size bounded after bulk writes."""
+        """Run a non-blocking PASSIVE WAL checkpoint."""
         try:
             conn = self._connect(readonly=False)
             try:
@@ -423,24 +423,53 @@ class Database:
         except Exception:
             return None
 
+    def checkpoint_wal_truncate(
+        self,
+        timeout_ms: int = 500,
+        skip_if_busy: bool = False,
+    ) -> tuple[int, int, int] | None:
+        """Checkpoint and truncate the -wal file back to 0 bytes when no long reader blocks it."""
+        acquired = (
+            self._write_lock.acquire(blocking=False)
+            if skip_if_busy
+            else self._write_lock.acquire(timeout=max(0.05, timeout_ms / 1000.0))
+        )
+        if not acquired:
+            return None
+        try:
+            conn = self._connect(readonly=False, busy_timeout_ms=max(50, int(timeout_ms)))
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if row is not None:
+                    return (int(row[0]), int(row[1]), int(row[2]))
+                return None
+            finally:
+                conn.close()
+        except Exception:
+            return None
+        finally:
+            self._write_lock.release()
+
     def stop_background(self):
         albums = self.album_sync.stop()
         directory = self.face_directory.stop()
         return self.photo_stacks.stop() and directory and albums
 
-    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
+    def _connect(self, readonly: bool = False, busy_timeout_ms: int = 10000) -> sqlite3.Connection:
+        timeout_sec = max(0.05, busy_timeout_ms / 1000.0)
         if readonly and self.db_path.exists():
             uri = f"file:{self.db_path}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=15.0, check_same_thread=False)
+            conn = sqlite3.connect(uri, uri=True, timeout=timeout_sec, check_same_thread=False)
         else:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+            conn = sqlite3.connect(str(self.db_path), timeout=timeout_sec, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.create_function("dasfolio_contains_any", 2, dasfolio_contains_any)
-        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute(f"PRAGMA busy_timeout = {max(50, int(busy_timeout_ms))}")
         conn.execute("PRAGMA foreign_keys = ON")
         if not readonly:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA journal_size_limit = 67108864")
         return conn
 
     def _init_schema(self) -> None:
