@@ -289,8 +289,10 @@ def deduplicate_same_name_people(db: Database) -> int:
                 )
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
-                    SELECT ?, face_id, 0, added_by, created_at FROM face_prototypes WHERE person_id = ?
+                    INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, outlier_dismissed, created_at)
+                    SELECT ?, face_id, 0, added_by, COALESCE(outlier_dismissed, 0), created_at FROM face_prototypes WHERE person_id = ?
+                    ON CONFLICT(person_id, face_id) DO UPDATE SET
+                        outlier_dismissed = MAX(outlier_dismissed, excluded.outlier_dismissed)
                     """,
                     (primary_id, dup_id),
                 )
@@ -539,7 +541,8 @@ def _score_person_prototypes(
             c_sim = float(v @ (loo_sum / loo_norm))
         else:
             c_sim = 0.0
-        is_out = (not is_group) and n >= 3 and c_sim < 0.30 and n_sim < 0.35
+        dismissed = bool(r["outlier_dismissed"]) if "outlier_dismissed" in r.keys() else False
+        is_out = (not is_group) and (not dismissed) and n >= 3 and c_sim < 0.30 and n_sim < 0.35
         scores[fid] = (round(c_sim, 4), round(n_sim, 4), is_out)
     return scores
 
@@ -586,7 +589,7 @@ def count_prototype_outliers(
         ph = ",".join("?" for _ in batch)
         for r in conn.execute(
             f"""
-            SELECT fp.person_id, fp.face_id, f.embedding_blob
+            SELECT fp.person_id, fp.face_id, COALESCE(fp.outlier_dismissed, 0) AS outlier_dismissed, f.embedding_blob
             FROM face_prototypes fp
             JOIN face_detections f ON f.id = fp.face_id
             JOIN media_items m ON m.id = f.media_id
@@ -624,7 +627,7 @@ def inspect_person_prototypes(conn: Any, person_id: int) -> dict[str, Any] | Non
 
     proto_rows = conn.execute(
         """
-        SELECT fp.face_id, fp.is_primary, fp.created_at AS added_at,
+        SELECT fp.face_id, fp.is_primary, COALESCE(fp.outlier_dismissed, 0) AS outlier_dismissed, fp.created_at AS added_at,
                f.media_id, f.det_score, f.blur_score, f.pose_yaw, f.embedding_blob,
                m.filename, m.capture_year, m.captured_at
         FROM face_prototypes fp
@@ -642,11 +645,12 @@ def inspect_person_prototypes(conn: Any, person_id: int) -> dict[str, Any] | Non
     valid_entries = by_dim.get(dom, []) if dom is not None else []
     score_by_fid = _score_person_prototypes(valid_entries, is_group=is_group)
     vec_by_fid = {int(r["face_id"]): v for r, v in valid_entries}
+    dismissed_fids = {int(r["face_id"]) for r in proto_rows if bool(r["outlier_dismissed"])}
 
-    # For low-cohesion or outlier prototypes, find the closest OTHER registered person
+    # For unconfirmed low-cohesion or outlier prototypes, find the closest OTHER registered person
     low_fids = [
         fid for fid, (c_sim, _n_sim, is_out) in score_by_fid.items()
-        if is_out or (not is_group and c_sim is not None and c_sim < 0.45)
+        if fid not in dismissed_fids and (is_out or (not is_group and c_sim is not None and c_sim < 0.45))
     ]
     suggestion_by_fid: dict[int, tuple[int, str, float]] = {}
     if low_fids and dom is not None:
@@ -711,6 +715,7 @@ def inspect_person_prototypes(conn: Any, person_id: int) -> dict[str, Any] | Non
                 "sim_to_centroid": c_sim,
                 "nearest_sim": n_sim,
                 "is_outlier": is_out,
+                "outlier_dismissed": fid in dismissed_fids,
                 "suggested_person_id": sug[0] if sug else None,
                 "suggested_person_name": sug[1] if sug else None,
                 "suggested_person_sim": sug[2] if sug else None,
@@ -949,7 +954,7 @@ def _match_faces(
 
         proto_rows = conn.execute(
             """
-            SELECT fp.person_id, f.embedding_blob
+            SELECT fp.person_id, COALESCE(fp.outlier_dismissed, 0) AS outlier_dismissed, f.embedding_blob
             FROM face_prototypes fp
             JOIN face_detections f ON f.id = fp.face_id
             WHERE f.embedding_blob IS NOT NULL
@@ -996,14 +1001,17 @@ def _match_faces(
     person_names = {int(p["id"]): str(p["name"]) for p in people_rows}
     group_pids = {int(p["id"]) for p in people_rows if int(p.get("is_group") or 0) == 1}
     person_vecs: dict[int, list[np.ndarray]] = {}
+    person_verified_flags: dict[int, list[bool]] = {}
     for r in proto_rows:
         pid = int(r["person_id"])
         if pid in person_names:
             person_vecs.setdefault(pid, []).append(blob_to_embedding(r["embedding_blob"]))
+            person_verified_flags.setdefault(pid, []).append(bool(r["outlier_dismissed"]))
     for r in confirmed_rows:
         pid = int(r["person_id"])
         if pid in person_names and pid not in person_vecs:
             person_vecs.setdefault(pid, []).append(blob_to_embedding(r["embedding_blob"]))
+            person_verified_flags.setdefault(pid, []).append(False)
 
     active_pids = [pid for pid, vecs in person_vecs.items() if vecs]
     if not active_pids:
@@ -1027,6 +1035,15 @@ def _match_faces(
     scored: list[dict[str, Any]] = []
     # Group prototype columns by person, then reduce each group in one pass.
     prototypes = np.concatenate([proto_mats[pid] for pid in active_pids])
+    verified_proto_mask = np.array(
+        [
+            flag and (pid not in group_pids)
+            for pid in active_pids
+            for flag in person_verified_flags[pid]
+        ],
+        dtype=bool,
+    )
+    has_verified_protos = bool(np.any(verified_proto_mask))
     centers = np.stack([centroids[pid] for pid in active_pids])
     is_group_mask = np.array([pid in group_pids for pid in active_pids], dtype=bool)
     starts = np.cumsum([0] + [len(proto_mats[pid]) for pid in active_pids[:-1]])
@@ -1048,11 +1065,39 @@ def _match_faces(
                 break
             vectors = np.stack([np.frombuffer(r["embedding_blob"], dtype=np.float32) for r in chunk])
             vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-8)
-            best = np.maximum.reduceat(vectors @ prototypes.T, starts, axis=1).astype(np.float64)
+            proto_sims = vectors @ prototypes.T
+            best = np.maximum.reduceat(proto_sims, starts, axis=1).astype(np.float64)
             centroid_scores = (vectors @ centers.T).astype(np.float64)
+            indiv_scores = 0.72 * best + 0.28 * centroid_scores
+            if has_verified_protos:
+                # For user-verified distinct appearances (e.g. different age, sunglasses, side angle),
+                # smoothly reduce global centroid dilution ONLY for high-confidence, quality-gated matches
+                # (>= max(required_auto, 0.70)) so marginal matches never erode another person's Top-1 margin.
+                verified_sims = np.where(
+                    verified_proto_mask[None, :],
+                    proto_sims,
+                    np.float32(-np.inf),
+                )
+                verified_best = np.maximum.reduceat(verified_sims, starts, axis=1).astype(np.float64)
+                chunk_req_auto = np.array(
+                    [
+                        max(auto_threshold if r["quality_pass"] else min(0.95, auto_threshold + 0.07), 0.70)
+                        for r in chunk
+                    ],
+                    dtype=np.float64,
+                )[:, None]
+                # Smooth ramp from 0.72/0.28 at chunk_req_auto up to 0.88/0.12 at chunk_req_auto + 0.06
+                ramp = np.clip((verified_best - chunk_req_auto) / 0.06, 0.0, 1.0)
+                w_proto = 0.72 + 0.16 * ramp
+                verified_boost = np.where(
+                    verified_best >= chunk_req_auto,
+                    w_proto * verified_best + (1.0 - w_proto) * centroid_scores,
+                    -np.inf,
+                )
+                indiv_scores = np.maximum(indiv_scores, verified_boost)
             # Group labels (e.g. company/school cohorts) match purely on closest prototype
             # so adding many distinct people never dilutes the centroid score.
-            scores = np.where(is_group_mask[None, :], best, 0.72 * best + 0.28 * centroid_scores)
+            scores = np.where(is_group_mask[None, :], best, indiv_scores)
             winners = np.argmax(scores, axis=1)
             indices = np.arange(len(chunk))
             first = scores[indices, winners]

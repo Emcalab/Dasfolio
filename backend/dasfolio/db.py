@@ -273,6 +273,7 @@ CREATE TABLE IF NOT EXISTS face_prototypes (
     face_id INTEGER NOT NULL REFERENCES face_detections(id) ON DELETE CASCADE,
     is_primary INTEGER NOT NULL DEFAULT 0,
     added_by TEXT NOT NULL DEFAULT 'user',
+    outlier_dismissed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     UNIQUE(person_id, face_id)
 );
@@ -495,6 +496,21 @@ class Database:
                 people_cols = {r["name"] for r in conn.execute("PRAGMA table_info(people)")}
                 if "is_group" not in people_cols:
                     conn.execute("ALTER TABLE people ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0")
+                    conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
+                proto_cols = {r["name"] for r in conn.execute("PRAGMA table_info(face_prototypes)")}
+                if "outlier_dismissed" not in proto_cols:
+                    conn.execute("ALTER TABLE face_prototypes ADD COLUMN outlier_dismissed INTEGER NOT NULL DEFAULT 0")
+                    conn.execute("DROP TRIGGER IF EXISTS directory_face_prototypes_UPDATE")
+                    conn.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS directory_face_prototypes_UPDATE
+                        AFTER UPDATE OF person_id,face_id,outlier_dismissed ON face_prototypes
+                        WHEN (OLD.person_id IS NOT NEW.person_id OR OLD.face_id IS NOT NEW.face_id OR OLD.outlier_dismissed IS NOT NEW.outlier_dismissed)
+                        BEGIN
+                            UPDATE face_directory_state SET dirty=1 WHERE id=1 AND dirty<>1;
+                        END;
+                        """
+                    )
                     conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
                 # Seed storage_inventory_state once for pre-existing storages that already completed indexing
                 now_seed = utcnow_iso()

@@ -4608,6 +4608,63 @@ def create_app(
             raise HTTPException(status_code=404, detail="인물을 찾을 수 없습니다.")
         return result
 
+    @app.post(
+        "/api/ai/people/{person_id}/prototypes/{face_id}/confirm",
+        dependencies=[Depends(require_access), Depends(state.face_admission.register)],
+    )
+    def confirm_person_prototype_outlier(person_id: int, face_id: int) -> dict[str, Any]:
+        from .face_history import record_face_action
+
+        db = state.db
+        now = utcnow_iso()
+        with db.write(domains=("faces",)) as conn:
+            row = conn.execute(
+                """
+                SELECT fp.person_id, fp.face_id, COALESCE(fp.outlier_dismissed, 0) AS outlier_dismissed,
+                       COALESCE(p.is_group, 0) AS is_group,
+                       p.name AS person_name, f.media_id, f.embedding_blob
+                FROM face_prototypes fp
+                JOIN people p ON p.id = fp.person_id
+                JOIN face_detections f ON f.id = fp.face_id
+                JOIN media_items m ON m.id = f.media_id
+                WHERE fp.person_id = ? AND fp.face_id = ?
+                  AND p.hidden = 0 AND m.is_missing = 0 AND m.hidden = 0
+                """,
+                (person_id, face_id),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="해당 인물의 대표 얼굴을 찾을 수 없습니다.")
+            if int(row["is_group"] or 0) == 1:
+                raise HTTPException(status_code=400, detail="그룹(여러 명) 모드 인물에는 적용할 수 없습니다.")
+            if not row["embedding_blob"]:
+                raise HTTPException(status_code=400, detail="얼굴 임베딩이 없는 항목입니다.")
+            prev_val = int(row["outlier_dismissed"] or 0)
+            if prev_val != 1:
+                conn.execute(
+                    "UPDATE face_prototypes SET outlier_dismissed = 1 WHERE person_id = ? AND face_id = ?",
+                    (person_id, face_id),
+                )
+                conn.execute("UPDATE face_directory_state SET dirty = 1 WHERE id = 1")
+                record_face_action(
+                    conn,
+                    action_type="confirm_prototype_outlier",
+                    person_id=person_id,
+                    person_name=str(row["person_name"] or ""),
+                    summary=f"'{row['person_name']}' 대표 얼굴 본인 확정 (특징 반영)",
+                    before={
+                        "person_id": person_id,
+                        "face_id": face_id,
+                        "prev_outlier_dismissed": prev_val,
+                    },
+                    primary_face_id=face_id,
+                    primary_media_id=int(row["media_id"]),
+                    face_count=1,
+                    created_at=now,
+                )
+        if prev_val != 1:
+            state.ai_worker.queue_reid(db)
+        return {"ok": True, "person_id": person_id, "face_id": face_id, "reid": state.ai_worker.reid.status()}
+
     @app.patch("/api/ai/people/{person_id}", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def update_person(person_id: int, req: PersonUpdateReq) -> dict[str, Any]:
         from .face_history import record_face_action
@@ -4684,8 +4741,10 @@ def create_app(
             )
             conn.execute(
                 """
-                INSERT OR IGNORE INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at)
-                SELECT ?, face_id, 0, added_by, created_at FROM face_prototypes WHERE person_id = ?
+                INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, outlier_dismissed, created_at)
+                SELECT ?, face_id, 0, added_by, COALESCE(outlier_dismissed, 0), created_at FROM face_prototypes WHERE person_id = ?
+                ON CONFLICT(person_id, face_id) DO UPDATE SET
+                    outlier_dismissed = MAX(outlier_dismissed, excluded.outlier_dismissed)
                 """,
                 (req.target_person_id, req.source_person_id),
             )
