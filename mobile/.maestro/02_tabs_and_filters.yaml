@@ -7,6 +7,11 @@ tags:
 ---
 - launchApp:
     clearState: true
+    permissions:
+      all: allow
+- tapOn:
+    text: "전체 접근 허용|Allow Full Access"
+    optional: true
 - tapOn:
     text: "확인"
     optional: true

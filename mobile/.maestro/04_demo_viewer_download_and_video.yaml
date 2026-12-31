@@ -3,6 +3,11 @@ name: "Dasfolio E2E: Library-First, Album Sort & Size, Viewer Download & Video"
 ---
 - launchApp:
     clearState: true
+    permissions:
+      all: allow
+- tapOn:
+    text: "전체 접근 허용|Allow Full Access"
+    optional: true
 - tapOn:
     text: "확인"
     optional: true
@@ -69,7 +74,7 @@ name: "Dasfolio E2E: Library-First, Album Sort & Size, Viewer Download & Video"
 - tapOn:
     point: "68%,94%"
 - tapOn:
-    text: "허용|Allow|모두 허용|Allow all"
+    text: "전체 접근 허용|Allow Full Access|허용|Allow|모두 허용|Allow all"
     optional: true
 - extendedWaitUntil:
     visible: "저장 완료"

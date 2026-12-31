@@ -3,7 +3,7 @@
     "name": "Dasfolio",
     "slug": "dasfolio",
     "scheme": "dasfolio",
-    "version": "0.2.2",
+    "version": "1.1.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -12,7 +12,7 @@
     },
     "ios": {
       "bundleIdentifier": "com.emcalab.dasfolio",
-      "buildNumber": "1",
+      "buildNumber": "4",
       "supportsTablet": true,
       "config": {
         "usesNonExemptEncryption": false
@@ -50,7 +50,7 @@
     },
     "android": {
       "package": "com.emcalab.dasfolio",
-      "versionCode": 4,
+      "versionCode": 5,
       "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#0A0A0C",
