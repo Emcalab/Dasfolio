@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Check,
   ChevronLeft,
@@ -16,13 +16,15 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Users,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { faceQueue } from '../../../packages/shared/faceQueue'
+import { faceQueue, reidLabel } from '../../../packages/shared/faceQueue'
 import { api, formatBytes, formatDuration } from '../api'
-import type { FaceDetection, MediaItem } from '../types'
+import { compareKoreanNames } from '../utils/koSort'
+import type { FaceDetection, MediaItem, PersonItem } from '../types'
 
 interface Props {
   reid?: import('../../../packages/shared/faceQueue').ReIDStatus
@@ -33,6 +35,81 @@ interface Props {
   onUpdated: () => void
   onNotify: (msg: string) => void
   isLocalClient: boolean
+}
+
+interface FaceEditorState {
+  editingFace: FaceDetection | null
+  faceNameInput: string
+  selectedPersonId: number | null
+  acOpen: boolean
+  acHighlightIdx: number
+}
+
+const INITIAL_FACE_EDITOR: FaceEditorState = {
+  editingFace: null,
+  faceNameInput: '',
+  selectedPersonId: null,
+  acOpen: false,
+  acHighlightIdx: -1,
+}
+
+type FaceEditorAction =
+  | { type: 'open'; face: FaceDetection }
+  | { type: 'reset' }
+  | { type: 'complete_save'; faceId: number }
+  | { type: 'type'; value: string }
+  | { type: 'select_person'; person: PersonItem }
+  | { type: 'clear_linked' }
+  | { type: 'set_ac'; open: boolean; highlightIdx?: number }
+  | { type: 'set_highlight'; idx: number }
+
+function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): FaceEditorState {
+  switch (action.type) {
+    case 'open':
+      return {
+        editingFace: action.face,
+        faceNameInput: action.face.person_name || '',
+        selectedPersonId: action.face.person_id ?? null,
+        acOpen: false,
+        acHighlightIdx: -1,
+      }
+    case 'reset':
+      return INITIAL_FACE_EDITOR
+    case 'complete_save':
+      return state.editingFace?.id === action.faceId ? INITIAL_FACE_EDITOR : state
+    case 'type':
+      return {
+        ...state,
+        faceNameInput: action.value,
+        selectedPersonId: null,
+        acOpen: true,
+        acHighlightIdx: -1,
+      }
+    case 'select_person':
+      return {
+        ...state,
+        faceNameInput: action.person.name,
+        selectedPersonId: action.person.id,
+        acOpen: false,
+        acHighlightIdx: -1,
+      }
+    case 'clear_linked':
+      return {
+        ...state,
+        faceNameInput: '',
+        selectedPersonId: null,
+        acOpen: false,
+        acHighlightIdx: -1,
+      }
+    case 'set_ac':
+      return {
+        ...state,
+        acOpen: action.open,
+        acHighlightIdx: action.highlightIdx ?? -1,
+      }
+    case 'set_highlight':
+      return { ...state, acHighlightIdx: action.idx }
+  }
 }
 
 export function DetailModal({
@@ -63,11 +140,50 @@ export function DetailModal({
   const [loading, setLoading] = useState(true)
   const [showFaces, setShowFaces] = useState(true)
   const jobs = useSyncExternalStore(faceQueue.subscribe, faceQueue.getSnapshot)
-  const [editingFace, setEditingFace] = useState<FaceDetection | null>(null)
-  const [faceNameInput, setFaceNameInput] = useState('')
+  const [faceEditor, dispatchFaceEditor] = useReducer(faceEditorReducer, INITIAL_FACE_EDITOR)
+  const { editingFace, faceNameInput, selectedPersonId, acOpen, acHighlightIdx } = faceEditor
+  const [people, setPeople] = useState<PersonItem[]>([])
+  const peopleLoadedRef = useRef(false)
+  const peopleReqSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+  const [reidNowMs, setReidNowMs] = useState(() => Date.now())
   const faceJob = jobs.find((job) => job.id === editingFace?.id)
   const savingFace = !!faceJob
   const currentMedia = useRef(mediaId)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      peopleReqSeqRef.current += 1
+    }
+  }, [])
+
+  function refreshPeople() {
+    if (typeof api.listPeople !== 'function') return
+    const seq = ++peopleReqSeqRef.current
+    api.listPeople()
+      .then((res) => {
+        if (!mountedRef.current || seq !== peopleReqSeqRef.current || !Array.isArray(res?.people)) return
+        peopleLoadedRef.current = true
+        setPeople([...res.people].sort((a, b) => compareKoreanNames(a.name, b.name)))
+      })
+      .catch(() => {
+        // leave autocomplete state untouched on transient error; user can still type freely
+      })
+  }
+
+  useEffect(() => {
+    if (reid?.state !== 'queued' || typeof reid.auto_run_at !== 'number') return
+    setReidNowMs(Date.now())
+    const id = window.setInterval(() => setReidNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [reid?.state, reid?.auto_run_at])
+
+  useEffect(() => {
+    if (!editingFace || peopleLoadedRef.current) return
+    refreshPeople()
+  }, [editingFace])
   const [dismissingGeo, setDismissingGeo] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
@@ -123,8 +239,7 @@ export function DetailModal({
 
   useEffect(() => {
     currentMedia.current = mediaId
-    setEditingFace(null)
-    setFaceNameInput('')
+    dispatchFaceEditor({ type: 'reset' })
     setZoom(1)
     setPan({ x: 0, y: 0 })
     setIsDragging(false)
@@ -209,18 +324,27 @@ export function DetailModal({
       onNotify('인물 일괄 매칭이 진행 중입니다. 완료 후 추가 지정할 수 있습니다.')
       return
     }
-    if (savingFace || !editingFace || !faceNameInput.trim() || item?.id !== mediaId) return
+    const trimmed = faceNameInput.trim()
+    if (savingFace || !editingFace || (!selectedPersonId && !trimmed) || item?.id !== mediaId) return
     const faceId = editingFace.id
+    const targetPersonId = selectedPersonId
+    const targetName = targetPersonId ? undefined : trimmed
+    dispatchFaceEditor({ type: 'set_ac', open: false })
     faceQueue.enqueue({
       id: faceId,
       action: 'label',
       run: async () => {
         await api.labelFace({
-          face_id: faceId, name: faceNameInput.trim(), add_as_prototype: true, background_reid: true,
+          face_id: faceId,
+          person_id: targetPersonId ?? undefined,
+          name: targetName,
+          add_as_prototype: true,
+          background_reid: true,
         })
         onNotify('이름을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 즉시 실행 가능)')
+        refreshPeople()
         if (currentMedia.current === mediaId) {
-          setEditingFace((prev) => prev?.id === faceId ? null : prev)
+          dispatchFaceEditor({ type: 'complete_save', faceId })
           await loadDetail(mediaId)
         }
         onUpdated()
@@ -481,8 +605,7 @@ export function DetailModal({
                       disabled={jobs.some((job) => job.id === f.id)}
                       onClick={(e) => {
                         e.stopPropagation()
-                        setEditingFace(f)
-                        setFaceNameInput(f.person_name || '')
+                        dispatchFaceEditor({ type: 'open', face: f })
                       }}
                       style={{
                         left: `${f.bbox_x * 100}%`,
@@ -826,9 +949,7 @@ export function DetailModal({
                       <Loader2 className="w-3 h-3 animate-spin text-[#64D2FF] shrink-0" />
                     )}
                     {reid.state === 'queued'
-                      ? reid.pending_changes && reid.pending_changes > 0
-                        ? `미반영 인물 변경 ${reid.pending_changes}건 (자동 매칭 대기)`
-                        : '전체 인물 일괄 매칭 대기 중'
+                      ? reidLabel(reid, reidNowMs)
                       : reid.state === 'running'
                         ? reid.percent === 99
                           ? '인물 일괄 매칭 결과 저장 중 · 99%'
@@ -894,8 +1015,7 @@ export function DetailModal({
                       key={f.id}
                       disabled={jobs.some((job) => job.id === f.id)}
                       onClick={() => {
-                        setEditingFace(f)
-                        setFaceNameInput(f.person_name || '')
+                        dispatchFaceEditor({ type: 'open', face: f })
                       }}
                       className={`flex items-center gap-1.5 pr-2.5 rounded-full border text-[11px] transition ${
                         editingFace?.id === f.id
@@ -919,28 +1039,165 @@ export function DetailModal({
                     </button>
                   ))}
                 </div>
-                {editingFace && (
-                  <div className="flex gap-1.5 pt-1">
-                    <input
-                      disabled={savingFace || reid?.state === 'running'}
-                      value={faceNameInput}
-                      onChange={(e) => setFaceNameInput(e.target.value)}
-                      onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && labelSelectedFace()}
-                      placeholder={reid?.state === 'running' ? '일괄 매칭 완료 후 입력 가능…' : '인물 이름 입력...'}
-                      className="min-w-0 flex-1 rounded-lg bg-[#111113] border border-white/[0.12] px-2.5 py-1 text-xs text-white disabled:opacity-50"
-                    />
-                    <button
-                      disabled={savingFace || reid?.state === 'running' || !faceNameInput.trim()}
-                      aria-busy={savingFace}
-                      title={reid?.state === 'running' ? '인물 일괄 매칭이 완료된 후 추가 지정할 수 있습니다.' : undefined}
-                      onClick={labelSelectedFace}
-                      className="shrink-0 px-2.5 py-1 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs inline-flex items-center gap-1"
-                    >
-                      {savingFace || reid?.state === 'running' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                      {reid?.state === 'running' ? '매칭 중' : faceJob && faceJob !== jobs[0] ? '대기 중' : savingFace ? '저장 중…' : '저장'}
-                    </button>
-                  </div>
-                )}
+                {editingFace && (() => {
+                  const trimmedQuery = faceNameInput.trim().toLowerCase()
+                  const linkedPerson = selectedPersonId
+                    ? people.find((p) => p.id === selectedPersonId)
+                    : undefined
+                  const suggestions =
+                    acOpen && !linkedPerson && trimmedQuery.length > 0
+                      ? [
+                          ...people.filter((p) => p.name.toLowerCase().startsWith(trimmedQuery)),
+                          ...people.filter(
+                            (p) =>
+                              !p.name.toLowerCase().startsWith(trimmedQuery) &&
+                              p.name.toLowerCase().includes(trimmedQuery),
+                          ),
+                        ].slice(0, 8)
+                      : []
+                  const selectSuggestion = (person: PersonItem) => {
+                    dispatchFaceEditor({ type: 'select_person', person })
+                  }
+                  return (
+                    <div className="flex gap-1.5 pt-1">
+                      <div className="relative min-w-0 flex-1">
+                        <input
+                          disabled={savingFace || reid?.state === 'running'}
+                          value={faceNameInput}
+                          autoComplete="off"
+                          onFocus={() => {
+                            dispatchFaceEditor({ type: 'set_ac', open: true })
+                          }}
+                          onBlur={() => {
+                            dispatchFaceEditor({ type: 'set_ac', open: false })
+                          }}
+                          onChange={(e) => {
+                            dispatchFaceEditor({ type: 'type', value: e.target.value })
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                            if (suggestions.length > 0) {
+                              if (e.key === 'ArrowDown') {
+                                e.preventDefault()
+                                dispatchFaceEditor({
+                                  type: 'set_highlight',
+                                  idx: (acHighlightIdx + 1) % suggestions.length,
+                                })
+                                return
+                              }
+                              if (e.key === 'ArrowUp') {
+                                e.preventDefault()
+                                dispatchFaceEditor({
+                                  type: 'set_highlight',
+                                  idx: acHighlightIdx <= 0 ? suggestions.length - 1 : acHighlightIdx - 1,
+                                })
+                                return
+                              }
+                              if (e.key === 'Escape') {
+                                e.preventDefault()
+                                e.stopPropagation()
+                                dispatchFaceEditor({ type: 'set_ac', open: false })
+                                return
+                              }
+                              if (e.key === 'Enter' && acHighlightIdx >= 0 && suggestions[acHighlightIdx]) {
+                                e.preventDefault()
+                                selectSuggestion(suggestions[acHighlightIdx])
+                                return
+                              }
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              dispatchFaceEditor({ type: 'reset' })
+                              return
+                            }
+                            if (e.key === 'Enter') labelSelectedFace()
+                          }}
+                          placeholder={reid?.state === 'running' ? '일괄 매칭 완료 후 입력 가능…' : '인물 이름 입력...'}
+                          className={`w-full rounded-lg bg-[#111113] border px-2.5 py-1 text-xs text-white disabled:opacity-50 focus:outline-none ${
+                            linkedPerson
+                              ? 'border-[#30D158]/60 pr-6'
+                              : 'border-white/[0.12] focus:border-[#0A84FF]'
+                          }`}
+                        />
+                        {linkedPerson && !savingFace && reid?.state !== 'running' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              dispatchFaceEditor({ type: 'clear_linked' })
+                            }}
+                            title="연결된 기존 인물 해제"
+                            aria-label="연결된 인물 해제"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[#30D158] hover:text-white"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                        {suggestions.length > 0 && (
+                          <div
+                            role="listbox"
+                            aria-label="인물 자동완성"
+                            className="absolute left-0 right-0 top-full mt-1 z-30 max-h-48 overflow-y-auto rounded-lg border border-white/[0.14] bg-[#16161A] shadow-2xl divide-y divide-white/[0.05]"
+                          >
+                            {suggestions.map((person, idx) => {
+                              const highlighted = idx === acHighlightIdx
+                              return (
+                                <button
+                                  key={person.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={highlighted}
+                                  onMouseDown={(e) => {
+                                    e.preventDefault()
+                                    selectSuggestion(person)
+                                  }}
+                                  className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left text-xs transition ${
+                                    highlighted
+                                      ? 'bg-[#0A84FF]/25 text-white'
+                                      : 'text-[#E5E5EA] hover:bg-white/[0.08]'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-1.5 min-w-0">
+                                    {person.crop_url ? (
+                                      <img
+                                        src={person.crop_url}
+                                        alt=""
+                                        className="w-5 h-5 rounded-full object-cover bg-[#111113] shrink-0"
+                                      />
+                                    ) : (
+                                      <span className="w-5 h-5 rounded-full bg-white/[0.08] flex items-center justify-center shrink-0">
+                                        <Users className="w-3 h-3 text-[#636366]" />
+                                      </span>
+                                    )}
+                                    <span className="font-medium truncate">{person.name}</span>
+                                    {person.is_group && (
+                                      <span className="px-1 rounded bg-[#BF5AF2]/20 text-[#DA8FFF] text-[9px] shrink-0">
+                                        그룹
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="text-[10px] text-[#98989D] tabular-nums shrink-0">
+                                    대표 {person.prototype_count} · {person.photo_count.toLocaleString()}장
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        disabled={savingFace || reid?.state === 'running' || (!selectedPersonId && !faceNameInput.trim())}
+                        aria-busy={savingFace}
+                        title={reid?.state === 'running' ? '인물 일괄 매칭이 완료된 후 추가 지정할 수 있습니다.' : undefined}
+                        onClick={labelSelectedFace}
+                        className="shrink-0 px-2.5 py-1 rounded-lg bg-[#0A84FF] enabled:hover:bg-[#0071E3] disabled:bg-[#56565B] disabled:cursor-not-allowed text-white text-xs inline-flex items-center gap-1"
+                      >
+                        {savingFace || reid?.state === 'running' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                        {reid?.state === 'running' ? '매칭 중' : faceJob && faceJob !== jobs[0] ? '대기 중' : savingFace ? '저장 중…' : '저장'}
+                      </button>
+                    </div>
+                  )
+                })()}
               </div>
             )}
 
