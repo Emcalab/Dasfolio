@@ -316,6 +316,130 @@ def deduplicate_same_name_people(db: Database) -> int:
     return merged_count
 
 
+def detect_group_mode_candidates(
+    conn: Any,
+    person_ids: list[int] | None = None,
+) -> dict[int, str]:
+    """Detect non-group people whose confirmed faces/prototypes strongly indicate multiple distinct people.
+
+    Returns {person_id: reason} where reason is:
+    - "same_photo_multi_face": 2+ user-confirmed faces in the same visible photo assigned to the same person_id
+    - "divergent_prototypes": 3+ prototypes whose pairwise cosine similarities show distinct individuals
+    """
+    chunk_size = 500
+    if person_ids is not None:
+        clean_ids = sorted({int(pid) for pid in person_ids if pid is not None})
+        if not clean_ids:
+            return {}
+        candidate_pids: list[int] = []
+        for i in range(0, len(clean_ids), chunk_size):
+            batch = clean_ids[i : i + chunk_size]
+            ph = ",".join("?" for _ in batch)
+            candidate_pids.extend(
+                int(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM people WHERE id IN ({ph}) AND hidden = 0 AND COALESCE(is_group, 0) = 0",
+                    batch,
+                ).fetchall()
+            )
+    else:
+        candidate_pids = [
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM people WHERE hidden = 0 AND COALESCE(is_group, 0) = 0"
+            ).fetchall()
+        ]
+
+    if not candidate_pids:
+        return {}
+
+    reasons: dict[int, str] = {}
+
+    # Signal 1: 2+ user_confirmed faces in the exact same visible photo labeled with the same person_id
+    for i in range(0, len(candidate_pids), chunk_size):
+        batch = candidate_pids[i : i + chunk_size]
+        ph = ",".join("?" for _ in batch)
+        for r in conn.execute(
+            f"""
+            SELECT DISTINCT f.person_id
+            FROM face_detections f
+            JOIN media_items m ON m.id = f.media_id
+            WHERE f.person_id IN ({ph})
+              AND f.match_state = 'user_confirmed'
+              AND m.is_missing = 0
+              AND m.hidden = 0
+            GROUP BY f.person_id, f.media_id
+            HAVING COUNT(*) >= 2
+            """,
+            batch,
+        ).fetchall():
+            reasons[int(r["person_id"])] = "same_photo_multi_face"
+
+    remaining = [pid for pid in candidate_pids if pid not in reasons]
+    if not remaining:
+        return reasons
+
+    # Signal 2: 3+ valid prototypes on visible media with strong pairwise embedding divergence
+    vecs_by_pid_dim: dict[int, dict[int, list[np.ndarray]]] = {}
+    for i in range(0, len(remaining), chunk_size):
+        batch = remaining[i : i + chunk_size]
+        rem_ph = ",".join("?" for _ in batch)
+        for r in conn.execute(
+            f"""
+            SELECT fp.person_id, f.embedding_blob
+            FROM face_prototypes fp
+            JOIN face_detections f ON f.id = fp.face_id
+            JOIN media_items m ON m.id = f.media_id
+            WHERE fp.person_id IN ({rem_ph})
+              AND f.embedding_blob IS NOT NULL
+              AND m.is_missing = 0
+              AND m.hidden = 0
+            """,
+            batch,
+        ).fetchall():
+            blob = r["embedding_blob"]
+            if not blob or len(blob) % 4 != 0:
+                continue
+            try:
+                vec = blob_to_embedding(blob)
+            except Exception:
+                continue
+            if vec.ndim != 1 or vec.size == 0 or not bool(np.all(np.isfinite(vec))):
+                continue
+            norm = float(np.linalg.norm(vec))
+            if not (np.isfinite(norm) and norm > 1e-8):
+                continue
+            pid = int(r["person_id"])
+            vecs_by_pid_dim.setdefault(pid, {}).setdefault(int(vec.size), []).append(vec / norm)
+
+    for pid, dim_groups in vecs_by_pid_dim.items():
+        # Pick the dominant (largest) embedding dimension group so a stray wrong-dim blob cannot suppress valid prototypes.
+        vecs = max(dim_groups.values(), key=len)
+        if len(vecs) < 3:
+            continue
+        mat = np.stack(vecs, axis=0)
+        pair = mat @ mat.T
+        off = pair[np.triu_indices(len(vecs), k=1)]
+        if len(off) == 0:
+            continue
+        pair_med = float(np.median(off))
+        pair_p25 = float(np.percentile(off, 25))
+        if not (pair_med < 0.10 and pair_p25 < 0.05):
+            continue
+        centroid = np.mean(mat, axis=0)
+        cnorm = float(np.linalg.norm(centroid))
+        if not np.isfinite(cnorm):
+            continue
+        if cnorm <= 1e-8:
+            reasons[pid] = "divergent_prototypes"
+            continue
+        to_centroid = mat @ (centroid / cnorm)
+        if float(np.median(to_centroid)) < 0.65:
+            reasons[pid] = "divergent_prototypes"
+
+    return reasons
+
+
 def _quality_rank(row: dict[str, Any]) -> float:
     det = float(row.get("det_score") or 0.0)
     blur = min(1.0, float(row.get("blur_score") or 0.0) / 120.0)

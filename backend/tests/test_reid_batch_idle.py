@@ -354,3 +354,225 @@ def test_reid_multi_chunk_atomic_media_commits(tmp_path):
         ).fetchone()[0]
     assert tag_count == 120
 
+
+def test_detect_group_mode_candidates_and_people_rows(tmp_path):
+    """Auto group-mode detection flags same-photo multi-face and divergent-prototype non-groups without false positives."""
+    from dasfolio.ai_face import detect_group_mode_candidates
+    from dasfolio.face_directory import people_rows
+
+    db = _make_db(tmp_path)
+    now = utcnow_iso()
+
+    def unit_vec(idx: int, mix_idx: int | None = None, mix_w: float = 0.0) -> bytes:
+        v = np.zeros(512, dtype=np.float32)
+        v[idx] = 1.0
+        if mix_idx is not None:
+            v[mix_idx] = mix_w
+        v /= np.linalg.norm(v)
+        return embedding_to_blob(v)
+
+    with db.write() as conn:
+        # 1) Same-photo multi-face (2 faces in media 1 under same non-group person)
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('팀회식', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_same = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        for bx in (0.1, 0.5):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (1, ?, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (bx, p_same, unit_vec(10 if bx < 0.3 else 11), now),
+            )
+
+        # 2) Divergent prototypes (3 orthogonal people across media 1..3, is_group=0)
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('동아리', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_div = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        for i, mid in enumerate((1, 2, 3)):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.2, 0.2, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (mid, p_div, unit_vec(20 + i), now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_div, fid, now),
+            )
+
+        # 3) Real single person (3 cohesive prototypes, pairwise cosine > 0.6)
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('김철수', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_single = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        for i, mid in enumerate((1, 2, 3)):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.3, 0.3, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (mid, p_single, unit_vec(50, mix_idx=51 + i, mix_w=0.3), now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_single, fid, now),
+            )
+
+        # 4) Already enabled group (is_group=1) with orthogonal prototypes -> must NOT be suggested
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('완료그룹', 1, 0, ?, ?)",
+            (now, now),
+        )
+        p_done = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        for i, mid in enumerate((1, 2, 3)):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.4, 0.4, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (mid, p_done, unit_vec(80 + i), now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_done, fid, now),
+            )
+
+    with db.read() as conn:
+        found = detect_group_mode_candidates(conn)
+        assert found == {
+            p_same: "same_photo_multi_face",
+            p_div: "divergent_prototypes",
+        }
+        desktop_people = {r["id"]: r for r in people_rows(conn, mobile=False)}
+        assert desktop_people[p_same]["suggest_group_mode"] is True
+        assert desktop_people[p_same]["suggest_group_reason"] == "same_photo_multi_face"
+        assert desktop_people[p_div]["suggest_group_mode"] is True
+        assert desktop_people[p_div]["suggest_group_reason"] == "divergent_prototypes"
+        assert desktop_people[p_single]["suggest_group_mode"] is False
+        assert desktop_people[p_done]["suggest_group_mode"] is False
+
+        mobile_people = people_rows(conn, mobile=True)
+        assert all("suggest_group_mode" not in r for r in mobile_people)
+
+
+def test_detect_group_mode_edge_cases_chunking_hidden_media_and_invalid_embeddings(tmp_path):
+    """Codex review regressions: >1000 IDs chunking, hidden media excluded, corrupt/Inf/mixed-dim blobs ignored."""
+    from dasfolio.ai_face import detect_group_mode_candidates
+
+    db = _make_db(tmp_path)
+    now = utcnow_iso()
+
+    with db.write() as conn:
+        sid = conn.execute("SELECT id FROM storages").fetchone()["id"]
+        # Hidden photo should NOT trigger same_photo_multi_face
+        conn.execute(
+            """
+            INSERT INTO media_items (storage_id, rel_path, dir_path, filename, stem, ext, media_type,
+                                     file_size, mtime_ns, is_missing, index_stage, hidden, created_at, updated_at)
+            VALUES (?, 'hidden.jpg', '', 'hidden.jpg', 'hidden', '.jpg', 'photo', 1000, 1, 0, 'geocoded', 1, ?, ?)
+            """,
+            (sid, now, now),
+        )
+        hidden_mid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('숨김사진인물', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_hidden = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        for bx in (0.1, 0.5):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, ?, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                (hidden_mid, bx, p_hidden, embedding_to_blob(np.ones(512, dtype=np.float32)), now),
+            )
+
+        # Corrupt / Inf / NaN / mismatched-dim embeddings must be safely skipped
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('손상임베딩', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_bad = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        bad_blobs = [
+            b"\x01\x02\x03",  # non-multiple of 4
+            np.full(512, np.inf, dtype=np.float32).tobytes(),
+            np.full(512, np.nan, dtype=np.float32).tobytes(),
+            np.zeros(512, dtype=np.float32).tobytes(),
+            np.ones(128, dtype=np.float32).tobytes(),  # wrong dim
+        ]
+        for idx, blob in enumerate(bad_blobs):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                ((idx % 5) + 1, p_bad, blob, now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_bad, fid, now),
+            )
+
+    with db.read() as conn:
+        oversized_ids = [p_hidden, p_bad] + list(range(10000, 11200))
+        assert detect_group_mode_candidates(conn, oversized_ids) == {}
+
+    # Mixed-dim ordering: a 128-dim blob arriving FIRST must not suppress 3 valid orthogonal 512-dim prototypes
+    with db.write() as conn:
+        conn.execute(
+            "INSERT INTO people (name, is_group, hidden, created_at, updated_at) VALUES ('혼합차원그룹', 0, 0, ?, ?)",
+            (now, now),
+        )
+        p_mix = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        mixed_blobs = [np.ones(128, dtype=np.float32).tobytes()]
+        for axis in (1, 2, 3):
+            v = np.zeros(512, dtype=np.float32)
+            v[axis] = 1.0
+            mixed_blobs.append(embedding_to_blob(v))
+        for idx, blob in enumerate(mixed_blobs):
+            conn.execute(
+                """
+                INSERT INTO face_detections (media_id, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                                             person_id, match_state, match_score, margin_score, embedding_blob, created_at)
+                VALUES (?, 0.1, 0.1, 0.2, 0.2, 0.99, 1, ?, 'user_confirmed', 1.0, 1.0, ?, ?)
+                """,
+                ((idx % 5) + 1, p_mix, blob, now),
+            )
+            fid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, created_at) VALUES (?, ?, 1, 'user', ?)",
+                (p_mix, fid, now),
+            )
+
+        # Simulate a legacy clean cached face_directory snapshot missing suggest_group_mode
+        import json as _json
+        legacy_snapshot = _json.dumps([{"id": p_mix, "name": "혼합차원그룹", "is_group": 0, "cover_face_id": None, "photo_count": 4, "review_count": 0, "prototype_count": 4}])
+        conn.execute("INSERT OR REPLACE INTO face_directory (mobile, people, proposals) VALUES (0, ?, '[]')", (legacy_snapshot,))
+        conn.execute("UPDATE face_directory_state SET dirty = 0 WHERE id = 1")
+
+    with db.read() as conn:
+        assert detect_group_mode_candidates(conn, [p_mix]) == {p_mix: "divergent_prototypes"}
+    backfilled = db.face_directory.people(mobile=False)
+    assert len(backfilled) == 1 and backfilled[0]["suggest_group_mode"] is True
+    assert backfilled[0]["suggest_group_reason"] == "divergent_prototypes"
+
+
+

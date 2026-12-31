@@ -387,3 +387,179 @@ it('allows continuing labeling while Re-ID is queued with flush button, and lock
   expect(screen.getByText(/완료될 때까지 추가 얼굴 지정이 잠시 잠깁니다/)).toBeInTheDocument()
   vi.restoreAllMocks()
 })
+
+it('shows auto group-mode suggestion banner, converts suggested people in bulk, and reacts to labelFace suggestion', async () => {
+  window.sessionStorage.clear()
+  const listPeopleSpy = vi
+    .spyOn(api, 'listPeople')
+    .mockResolvedValueOnce({
+      people: [
+        {
+          id: 52,
+          name: 'WIPRO',
+          is_group: false,
+          suggest_group_mode: true,
+          suggest_group_reason: 'divergent_prototypes',
+          cover_face_id: 1,
+          crop_url: '/c1',
+          photo_count: 1400,
+          review_count: 100,
+          prototype_count: 63,
+        },
+        {
+          id: 46,
+          name: 'CPILS',
+          is_group: false,
+          suggest_group_mode: true,
+          suggest_group_reason: 'same_photo_multi_face',
+          cover_face_id: 2,
+          crop_url: '/c2',
+          photo_count: 1200,
+          review_count: 80,
+          prototype_count: 47,
+        },
+        {
+          id: 10,
+          name: '김민수',
+          is_group: false,
+          suggest_group_mode: false,
+          cover_face_id: 3,
+          crop_url: '/c3',
+          photo_count: 50,
+          review_count: 0,
+          prototype_count: 3,
+        },
+      ],
+    })
+    .mockResolvedValueOnce({
+      people: [
+        { id: 52, name: 'WIPRO', is_group: true, suggest_group_mode: false, cover_face_id: 1, crop_url: '/c1', photo_count: 1400, review_count: 100, prototype_count: 63 },
+        { id: 46, name: 'CPILS', is_group: true, suggest_group_mode: false, cover_face_id: 2, crop_url: '/c2', photo_count: 1200, review_count: 80, prototype_count: 47 },
+        { id: 10, name: '김민수', is_group: false, suggest_group_mode: false, cover_face_id: 3, crop_url: '/c3', photo_count: 50, review_count: 0, prototype_count: 3 },
+      ],
+    })
+    .mockResolvedValue({
+      people: [
+        { id: 52, name: 'WIPRO', is_group: true, suggest_group_mode: false, cover_face_id: 1, crop_url: '/c1', photo_count: 1400, review_count: 100, prototype_count: 63 },
+        { id: 46, name: 'CPILS', is_group: true, suggest_group_mode: false, cover_face_id: 2, crop_url: '/c2', photo_count: 1200, review_count: 80, prototype_count: 47 },
+        { id: 10, name: '김민수', is_group: false, suggest_group_mode: true, suggest_group_reason: 'divergent_prototypes', cover_face_id: 3, crop_url: '/c3', photo_count: 50, review_count: 0, prototype_count: 4 },
+      ],
+    })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({
+    total: 1,
+    proposals: [
+      { cluster_id: 'c1', representative_face_id: 301, representative_media_id: 1, crop_url: '/c301', count: 5, face_ids: [301], quality_score: 0.9, samples: [] },
+    ],
+  })
+  const updatePersonSpy = vi.spyOn(api, 'updatePerson').mockResolvedValue({ ok: true })
+  const labelSpy = vi.spyOn(api, 'labelFace').mockResolvedValue({
+    ok: true,
+    person_id: 10,
+    person_name: '김민수',
+    reid: null,
+    suggest_group_mode: true,
+    suggest_group_reason: 'divergent_prototypes',
+  })
+  const notify = vi.fn()
+
+  render(
+    <PeopleAIView
+      aiStatus={{ state: 'idle' } as AIWorkerStatus}
+      aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+      storages={[]}
+      onRefreshAI={vi.fn()}
+      onOpenInstallProgress={vi.fn()}
+      onJumpToPerson={vi.fn()}
+      onOpenPhoto={vi.fn()}
+      onNotify={notify}
+    />,
+  )
+
+  const banner = await screen.findByRole('region', { name: '그룹 모드 전환 추천' })
+  expect(banner).toHaveTextContent('서로 다른 여러 명의 얼굴이 함께 등록된 항목 2건 감지')
+  expect(banner).toHaveTextContent('WIPRO')
+  expect(banner).toHaveTextContent('CPILS')
+
+  // Bulk convert both suggested groups with 1 click
+  fireEvent.click(screen.getByRole('button', { name: /모두 그룹 모드로 전환 \(2건\)/ }))
+  await waitFor(() => expect(updatePersonSpy).toHaveBeenCalledTimes(2))
+  expect(updatePersonSpy).toHaveBeenNthCalledWith(1, 52, { is_group: true })
+  expect(updatePersonSpy).toHaveBeenNthCalledWith(2, 46, { is_group: true })
+  await waitFor(() =>
+    expect(screen.queryByRole('region', { name: '그룹 모드 전환 추천' })).not.toBeInTheDocument(),
+  )
+
+  // Labeling a face that triggers suggest_group_mode surfaces the toast and banner immediately
+  fireEvent.click(screen.getByRole('button', { name: /대표 얼굴 제안/ }))
+  const input = await screen.findByPlaceholderText('인물 이름 입력')
+  fireEvent.change(input, { target: { value: '김민수' } })
+  fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
+
+  await waitFor(() => expect(labelSpy).toHaveBeenCalledTimes(1))
+  expect(notify).toHaveBeenCalledWith(expect.stringContaining('서로 다른 여러 명의 얼굴이 감지되었습니다'))
+  expect(await screen.findByRole('region', { name: '그룹 모드 전환 추천' })).toHaveTextContent('김민수')
+  expect(listPeopleSpy).toHaveBeenCalled()
+  vi.restoreAllMocks()
+})
+
+it('handles bulk group-mode partial failure with refresh and re-surfaces dismissed suggestion on fresh label', async () => {
+  window.sessionStorage.clear()
+  const listPeopleSpy = vi.spyOn(api, 'listPeople').mockResolvedValue({
+    people: [
+      { id: 52, name: 'WIPRO', is_group: false, suggest_group_mode: true, cover_face_id: 1, crop_url: '/c1', photo_count: 100, review_count: 0, prototype_count: 5 },
+      { id: 46, name: 'CPILS', is_group: false, suggest_group_mode: true, cover_face_id: 2, crop_url: '/c2', photo_count: 80, review_count: 0, prototype_count: 4 },
+    ],
+  })
+  vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'getFaceProposals').mockResolvedValue({
+    total: 1,
+    proposals: [
+      { cluster_id: 'c2', representative_face_id: 302, representative_media_id: 2, crop_url: '/c302', count: 3, face_ids: [302], quality_score: 0.9, samples: [] },
+    ],
+  })
+  vi.spyOn(api, 'updatePerson')
+    .mockResolvedValueOnce({ ok: true })
+    .mockRejectedValueOnce(new Error('network blip'))
+  vi.spyOn(api, 'labelFace').mockResolvedValue({
+    ok: true,
+    person_id: 46,
+    person_name: 'CPILS',
+    reid: null,
+    suggest_group_mode: true,
+    suggest_group_reason: 'divergent_prototypes',
+  })
+  const notify = vi.fn()
+
+  render(
+    <PeopleAIView
+      aiStatus={{ state: 'idle' } as AIWorkerStatus}
+      aiReadiness={{ all_ready: true, face: { ready: true } } as AIReadiness}
+      storages={[]}
+      onRefreshAI={vi.fn()}
+      onOpenInstallProgress={vi.fn()}
+      onJumpToPerson={vi.fn()}
+      onOpenPhoto={vi.fn()}
+      onNotify={notify}
+    />,
+  )
+
+  expect(await screen.findByRole('region', { name: '그룹 모드 전환 추천' })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /모두 그룹 모드로 전환 \(2건\)/ }))
+  await waitFor(() =>
+    expect(notify).toHaveBeenCalledWith('1개 그룹 모드 전환 완료, 1개 실패했습니다.'),
+  )
+  // Refresh still ran despite partial failure
+  expect(listPeopleSpy.mock.calls.length).toBeGreaterThanOrEqual(2)
+
+  // Dismiss banner, then relabel CPILS with fresh suggest_group_mode -> banner re-appears
+  fireEvent.click(screen.getByLabelText('그룹 모드 추천 닫기'))
+  expect(screen.queryByRole('region', { name: '그룹 모드 전환 추천' })).not.toBeInTheDocument()
+
+  fireEvent.click(screen.getByRole('button', { name: /대표 얼굴 제안/ }))
+  const input = await screen.findByPlaceholderText('인물 이름 입력')
+  fireEvent.change(input, { target: { value: 'CPILS' } })
+  fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
+  expect(await screen.findByRole('region', { name: '그룹 모드 전환 추천' })).toHaveTextContent('CPILS')
+  vi.restoreAllMocks()
+})
