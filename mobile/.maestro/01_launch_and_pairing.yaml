@@ -7,7 +7,15 @@ tags:
 ---
 - launchApp:
     clearState: true
-- assertVisible: "Dasfolio"
+- extendedWaitUntil:
+    visible: "Dasfolio.*|앱 접근권한 안내"
+    timeout: 20000
+- tapOn:
+    text: "확인"
+    optional: true
+- extendedWaitUntil:
+    visible: "Dasfolio.*"
+    timeout: 15000
 - takeScreenshot: "01_launch_pairing"
 - scrollUntilVisible:
     element:
@@ -16,7 +24,12 @@ tags:
     timeout: 8000
 - tapOn: "서버 없이 데모 모드로 체험하기"
 - assertVisible:
-    text: "사진.*"
+    text: "2026 여행 하이라이트"
+- takeScreenshot: "01_demo_library_tab"
+- tapOn: "사진(, tab.*)?$"
+- extendedWaitUntil:
+    visible: "DNG"
+    timeout: 10000
 - takeScreenshot: "01_demo_photos_tab"
 - tapOn: "DNG"
 - assertVisible: "IMG_1001.DNG"
@@ -25,9 +38,6 @@ tags:
     start: 50%, 35%
     end: 50%, 85%
     duration: 280
-- tapOn: "보관함.*"
-- assertVisible: "2026 여행 하이라이트"
-- takeScreenshot: "01_demo_library_tab"
 - tapOn: "인물.*"
 - takeScreenshot: "01_demo_people_tab"
 - tapOn: "개요.*"
@@ -36,10 +46,11 @@ tags:
     element:
       text: "기기 연결 해제 / 로그아웃"
     direction: DOWN
-    timeout: 8000
+    speed: 65
+    timeout: 20000
 - tapOn: "기기 연결 해제 / 로그아웃"
 - tapOn:
     text: "로그아웃"
     optional: true
-- assertVisible: "Dasfolio"
+- assertVisible: "서버 없이 데모 모드로 체험하기"
 - takeScreenshot: "01_after_signout"

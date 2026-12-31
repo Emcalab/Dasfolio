@@ -6,19 +6,23 @@ tags:
   - android
 ---
 - launchApp:
-    clearState: false
-- runFlow:
-    when:
-      visible: "Dasfolio"
-    commands:
-      - scrollUntilVisible:
-          element:
-            text: "서버 없이 데모 모드로 체험하기"
-          direction: DOWN
-          timeout: 8000
-      - tapOn: "서버 없이 데모 모드로 체험하기"
-- assertVisible:
-    text: "사진.*"
+    clearState: true
+- tapOn:
+    text: "확인"
+    optional: true
+- scrollUntilVisible:
+    element:
+      text: "서버 없이 데모 모드로 체험하기"
+    direction: DOWN
+    timeout: 8000
+- tapOn: "서버 없이 데모 모드로 체험하기"
+- extendedWaitUntil:
+    visible: "2026 여행 하이라이트"
+    timeout: 10000
+- tapOn: "사진(, tab.*)?$"
+- extendedWaitUntil:
+    visible: "DNG"
+    timeout: 10000
 - takeScreenshot: "02_photos_tab"
 # Verify Photo / RAW / Video filter pills respond without crash
 - tapOn:
