@@ -68,7 +68,7 @@ const HISTORY_BADGE_MAP: Record<string, { label: string; cls: string }> = {
   proposal_ignore: { label: '제안 무시', cls: 'bg-white/[0.08] text-[#AEAEB2] border-white/[0.12]' },
   rename: { label: '이름 변경', cls: 'bg-[#BF5AF2]/15 text-[#DA8FFF] border-[#BF5AF2]/30' },
   group_toggle: { label: '그룹 전환', cls: 'bg-[#64D2FF]/15 text-[#64D2FF] border-[#64D2FF]/30' },
-  confirm_prototype_outlier: { label: '본인 확정', cls: 'bg-[#30D158]/15 text-[#30D158] border-[#30D158]/30' },
+  confirm_prototype_outlier: { label: '동일인 확정', cls: 'bg-[#30D158]/15 text-[#30D158] border-[#30D158]/30' },
 }
 
 function formatHistoryTime(iso: string): string {

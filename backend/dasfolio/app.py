@@ -4650,7 +4650,7 @@ def create_app(
                     action_type="confirm_prototype_outlier",
                     person_id=person_id,
                     person_name=str(row["person_name"] or ""),
-                    summary=f"'{row['person_name']}' 대표 얼굴 본인 확정 (특징 반영)",
+                    summary=f"'{row['person_name']}' 대표 얼굴 동일인 확정 (특징 반영)",
                     before={
                         "person_id": person_id,
                         "face_id": face_id,

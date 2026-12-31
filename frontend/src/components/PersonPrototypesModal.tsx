@@ -115,12 +115,12 @@ export function PersonPrototypesModal({
     try {
       await api.confirmPersonPrototypeOutlier(data.person.id, item.face_id)
       onNotify(
-        `'${item.filename}'을(를) '${data.person.name}' 본인 특징으로 확정했습니다. (일괄 매칭 시 이 각도·시기도 함께 분류됩니다)`,
+        `'${item.filename}'을(를) '${data.person.name}' 인물로 확정했습니다. (일괄 매칭 시 이 각도·시기도 함께 분류됩니다)`,
       )
       await load({ silentOnError: true })
       onChanged()
     } catch (e) {
-      onNotify(e instanceof Error ? e.message : '본인 확정 실패')
+      onNotify(e instanceof Error ? e.message : '확정 처리 실패')
     } finally {
       mutatingRef.current = false
       if (mountedRef.current) setBusyFaceId(null)
@@ -146,12 +146,12 @@ export function PersonPrototypesModal({
         }
       }
       if (failed > 0 && ok > 0) {
-        onNotify(`${ok}건 본인 확정 완료, ${failed}건 실패했습니다.`)
+        onNotify(`${ok}건 확정 완료, ${failed}건 실패했습니다.`)
       } else if (failed > 0) {
-        onNotify(`본인 확정에 실패했습니다. (${failed}건)`)
+        onNotify(`확정 처리에 실패했습니다. (${failed}건)`)
       } else if (ok > 0) {
         onNotify(
-          `의심 ${ok}건을 모두 '${data.person.name}' 본인 특징으로 확정했습니다. (일괄 매칭 시 적극 반영됩니다)`,
+          `의심 ${ok}건을 모두 '${data.person.name}' 인물로 확정했습니다. (일괄 매칭 시 적극 반영됩니다)`,
         )
       }
       if (mountedRef.current) {
@@ -240,7 +240,7 @@ export function PersonPrototypesModal({
               )}
             </div>
             <p className="text-[11px] text-[#98989D]">
-              평균 유사도가 낮은 얼굴부터 맨 위에 표시됩니다. 본인이 맞다면 <strong className="text-[#30D158]">본인 맞음</strong>을 눌러 이 특징도 적극 학습시키고, 잘못 지정된 얼굴은 다른 인물로 옮기거나 해제하세요.
+              평균 유사도가 낮은 얼굴부터 맨 위에 표시됩니다. 같은 인물이 맞다면 <strong className="text-[#30D158]">이 인물 맞음</strong>을 눌러 이 특징도 적극 학습시키고, 잘못 지정된 얼굴은 다른 인물로 옮기거나 해제하세요.
             </p>
           </div>
           <button
@@ -284,7 +284,7 @@ export function PersonPrototypesModal({
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#30D158]/20 border border-[#30D158]/40 hover:bg-[#30D158]/30 disabled:opacity-45 text-[#30D158] text-[11px] font-medium transition"
                 >
                   {bulkConfirming ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
-                  의심 {data.outlier_count}건 모두 본인 맞음
+                  의심 {data.outlier_count}건 모두 맞음
                 </button>
               )}
               {reidRunning && (
@@ -360,7 +360,7 @@ export function PersonPrototypesModal({
                         )}
                         {item.outlier_dismissed && (
                           <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#30D158]/20 text-[10px] font-medium text-[#30D158]">
-                            <Check className="w-2.5 h-2.5" /> 본인 확정 (특징 반영)
+                            <Check className="w-2.5 h-2.5" /> 확인됨 (특징 반영)
                           </span>
                         )}
                       </div>
@@ -411,11 +411,11 @@ export function PersonPrototypesModal({
                         type="button"
                         disabled={disabled}
                         onClick={() => void handleConfirmSelf(item)}
-                        title="이 얼굴이 본인 맞음을 확정합니다. 의심 표시가 사라지고 이 각도·시기의 특징도 인물 분류에 적극 반영됩니다."
+                        title="이 얼굴이 같은 인물이 맞음을 확정합니다. 의심 표시가 사라지고 이 각도·시기의 특징도 인물 분류에 적극 반영됩니다."
                         className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#30D158]/20 border border-[#30D158]/40 hover:bg-[#30D158]/30 disabled:opacity-45 text-[11px] font-medium text-[#30D158] transition"
                       >
                         {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
-                        본인 맞음
+                        이 인물 맞음
                       </button>
                     )}
                     {otherPeople.length > 0 && (
