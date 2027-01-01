@@ -3,21 +3,33 @@ import json
 
 from fastapi import HTTPException
 
-from .ai_face import find_existing_person_id, normalize_person_name
+from .ai_face import (
+    cross_species_name_conflict_detail,
+    find_existing_person_any_species,
+    normalize_person_name,
+)
 from .db import utcnow_iso
 
 
 def rename_person(db, conn, person_id, name, expected_name=None):
-    row = conn.execute("SELECT name FROM people WHERE id=? AND hidden=0", (person_id,)).fetchone()
+    row = conn.execute(
+        "SELECT name, COALESCE(entity_type, 'person') AS entity_type FROM people WHERE id=? AND hidden=0",
+        (person_id,),
+    ).fetchone()
     if not row:
         raise HTTPException(404, "등록된 인물을 찾을 수 없습니다.")
     old = row["name"]
+    cur_entity_type = str(row["entity_type"] or "person")
     if expected_name is not None and expected_name != old:
         raise HTTPException(409, "이름이 이미 변경되었습니다. 목록을 새로고침해 주세요.")
     name = normalize_person_name(name)
     if not name or len(name) > 100:
         raise HTTPException(422, "이름은 1~100자로 입력해 주세요.")
-    if find_existing_person_id(conn, name) not in (None, person_id):
+    existing = find_existing_person_any_species(conn, name)
+    if existing is not None and existing[0] != person_id:
+        _ex_pid, ex_name, ex_et = existing
+        if ex_et != cur_entity_type:
+            raise HTTPException(409, cross_species_name_conflict_detail(ex_name, ex_et))
         raise HTTPException(409, "이미 등록된 이름입니다. 다른 이름을 입력해 주세요.")
     if old == name:
         return

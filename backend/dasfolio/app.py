@@ -31,6 +31,7 @@ from . import __version__
 from .ai_face import (
     build_representative_face_proposals,
     deduplicate_same_name_people,
+    cross_species_name_conflict_detail,
     find_existing_person_any_species,
     find_existing_person_id,
     get_face_engine,
@@ -4766,7 +4767,7 @@ def create_app(
                     if ex_etype != face_entity_type:
                         raise HTTPException(
                             status_code=409,
-                            detail=f"'{ex_name}' 이름은 이미 다른 종류({ex_etype})로 등록되어 있습니다. 다른 이름을 입력해 주세요.",
+                            detail=cross_species_name_conflict_detail(ex_name, ex_etype),
                         )
                     pid = ex_pid
                     person_name = ex_name

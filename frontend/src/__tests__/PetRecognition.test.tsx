@@ -515,4 +515,187 @@ describe('Pet Recognition & Individual Re-ID UI', () => {
       expect(screen.queryByText('human.jpg')).toBeNull()
     })
   })
+
+  it('shows inline cross-species duplicate warning and backend 409 error inside proposal card', async () => {
+    vi.spyOn(api, 'listPeople').mockResolvedValue({
+      people: [
+        { id: 8, name: '용이', entity_type: 'person', cover_face_id: 10, crop_url: null, photo_count: 117, review_count: 0, prototype_count: 1 },
+      ],
+    })
+    vi.spyOn(api, 'getFaceProposals').mockResolvedValue({
+      total: 1,
+      proposals: [
+        {
+          cluster_id: 'c_230221',
+          entity_type: 'cat',
+          representative_face_id: 230221,
+          representative_media_id: 500,
+          crop_url: '/api/ai/faces/230221/crop',
+          count: 168,
+          face_ids: [230221],
+          media_ids: [500],
+          quality_score: 0.94,
+          samples: [{ face_id: 230221, media_id: 500, crop_url: '/api/ai/faces/230221/crop', det_score: 0.94 }],
+        },
+      ],
+    })
+    vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+    const conflictMsg =
+      "'용이' 이름은 이미 사람으로 등록되어 있습니다. 다른 이름을 입력하거나, 등록된 인물 탭에서 기존 '용이' 항목의 이름을 변경·삭제한 뒤 다시 지정해 주세요."
+    vi.spyOn(api, 'labelFace').mockRejectedValue(new Error(conflictMsg))
+
+    render(
+      <PeopleAIView
+        aiStatus={baseAIStatus}
+        aiReadiness={baseReadiness}
+        petEnabled={true}
+        storages={[]}
+        onRefreshAI={vi.fn()}
+        onOpenInstallProgress={vi.fn()}
+        onJumpToPerson={vi.fn()}
+        onOpenPhoto={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /대표 얼굴 제안/ }))
+    const input = await screen.findByPlaceholderText('고양이 이름 입력')
+    fireEvent.change(input, { target: { value: '용이' } })
+
+    // Proactive inline cross-species warning appears immediately (including macOS NFD Korean input)
+    fireEvent.change(input, { target: { value: '용이'.normalize('NFD') } })
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('사람')
+    expect(alert.textContent).toContain('117장')
+    expect(input.getAttribute('aria-invalid')).toBe('true')
+    expect(input.getAttribute('aria-describedby')).toBe(alert.id)
+    expect(screen.getByRole('button', { name: /등록된 목록으로 이동/ })).toBeTruthy()
+
+    // Submitting still surfaces the backend 409 inline error inside the card
+    fireEvent.click(screen.getByRole('button', { name: /지정 & Re-ID/ }))
+    await waitFor(() => {
+      const errAlert = screen.getByRole('alert')
+      expect(errAlert.textContent).toContain('이미 사람으로 등록되어 있습니다')
+      expect(input.getAttribute('aria-describedby')).toBe(errAlert.id)
+    })
+
+    // Editing the input clears the inline error immediately; repeated internal spaces do not false-conflict
+    fireEvent.change(input, { target: { value: '용  이' } })
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
+  })
+
+  it('shows inline cross-species warning and backend 409 error in DetailModal pet face editor', async () => {
+    const { DetailModal } = await import('../components/DetailModal')
+    vi.spyOn(api, 'getMediaDetail').mockResolvedValue({
+      id: 78,
+      storage_id: 1,
+      storage_name: 'DAS',
+      storage_status: 'online',
+      is_online: true,
+      rel_path: 'cat.jpg',
+      dir_path: '',
+      filename: 'cat.jpg',
+      stem: 'cat',
+      ext: '.jpg',
+      media_type: 'photo',
+      pair_group_id: null,
+      file_size: 2048,
+      captured_at: '2026-05-01T10:00:00Z',
+      date_source: 'exif',
+      capture_year: 2026,
+      capture_month: 5,
+      capture_day: 1,
+      width: 1200,
+      height: 800,
+      duration_sec: null,
+      video_codec: null,
+      camera_make: null,
+      camera_model: null,
+      lens_model: null,
+      focal_length: null,
+      aperture: null,
+      shutter_speed: null,
+      iso: null,
+      gps_lat: null,
+      gps_lon: null,
+      gps_source: null,
+      gps_confidence: null,
+      place_country: null,
+      place_admin1: null,
+      place_admin2: null,
+      place_display: null,
+      favorite: 0,
+      rating: 0,
+      pick_flag: 'none',
+      hidden: 0,
+      thumb_url: '/api/media/78/thumb',
+      preview_url: '/api/media/78/preview',
+      original_url: '/api/media/78/original',
+      tags: [],
+      albums: [],
+      faces: [
+        {
+          id: 502,
+          entity_type: 'cat',
+          bbox_x: 0.2,
+          bbox_y: 0.2,
+          bbox_w: 0.3,
+          bbox_h: 0.3,
+          crop_source: 'pet_head',
+          has_landmarks: 1,
+          det_score: 0.96,
+          blur_score: 42,
+          pose_yaw: null,
+          quality_pass: 1,
+          person_id: null,
+          person_name: null,
+          match_state: 'unassigned',
+          match_score: null,
+          margin_score: null,
+          crop_url: '/api/ai/faces/502/crop',
+        },
+      ],
+    })
+    vi.spyOn(api, 'listPeople').mockResolvedValue({
+      people: [
+        { id: 8, name: '용이', entity_type: 'person', cover_face_id: 10, crop_url: null, photo_count: 117, review_count: 0, prototype_count: 1 },
+      ],
+    })
+    vi.spyOn(api, 'listAlbums').mockResolvedValue({ albums: [] })
+    vi.spyOn(api, 'labelFace').mockRejectedValue(
+      new Error("'용이' 이름은 이미 사람으로 등록되어 있습니다."),
+    )
+
+    render(
+      <DetailModal
+        mediaId={78}
+        onClose={vi.fn()}
+        onNavigate={vi.fn()}
+        onSelectId={vi.fn()}
+        onUpdated={vi.fn()}
+        onNotify={vi.fn()}
+        isLocalClient={true}
+      />,
+    )
+
+    fireEvent.click(await screen.findByText(/고양이 미지정/))
+    const input = await screen.findByPlaceholderText(/고양이 이름/)
+    fireEvent.change(input, { target: { value: '용이' } })
+
+    expect((await screen.findByRole('alert')).textContent).toContain('사람(117장)')
+
+    fireEvent.click(screen.getByRole('button', { name: '저장' }))
+    await waitFor(() => {
+      const errAlert = screen.getByRole('alert')
+      expect(errAlert.textContent).toContain('이미 사람으로 등록되어 있습니다')
+      expect(input.getAttribute('aria-describedby')).toBe(errAlert.id)
+    })
+
+    fireEvent.change(input, { target: { value: '용이냥' } })
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
+  })
 })
