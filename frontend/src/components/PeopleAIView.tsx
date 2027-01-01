@@ -56,6 +56,14 @@ function entityTypeNameKo(entityType: EntityType | undefined): string {
   return '사람'
 }
 
+function isPetEntity(entityType: EntityType | undefined): boolean {
+  return entityType === 'cat' || entityType === 'dog'
+}
+
+function isCompatibleEntity(a: EntityType | undefined, b: EntityType | undefined): boolean {
+  return isPetEntity(a) === isPetEntity(b)
+}
+
 export interface PeopleSnapshot {
   size?: number
   page?: number
@@ -248,7 +256,9 @@ export function PeopleAIView({
     () =>
       mergeSourceEntityType
         ? filteredPeopleSortedByName.filter(
-            (p) => (p.entity_type || 'person') === mergeSourceEntityType && String(p.id) !== mergeSource,
+            (p) =>
+              isCompatibleEntity(p.entity_type, mergeSourceEntityType) &&
+              String(p.id) !== mergeSource,
           )
         : filteredPeopleSortedByName,
     [filteredPeopleSortedByName, mergeSourceEntityType, mergeSource],
@@ -536,6 +546,7 @@ export function PeopleAIView({
           person_id: selectedPid ? Number(selectedPid) : undefined,
           add_as_prototype: true,
           background_reid: true,
+          cluster_face_ids: isPetEntity(prop.entity_type) ? prop.face_ids : undefined,
         })
         if (res?.suggest_group_mode) {
           const targetLabel = res.person_name || typedName || '해당 인물'
@@ -554,6 +565,11 @@ export function PeopleAIView({
                 ? { ...p, suggest_group_mode: true, suggest_group_reason: res.suggest_group_reason ?? 'divergent_prototypes' }
                 : p,
             ),
+          )
+        } else if (res?.entity_type && prop.entity_type && res.entity_type !== prop.entity_type) {
+          const totalCorrected = 1 + (res.corrected_cluster_count ?? 0)
+          onNotify(
+            `'${res.person_name || typedName}'에 추가하며 ${entityTypeNameKo(prop.entity_type)} → ${entityTypeNameKo(res.entity_type)} 종을 자동 교정했습니다 (${totalCorrected}건 · 일괄 매칭 대기 중).`,
           )
         } else {
           onNotify('대표 얼굴을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
@@ -773,19 +789,36 @@ export function PeopleAIView({
         <div className="space-y-2">
           {(() => {
             const propEntityType = prop.entity_type || 'person'
-            const sameSpeciesPeople = peopleSortedByName.filter(
-              (p) => (p.entity_type || 'person') === propEntityType,
-            )
+            const compatiblePeople = peopleSortedByName
+              .filter((p) => isCompatibleEntity(p.entity_type, propEntityType))
+              .sort((a, b) => {
+                const aSame = (a.entity_type || 'person') === propEntityType ? 0 : 1
+                const bSame = (b.entity_type || 'person') === propEntityType ? 0 : 1
+                if (aSame !== bSame) return aSame - bSame
+                return comparePersonNames(a, b)
+              })
             const rawInput = nameInputs[fid] || ''
             const trimmedQuery = rawInput.normalize('NFC').trim().toLowerCase()
             const linkedPerson = linkPersonIds[fid]
-              ? sameSpeciesPeople.find((p) => String(p.id) === linkPersonIds[fid])
+              ? compatiblePeople.find((p) => String(p.id) === linkPersonIds[fid])
               : undefined
+            const matchedOtherPet =
+              !linkedPerson && isPetEntity(propEntityType) && trimmedQuery.length > 0
+                ? compatiblePeople.find(
+                    (p) =>
+                      (p.entity_type || 'person') !== propEntityType &&
+                      p.name.normalize('NFC').trim().toLowerCase() === trimmedQuery,
+                  )
+                : undefined
+            const speciesCorrectionTarget =
+              linkedPerson && (linkedPerson.entity_type || 'person') !== propEntityType
+                ? linkedPerson
+                : matchedOtherPet
             const crossSpeciesConflict =
               !linkedPerson && trimmedQuery.length > 0
                 ? people.find(
                     (p) =>
-                      (p.entity_type || 'person') !== propEntityType &&
+                      !isCompatibleEntity(p.entity_type, propEntityType) &&
                       p.name.normalize('NFC').trim().toLowerCase() === trimmedQuery,
                   )
                 : undefined
@@ -805,13 +838,13 @@ export function PeopleAIView({
             const suggestions =
               focusedProposalFaceId === fid && trimmedQuery.length > 0 && !linkedPerson
                 ? [
-                    ...sameSpeciesPeople.filter((p) =>
-                      p.name.toLowerCase().startsWith(trimmedQuery),
+                    ...compatiblePeople.filter((p) =>
+                      p.name.normalize('NFC').toLowerCase().startsWith(trimmedQuery),
                     ),
-                    ...sameSpeciesPeople.filter(
+                    ...compatiblePeople.filter(
                       (p) =>
-                        !p.name.toLowerCase().startsWith(trimmedQuery) &&
-                        p.name.toLowerCase().includes(trimmedQuery),
+                        !p.name.normalize('NFC').toLowerCase().startsWith(trimmedQuery) &&
+                        p.name.normalize('NFC').toLowerCase().includes(trimmedQuery),
                     ),
                   ].slice(0, 8)
                 : []
@@ -942,7 +975,10 @@ export function PeopleAIView({
                                 <Users className="w-3 h-3 text-[#636366]" />
                               </span>
                             )}
-                            <span className="font-medium truncate">{person.name}</span>
+                            <span className="font-medium truncate">
+                              {person.entity_type === 'cat' ? '🐱 ' : person.entity_type === 'dog' ? '🐶 ' : ''}
+                              {person.name}
+                            </span>
                             {person.is_group && (
                               <span className="px-1 py-0.2 rounded bg-[#BF5AF2]/20 text-[#DA8FFF] text-[9px] shrink-0">
                                 그룹
@@ -958,6 +994,14 @@ export function PeopleAIView({
                   </div>
                 )}
               </div>
+              {speciesCorrectionTarget && !crossSpeciesConflict && !proposalErrors[fid] && (
+                <p className="rounded-lg border border-[#0A84FF]/30 bg-[#0A84FF]/10 px-2.5 py-1.5 text-[11px] text-[#64B5FF] leading-snug">
+                  {prop.count > 1 ? `지정 시 이 묶음 ${prop.count}건이 ` : '지정 시 '}
+                  {entityTypeNameKo(propEntityType)} →{' '}
+                  <span className="font-semibold">{entityTypeNameKo(speciesCorrectionTarget.entity_type)}</span>
+                  로 자동 교정되어 &lsquo;{speciesCorrectionTarget.name}&rsquo;에 추가됩니다.
+                </p>
+              )}
               {crossSpeciesConflict && !proposalErrors[fid] && (
                 <div
                   id={`proposal-conflict-${fid}`}
@@ -998,10 +1042,15 @@ export function PeopleAIView({
           })()}
           {(() => {
             const propEntityType = prop.entity_type || 'person'
-            const sameSpeciesPeople = peopleSortedByName.filter(
-              (p) => (p.entity_type || 'person') === propEntityType,
-            )
-            if (sameSpeciesPeople.length === 0) return null
+            const compatiblePeople = peopleSortedByName
+              .filter((p) => isCompatibleEntity(p.entity_type, propEntityType))
+              .sort((a, b) => {
+                const aSame = (a.entity_type || 'person') === propEntityType ? 0 : 1
+                const bSame = (b.entity_type || 'person') === propEntityType ? 0 : 1
+                if (aSame !== bSame) return aSame - bSame
+                return comparePersonNames(a, b)
+              })
+            if (compatiblePeople.length === 0) return null
             return (
               <select
                 disabled={pending || reidRunning}
@@ -1016,7 +1065,7 @@ export function PeopleAIView({
                     return next
                   })
                   if (nextId) {
-                    const found = sameSpeciesPeople.find((p) => String(p.id) === nextId)
+                    const found = compatiblePeople.find((p) => String(p.id) === nextId)
                     setNameInputs((m) => ({ ...m, [fid]: found ? found.name : '' }))
                   }
                 }}
@@ -1027,8 +1076,9 @@ export function PeopleAIView({
                     ? '또는 기존 인물 대표 얼굴로 추가...'
                     : '또는 기존 반려동물 대표 사진으로 추가...'}
                 </option>
-                {sameSpeciesPeople.map((p) => (
+                {compatiblePeople.map((p) => (
                   <option key={p.id} value={p.id}>
+                    {p.entity_type === 'cat' ? '🐱 ' : p.entity_type === 'dog' ? '🐶 ' : ''}
                     {p.name} (대표 {p.prototype_count})
                   </option>
                 ))}
@@ -1418,7 +1468,7 @@ export function PeopleAIView({
                       if (nextSrc && mergeTarget) {
                         const s = people.find((p) => String(p.id) === nextSrc)
                         const t = people.find((p) => String(p.id) === mergeTarget)
-                        if (s && t && (s.entity_type || 'person') !== (t.entity_type || 'person')) {
+                        if (s && t && !isCompatibleEntity(s.entity_type, t.entity_type)) {
                           setMergeTarget('')
                         }
                       }

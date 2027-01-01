@@ -700,9 +700,11 @@ class Database:
                     BEGIN
                         SELECT RAISE(ABORT, 'entity_type is immutable');
                     END""",
-                    """CREATE TRIGGER IF NOT EXISTS enforce_face_entity_immutable
+                    "DROP TRIGGER IF EXISTS enforce_face_entity_immutable",
+                    """CREATE TRIGGER enforce_face_entity_immutable
                     BEFORE UPDATE OF entity_type ON face_detections
                     WHEN OLD.entity_type != NEW.entity_type
+                     AND NOT (OLD.entity_type IN ('cat', 'dog') AND NEW.entity_type IN ('cat', 'dog'))
                     BEGIN
                         SELECT RAISE(ABORT, 'entity_type is immutable');
                     END""",

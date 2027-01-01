@@ -1889,14 +1889,32 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
             if f_et is None:
                 f_row = one(conn, "SELECT COALESCE(entity_type,'person') AS entity_type FROM face_detections WHERE id=?", (fid,))
                 f_et = str(f_row["entity_type"] or "person")
-            if str(p_row["entity_type"] or "person") != f_et:
-                raise HTTPException(400, detail="서로 다른 종류(사람·고양이·강아지) 간에는 연결할 수 없습니다.")
-            conn.execute("""UPDATE face_detections SET person_id=?,match_score=1,
-                match_state='user_confirmed' WHERE id=?""", (pid, fid))
+            from .face_history import _repair_person_cover
+
+            p_et = str(p_row["entity_type"] or "person")
+            if p_et != f_et:
+                if not (p_et in ("cat", "dog") and f_et in ("cat", "dog")):
+                    raise HTTPException(400, detail="사람과 반려동물 간에는 연결할 수 없습니다.")
+            stale_cover_pids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM people WHERE cover_face_id=? AND id<>?",
+                    (fid, pid),
+                ).fetchall()
+            ]
             conn.execute("DELETE FROM face_prototypes WHERE face_id=? AND person_id<>?", (fid, pid))
+            if stale_cover_pids:
+                conn.execute(
+                    "UPDATE people SET cover_face_id=NULL, updated_at=? WHERE cover_face_id=? AND id<>?",
+                    (now, fid, pid),
+                )
+            conn.execute("""UPDATE face_detections SET entity_type=?,person_id=?,match_score=1,
+                match_state='user_confirmed' WHERE id=?""", (p_et, pid, fid))
             if prototype:
                 conn.execute("""INSERT OR IGNORE INTO face_prototypes(person_id,face_id,created_at)
                     VALUES (?,?,?)""", (pid, fid, now))
+            for cpid in stale_cover_pids:
+                _repair_person_cover(conn, cpid)
         conn.execute("UPDATE media_items SET updated_at=? WHERE id=?", (now, mid))
         conn.execute("DELETE FROM media_tags WHERE media_id=? AND source='person'", (mid,))
         for tag in conn.execute(f"""SELECT DISTINCT p.name {FACES} AND f.media_id=?
@@ -1939,9 +1957,11 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
     def label(req: FaceLabelReq, device=review):
         db = state.db
         face_entity = "person"
+        target_entity = "person"
         with db.write() as conn:
             row = face(conn, req.face_id)
             face_entity = str(row["entity_type"] or "person")
+            target_entity = face_entity
             pid = req.person_id
             if pid is None:
                 name = normalize_person_name(req.name)
@@ -1951,10 +1971,12 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 if conflict is not None:
                     ex_pid, ex_name, ex_et = conflict
                     if ex_et != face_entity:
-                        raise HTTPException(
-                            409,
-                            detail=cross_species_name_conflict_detail(ex_name, ex_et),
-                        )
+                        if not (ex_et in ("cat", "dog") and face_entity in ("cat", "dog")):
+                            raise HTTPException(
+                                409,
+                                detail=cross_species_name_conflict_detail(ex_name, ex_et),
+                            )
+                        target_entity = ex_et
                     pid = ex_pid
                 else:
                     now = utcnow_iso()
@@ -1963,9 +1985,15 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                            VALUES (?,?,?,?,?,?)""",
                         (name, name.casefold(), face_entity, req.face_id, now, now),
                     ).lastrowid
+            else:
+                p_row = one(conn, "SELECT COALESCE(entity_type,'person') AS entity_type FROM people WHERE id=? AND hidden=0", (pid,))
+                p_et = str(p_row["entity_type"] or "person")
+                if p_et != face_entity and p_et in ("cat", "dog") and face_entity in ("cat", "dog"):
+                    target_entity = p_et
             res = assign(conn, req.face_id, row["id"], pid, req.add_as_prototype, face_entity_type=face_entity)
+        reid_entities = tuple(sorted({face_entity, target_entity}))
         if req.background_reid and req.run_reid_now:
-            state.ai_worker.queue_reid(db, entity_types=(face_entity,))
+            state.ai_worker.queue_reid(db, entity_types=reid_entities)
         elif req.run_reid_now:
             settings = state.db.get_runtime_settings()
             run_high_precision_reid(
@@ -1973,7 +2001,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
-                entity_types=(face_entity,),
+                entity_types=reid_entities,
                 pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
                 pet_auto_threshold=settings.pet_reid_auto_threshold,
                 pet_review_threshold=settings.pet_reid_review_threshold,

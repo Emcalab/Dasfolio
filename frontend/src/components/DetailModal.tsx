@@ -1193,18 +1193,25 @@ export function DetailModal({
                 </div>
                 {editingFace && (() => {
                   const editEntityType = editingFace.entity_type || 'person'
-                  const sameSpeciesPeople = people.filter(
-                    (p) => (p.entity_type || 'person') === editEntityType,
-                  )
+                  const isEditPet = editEntityType === 'cat' || editEntityType === 'dog'
+                  const isCompat = (et?: string) => (et === 'cat' || et === 'dog') === isEditPet
+                  const compatiblePeople = people
+                    .filter((p) => isCompat(p.entity_type))
+                    .sort((a, b) => {
+                      const aSame = (a.entity_type || 'person') === editEntityType ? 0 : 1
+                      const bSame = (b.entity_type || 'person') === editEntityType ? 0 : 1
+                      if (aSame !== bSame) return aSame - bSame
+                      return compareKoreanNames(a.name, b.name)
+                    })
                   const trimmedQuery = faceNameInput.normalize('NFC').trim().toLowerCase()
                   const linkedPerson = selectedPersonId
-                    ? sameSpeciesPeople.find((p) => p.id === selectedPersonId)
+                    ? compatiblePeople.find((p) => p.id === selectedPersonId)
                     : undefined
                   const crossSpeciesConflict =
                     !linkedPerson && trimmedQuery.length > 0
                       ? people.find(
                           (p) =>
-                            (p.entity_type || 'person') !== editEntityType &&
+                            !isCompat(p.entity_type) &&
                             p.name.normalize('NFC').trim().toLowerCase() === trimmedQuery,
                         )
                       : undefined
@@ -1222,11 +1229,13 @@ export function DetailModal({
                   const suggestions =
                     acOpen && !linkedPerson && trimmedQuery.length > 0
                       ? [
-                          ...sameSpeciesPeople.filter((p) => p.name.toLowerCase().startsWith(trimmedQuery)),
-                          ...sameSpeciesPeople.filter(
+                          ...compatiblePeople.filter((p) =>
+                            p.name.normalize('NFC').toLowerCase().startsWith(trimmedQuery),
+                          ),
+                          ...compatiblePeople.filter(
                             (p) =>
-                              !p.name.toLowerCase().startsWith(trimmedQuery) &&
-                              p.name.toLowerCase().includes(trimmedQuery),
+                              !p.name.normalize('NFC').toLowerCase().startsWith(trimmedQuery) &&
+                              p.name.normalize('NFC').toLowerCase().includes(trimmedQuery),
                           ),
                         ].slice(0, 8)
                       : []
@@ -1359,7 +1368,10 @@ export function DetailModal({
                                         <Users className="w-3 h-3 text-[#636366]" />
                                       </span>
                                     )}
-                                    <span className="font-medium truncate">{person.name}</span>
+                                    <span className="font-medium truncate">
+                                      {person.entity_type === 'cat' ? '🐱 ' : person.entity_type === 'dog' ? '🐶 ' : ''}
+                                      {person.name}
+                                    </span>
                                     {person.is_group && (
                                       <span className="px-1 rounded bg-[#BF5AF2]/20 text-[#DA8FFF] text-[9px] shrink-0">
                                         그룹
