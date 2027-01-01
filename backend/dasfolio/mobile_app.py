@@ -1647,7 +1647,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
 
     @app.get(BASE + "/albums")
     def albums(device=library):
-        return {"albums": rows(f"""SELECT a.id,a.name,a.description,a.updated_at,count(m.id) media_count,
+        album_list = rows(f"""SELECT a.id,a.name,a.description,a.updated_at,count(m.id) media_count,
             (
                 SELECT MAX(m3.captured_at)
                 FROM album_items ai3
@@ -1673,7 +1673,47 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
             ) cover_media_id
             FROM albums a LEFT JOIN album_items i ON i.album_id=a.id
             LEFT JOIN media_items m ON m.id=i.media_id AND {VISIBLE}
-            GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0 ORDER BY a.sort_order ASC, a.updated_at DESC, a.id DESC""")}
+            GROUP BY a.id HAVING count(m.id)>0 OR count(i.media_id)=0 ORDER BY a.sort_order ASC, a.updated_at DESC, a.id DESC""")
+        cat_rows = rows(
+            """SELECT c.id, c.name, c.color, c.sort_order
+               FROM album_categories c
+               ORDER BY c.sort_order ASC, c.id ASC"""
+        )
+        cat_map = {int(c["id"]): c for c in cat_rows}
+        album_map = {int(a["id"]): a for a in album_list}
+        for a in album_list:
+            a["categories"] = []
+            a["category_ids"] = []
+        visible_counts: dict[int, int] = {int(c["id"]): 0 for c in cat_rows}
+        for link in rows(
+            """SELECT l.album_id, l.category_id
+               FROM album_category_links l
+               JOIN album_categories c ON c.id = l.category_id
+               ORDER BY c.sort_order ASC, c.id ASC"""
+        ):
+            aid = int(link["album_id"])
+            cid = int(link["category_id"])
+            if aid in album_map and cid in cat_map:
+                cat = cat_map[cid]
+                album_map[aid]["categories"].append({
+                    "id": int(cat["id"]),
+                    "name": str(cat["name"]),
+                    "color": str(cat["color"] or "#0A84FF"),
+                })
+                album_map[aid]["category_ids"].append(cid)
+                visible_counts[cid] = visible_counts.get(cid, 0) + 1
+        categories_out = [
+            {
+                "id": int(c["id"]),
+                "name": str(c["name"]),
+                "color": str(c["color"] or "#0A84FF"),
+                "sort_order": int(c["sort_order"] or 0),
+                "album_count": visible_counts[int(c["id"])],
+            }
+            for c in cat_rows
+            if visible_counts.get(int(c["id"]), 0) > 0
+        ]
+        return {"albums": album_list, "categories": categories_out}
 
     def save(req, device):
         with state.db.write() as conn:

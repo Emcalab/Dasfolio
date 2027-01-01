@@ -192,6 +192,25 @@ CREATE TABLE IF NOT EXISTS album_items (
 
 CREATE INDEX IF NOT EXISTS idx_album_items_media ON album_items(media_id);
 
+CREATE TABLE IF NOT EXISTS album_categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL UNIQUE,
+    color TEXT NOT NULL DEFAULT '#0A84FF',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS album_category_links (
+    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    category_id INTEGER NOT NULL REFERENCES album_categories(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (album_id, category_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_album_cat_links_cat ON album_category_links(category_id, album_id);
+
 CREATE TABLE IF NOT EXISTS smart_categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

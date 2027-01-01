@@ -4,6 +4,7 @@ import type {
   AIReadiness,
   AIWorkerStatus,
   Album,
+  AlbumCategory,
   AuditReport,
   DashboardPayload,
   DirectoryEntry,
@@ -496,15 +497,59 @@ export const api = {
       years: Array<{ year: number; count: number }>
     }>('/api/facets'),
 
-  listAlbums: () => apiFetch<{ albums: Album[] }>('/api/albums'),
-  createAlbum: (name: string, description = '', media_ids: number[] = []) =>
+  listAlbums: () => apiFetch<{ albums: Album[]; categories?: AlbumCategory[] }>('/api/albums'),
+  listAlbumCategories: () => apiFetch<{ categories: AlbumCategory[] }>('/api/album-categories'),
+  createAlbumCategory: (name: string, color = '#0A84FF') =>
+    apiFetch<AlbumCategory>('/api/album-categories', {
+      method: 'POST',
+      body: JSON.stringify({ name, color }),
+    }),
+  updateAlbumCategory: (
+    categoryId: number,
+    payload: { name?: string; color?: string; sort_order?: number },
+  ) =>
+    apiFetch<{ ok: boolean }>(`/api/album-categories/${categoryId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteAlbumCategory: (categoryId: number) =>
+    apiFetch<{ ok: boolean }>(`/api/album-categories/${categoryId}`, { method: 'DELETE' }),
+  reorderAlbumCategories: (categoryIds: number[]) =>
+    apiFetch<{ ok: boolean }>('/api/album-categories/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ category_ids: categoryIds }),
+    }),
+  batchUpdateAlbumCategories: (payload: {
+    album_ids: number[]
+    category_ids: number[]
+    mode: 'add' | 'remove' | 'replace'
+  }) =>
+    apiFetch<{ ok: boolean; updated_albums: number; mode: 'add' | 'remove' | 'replace' }>(
+      '/api/albums/batch-categories',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  createAlbum: (
+    name: string,
+    description = '',
+    media_ids: number[] = [],
+    category_ids?: number[],
+  ) =>
     apiFetch<{ id: number }>('/api/albums', {
       method: 'POST',
-      body: JSON.stringify({ name, description, media_ids }),
+      body: JSON.stringify({ name, description, media_ids, category_ids }),
     }),
   updateAlbum: (
     albumId: number,
-    payload: { name?: string; description?: string; cover_media_id?: number; clear_cover?: boolean },
+    payload: {
+      name?: string
+      description?: string
+      cover_media_id?: number
+      clear_cover?: boolean
+      category_ids?: number[]
+    },
   ) =>
     apiFetch<{ ok: boolean }>(`/api/albums/${albumId}`, {
       method: 'PATCH',

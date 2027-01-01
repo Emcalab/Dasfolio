@@ -412,6 +412,7 @@ class AlbumCreateReq(BaseModel):
     name: str
     description: str = ""
     media_ids: list[int] = Field(default_factory=list)
+    category_ids: list[int] | None = Field(default=None, max_length=100)
 
 
 class AlbumUpdateReq(BaseModel):
@@ -419,6 +420,28 @@ class AlbumUpdateReq(BaseModel):
     description: str | None = None
     cover_media_id: int | None = None
     clear_cover: bool = False
+    category_ids: list[int] | None = Field(default=None, max_length=100)
+
+
+class AlbumCategoryCreateReq(BaseModel):
+    name: str
+    color: str = "#0A84FF"
+
+
+class AlbumCategoryUpdateReq(BaseModel):
+    name: str | None = None
+    color: str | None = None
+    sort_order: int | None = None
+
+
+class AlbumCategoryReorderReq(BaseModel):
+    category_ids: list[int] = Field(..., min_length=1, max_length=200)
+
+
+class AlbumBatchCategoriesReq(BaseModel):
+    album_ids: list[int] = Field(..., min_length=1, max_length=500)
+    category_ids: list[int] = Field(default_factory=list, max_length=100)
+    mode: Literal["add", "remove", "replace"] = "add"
 
 
 class AlbumItemsReq(BaseModel):
@@ -445,6 +468,7 @@ class AlbumSaveFromFilterReq(BaseModel):
     description: str = ""
     filter: dict[str, Any] = Field(default_factory=dict)
     media_ids: list[int] | None = None
+    category_ids: list[int] | None = Field(default=None, max_length=100)
 
 
 class SmartCategoryReq(BaseModel):
@@ -3648,9 +3672,226 @@ def create_app(
         }
 
     # -------------------- ALBUMS & SMART CATEGORIES --------------------
+    def _normalize_album_category_name(raw_name: str | None) -> tuple[str, str]:
+        import unicodedata
+
+        clean = unicodedata.normalize("NFC", (raw_name or "")).strip()
+        if not clean:
+            raise HTTPException(status_code=400, detail="카테고리 이름을 입력해 주세요.")
+        if len(clean) > 40:
+            raise HTTPException(status_code=422, detail="카테고리 이름은 40자 이하로 입력해 주세요.")
+        return clean, clean.casefold()
+
+    def _normalize_hex_color(raw_color: str | None) -> str:
+        val = (raw_color or "#0A84FF").strip()
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", val):
+            raise HTTPException(status_code=422, detail="올바른 색상 코드(#RRGGBB)를 입력해 주세요.")
+        return val.upper()
+
+    def _validate_album_category_ids(conn, raw_ids: list[int]) -> list[int]:
+        deduped = list(dict.fromkeys(int(cid) for cid in raw_ids))
+        if not deduped:
+            return []
+        ph = ",".join("?" for _ in deduped)
+        found = {
+            int(r["id"])
+            for r in conn.execute(
+                f"SELECT id FROM album_categories WHERE id IN ({ph})",
+                deduped,
+            ).fetchall()
+        }
+        if len(found) != len(deduped):
+            raise HTTPException(status_code=400, detail="존재하지 않는 앨범 카테고리가 포함되어 있습니다.")
+        return deduped
+
+    def _list_album_categories_in_conn(conn) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.name, c.color, c.sort_order, c.created_at, c.updated_at,
+                   COUNT(l.album_id) AS album_count
+            FROM album_categories c
+            LEFT JOIN album_category_links l ON l.category_id = c.id
+            GROUP BY c.id
+            ORDER BY c.sort_order ASC, c.id ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "name": str(r["name"]),
+                "color": str(r["color"] or "#0A84FF"),
+                "sort_order": int(r["sort_order"] or 0),
+                "album_count": int(r["album_count"] or 0),
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    @app.get("/api/album-categories", dependencies=[Depends(require_access)])
+    def list_album_categories() -> dict[str, Any]:
+        with state.db.read() as conn:
+            return {"categories": _list_album_categories_in_conn(conn)}
+
+    @app.post("/api/album-categories", dependencies=[Depends(require_access)])
+    def create_album_category(req: AlbumCategoryCreateReq) -> dict[str, Any]:
+        clean_name, name_norm = _normalize_album_category_name(req.name)
+        color = _normalize_hex_color(req.color)
+        now = utcnow_iso()
+        with state.db.write(domains=("albums",)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            exists = conn.execute(
+                "SELECT id FROM album_categories WHERE name_norm = ?",
+                (name_norm,),
+            ).fetchone()
+            if exists:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"'{clean_name}' 카테고리가 이미 존재합니다.",
+                )
+            next_order = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM album_categories"
+                ).fetchone()[0]
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO album_categories (name, name_norm, color, sort_order, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (clean_name, name_norm, color, next_order, now, now),
+            )
+            cid = int(cur.lastrowid)
+        return {
+            "id": cid,
+            "name": clean_name,
+            "color": color,
+            "sort_order": next_order,
+            "album_count": 0,
+        }
+
+    @app.patch("/api/album-categories/{category_id}", dependencies=[Depends(require_access)])
+    def update_album_category(category_id: int, req: AlbumCategoryUpdateReq) -> dict[str, Any]:
+        updates: list[str] = []
+        params: list[Any] = []
+        new_norm: str | None = None
+        clean_name: str | None = None
+        if req.name is not None:
+            clean_name, new_norm = _normalize_album_category_name(req.name)
+            updates.extend(["name = ?", "name_norm = ?"])
+            params.extend([clean_name, new_norm])
+        if req.color is not None:
+            updates.append("color = ?")
+            params.append(_normalize_hex_color(req.color))
+        if req.sort_order is not None:
+            updates.append("sort_order = ?")
+            params.append(int(req.sort_order))
+        if not updates:
+            return {"ok": True}
+        now = utcnow_iso()
+        updates.append("updated_at = ?")
+        params.append(now)
+        params.append(category_id)
+        with state.db.write(domains=("albums",)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT id FROM album_categories WHERE id = ?", (category_id,)
+            ).fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="카테고리를 찾을 수 없습니다.")
+            if new_norm is not None:
+                dup = conn.execute(
+                    "SELECT id FROM album_categories WHERE name_norm = ? AND id != ?",
+                    (new_norm, category_id),
+                ).fetchone()
+                if dup:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"'{clean_name}' 카테고리가 이미 존재합니다.",
+                    )
+            conn.execute(f"UPDATE album_categories SET {', '.join(updates)} WHERE id = ?", params)
+        return {"ok": True}
+
+    @app.delete("/api/album-categories/{category_id}", dependencies=[Depends(require_access)])
+    def delete_album_category(category_id: int) -> dict[str, Any]:
+        with state.db.write(domains=("albums",)) as conn:
+            cur = conn.execute("DELETE FROM album_categories WHERE id = ?", (category_id,))
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="카테고리를 찾을 수 없습니다.")
+        return {"ok": True}
+
+    @app.post("/api/album-categories/reorder", dependencies=[Depends(require_access)])
+    def reorder_album_categories(req: AlbumCategoryReorderReq) -> dict[str, Any]:
+        now = utcnow_iso()
+        with state.db.write(domains=("albums",)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if len(req.category_ids) != len(set(int(cid) for cid in req.category_ids)):
+                raise HTTPException(status_code=400, detail="중복된 카테고리 ID가 포함되어 있습니다.")
+            existing_ids = {
+                int(r["id"])
+                for r in conn.execute("SELECT id FROM album_categories").fetchall()
+            }
+            provided_ids = [int(cid) for cid in req.category_ids]
+            if set(provided_ids) != existing_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="전체 카테고리 목록이 최신 상태와 일치하지 않습니다. 새로고침 후 다시 시도해 주세요.",
+                )
+            conn.executemany(
+                "UPDATE album_categories SET sort_order = ?, updated_at = ? WHERE id = ?",
+                [(idx, now, cid) for idx, cid in enumerate(provided_ids)],
+            )
+        return {"ok": True}
+
+    @app.post("/api/albums/batch-categories", dependencies=[Depends(require_access)])
+    def batch_update_album_categories(req: AlbumBatchCategoriesReq) -> dict[str, Any]:
+        now = utcnow_iso()
+        album_ids = list(dict.fromkeys(int(aid) for aid in req.album_ids))
+        with state.db.write(domains=("albums",)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            aph = ",".join("?" for _ in album_ids)
+            existing_aids = {
+                int(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM albums WHERE id IN ({aph})",
+                    album_ids,
+                ).fetchall()
+            }
+            if len(existing_aids) != len(album_ids):
+                raise HTTPException(status_code=404, detail="존재하지 않는 앨범이 포함되어 있습니다.")
+            cat_ids = _validate_album_category_ids(conn, req.category_ids)
+            if req.mode in ("add", "remove") and not cat_ids:
+                raise HTTPException(status_code=400, detail="적용할 카테고리를 하나 이상 선택해 주세요.")
+            if req.mode == "add":
+                conn.executemany(
+                    "INSERT OR IGNORE INTO album_category_links (album_id, category_id, created_at) VALUES (?, ?, ?)",
+                    [(aid, cid, now) for aid in album_ids for cid in cat_ids],
+                )
+            elif req.mode == "remove":
+                cph = ",".join("?" for _ in cat_ids)
+                conn.execute(
+                    f"DELETE FROM album_category_links WHERE album_id IN ({aph}) AND category_id IN ({cph})",
+                    (*album_ids, *cat_ids),
+                )
+            else:
+                conn.execute(
+                    f"DELETE FROM album_category_links WHERE album_id IN ({aph})",
+                    album_ids,
+                )
+                if cat_ids:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO album_category_links (album_id, category_id, created_at) VALUES (?, ?, ?)",
+                        [(aid, cid, now) for aid in album_ids for cid in cat_ids],
+                    )
+            conn.execute(
+                f"UPDATE albums SET updated_at = ? WHERE id IN ({aph})",
+                (now, *album_ids),
+            )
+        return {"ok": True, "updated_albums": len(album_ids), "mode": req.mode}
+
     @app.get("/api/albums", dependencies=[Depends(require_access)])
     def list_albums() -> dict[str, Any]:
-        def _compute() -> list[dict[str, Any]]:
+        def _compute() -> dict[str, Any]:
             with state.db.read() as conn:
                 rows = conn.execute(
                     f"""
@@ -3696,22 +3937,41 @@ def create_app(
                     ORDER BY a.sort_order ASC, a.updated_at DESC
                     """
                 ).fetchall()
-                albums = {r["id"]: dict(r, rules=[]) for r in rows}
+                albums = {r["id"]: dict(r, rules=[], categories=[], category_ids=[]) for r in rows}
                 for rule in conn.execute("SELECT * FROM album_rules ORDER BY id"):
                     if rule["album_id"] in albums:
                         albums[rule["album_id"]]["rules"].append({
                             "id": rule["id"], "filter": json.loads(rule["filter_json"]),
                             "recursive": bool(rule["recursive"]),
                         })
-            return list(albums.values())
+                categories = _list_album_categories_in_conn(conn)
+                cat_map = {c["id"]: c for c in categories}
+                for link in conn.execute(
+                    """
+                    SELECT l.album_id, l.category_id
+                    FROM album_category_links l
+                    JOIN album_categories c ON c.id = l.category_id
+                    ORDER BY c.sort_order ASC, c.id ASC
+                    """
+                ):
+                    aid = int(link["album_id"])
+                    cid = int(link["category_id"])
+                    if aid in albums and cid in cat_map:
+                        cat = cat_map[cid]
+                        albums[aid]["categories"].append({
+                            "id": cat["id"],
+                            "name": cat["name"],
+                            "color": cat["color"],
+                            "sort_order": cat["sort_order"],
+                        })
+                        albums[aid]["category_ids"].append(cid)
+            return {"albums": list(albums.values()), "categories": categories}
 
-        return {
-            "albums": state.db.query_cache.get_or_compute(
-                ("albums_list",),
-                ("media", "albums", "faces"),
-                _compute,
-            )
-        }
+        return state.db.query_cache.get_or_compute(
+            ("albums_list_v2",),
+            ("media", "albums", "faces"),
+            _compute,
+        )
 
     @app.patch("/api/albums/{album_id}/rules/{rule_id}", dependencies=[Depends(require_access)])
     def edit_album_rule(album_id: int, rule_id: int, req: AlbumRuleUpdateReq) -> dict[str, Any]:
@@ -3778,6 +4038,12 @@ def create_app(
                     "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?, ?, ?)",
                     [(aid, mid, now) for mid in req.media_ids],
                 )
+            if req.category_ids:
+                cat_ids = _validate_album_category_ids(conn, req.category_ids)
+                conn.executemany(
+                    "INSERT OR IGNORE INTO album_category_links (album_id, category_id, created_at) VALUES (?, ?, ?)",
+                    [(aid, cid, now) for cid in cat_ids],
+                )
         return {"id": aid}
 
     @app.post("/api/albums/save-from-filter", dependencies=[Depends(require_access)])
@@ -3800,6 +4066,12 @@ def create_app(
                         (clean_name, req.description.strip(), now, now),
                     )
                     aid = int(cur.lastrowid)
+                if req.category_ids:
+                    cat_ids = _validate_album_category_ids(conn, req.category_ids)
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO album_category_links (album_id, category_id, created_at) VALUES (?, ?, ?)",
+                        [(aid, cid, now) for cid in cat_ids],
+                    )
                 album_name = clean_name
             else:
                 if req.album_id is None:
@@ -3895,11 +4167,13 @@ def create_app(
         elif req.cover_media_id is not None:
             updates.append("cover_media_id = ?")
             params.append(req.cover_media_id)
-        if updates:
+        if updates or req.category_ids is not None:
+            now = utcnow_iso()
             updates.append("updated_at = ?")
-            params.append(utcnow_iso())
+            params.append(now)
             params.append(album_id)
             with state.db.write() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 if not req.clear_cover and req.cover_media_id is not None:
                     in_album = conn.execute(
                         "SELECT 1 FROM album_items WHERE album_id = ? AND media_id = ?",
@@ -3913,6 +4187,14 @@ def create_app(
                 cur = conn.execute(f"UPDATE albums SET {', '.join(updates)} WHERE id = ?", params)
                 if cur.rowcount == 0:
                     raise HTTPException(status_code=404, detail="앨범을 찾을 수 없습니다.")
+                if req.category_ids is not None:
+                    cat_ids = _validate_album_category_ids(conn, req.category_ids)
+                    conn.execute("DELETE FROM album_category_links WHERE album_id = ?", (album_id,))
+                    if cat_ids:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO album_category_links (album_id, category_id, created_at) VALUES (?, ?, ?)",
+                            [(album_id, cid, now) for cid in cat_ids],
+                        )
                 if not req.clear_cover and req.cover_media_id is not None:
                     conn.execute(
                         "UPDATE media_items SET exclude_from_cover = 0 WHERE id = ? AND exclude_from_cover = 1",
