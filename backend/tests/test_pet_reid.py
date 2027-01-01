@@ -439,9 +439,17 @@ def test_desktop_and_mobile_pet_apis_and_model_switch_isolation(tmp_path: Path, 
         r_bad_link = client.post("/api/ai/faces/label", json={"face_id": f_dog, "person_id": cat_pid, "run_reid_now": False})
         assert r_bad_link.status_code == 400
 
-        # Cross-species duplicate name -> 409
+        # Cross-species duplicate name -> 409 with localized Korean species guidance
         r_bad_name = client.post("/api/ai/faces/label", json={"face_id": f_dog, "name": "나비", "run_reid_now": False})
         assert r_bad_name.status_code == 409
+        bad_detail = r_bad_name.json()["detail"]
+        assert "고양이로 등록" in bad_detail
+        assert "(cat)" not in bad_detail
+
+        # Cross-species rename conflict -> 409 with localized Korean species guidance
+        r_bad_rename = client.patch(f"/api/ai/people/{cat_pid}", json={"name": "철수"})
+        assert r_bad_rename.status_code == 409
+        assert "사람으로 등록" in r_bad_rename.json()["detail"]
 
         # Group mode toggle rejected for pet -> 400
         r_bad_grp = client.patch(f"/api/ai/people/{cat_pid}", json={"is_group": True})

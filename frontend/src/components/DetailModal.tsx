@@ -44,6 +44,7 @@ interface FaceEditorState {
   selectedPersonId: number | null
   acOpen: boolean
   acHighlightIdx: number
+  labelError: string | null
 }
 
 const INITIAL_FACE_EDITOR: FaceEditorState = {
@@ -52,6 +53,7 @@ const INITIAL_FACE_EDITOR: FaceEditorState = {
   selectedPersonId: null,
   acOpen: false,
   acHighlightIdx: -1,
+  labelError: null,
 }
 
 type FaceEditorAction =
@@ -63,6 +65,7 @@ type FaceEditorAction =
   | { type: 'clear_linked' }
   | { type: 'set_ac'; open: boolean; highlightIdx?: number }
   | { type: 'set_highlight'; idx: number }
+  | { type: 'set_error'; faceId: number; error: string | null }
 
 function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): FaceEditorState {
   switch (action.type) {
@@ -73,6 +76,7 @@ function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): Fa
         selectedPersonId: action.face.person_id ?? null,
         acOpen: false,
         acHighlightIdx: -1,
+        labelError: null,
       }
     case 'reset':
       return INITIAL_FACE_EDITOR
@@ -85,6 +89,7 @@ function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): Fa
         selectedPersonId: null,
         acOpen: true,
         acHighlightIdx: -1,
+        labelError: null,
       }
     case 'select_person':
       return {
@@ -93,6 +98,7 @@ function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): Fa
         selectedPersonId: action.person.id,
         acOpen: false,
         acHighlightIdx: -1,
+        labelError: null,
       }
     case 'clear_linked':
       return {
@@ -101,6 +107,7 @@ function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): Fa
         selectedPersonId: null,
         acOpen: false,
         acHighlightIdx: -1,
+        labelError: null,
       }
     case 'set_ac':
       return {
@@ -110,6 +117,10 @@ function faceEditorReducer(state: FaceEditorState, action: FaceEditorAction): Fa
       }
     case 'set_highlight':
       return { ...state, acHighlightIdx: action.idx }
+    case 'set_error':
+      return state.editingFace?.id === action.faceId
+        ? { ...state, labelError: action.error }
+        : state
   }
 }
 
@@ -153,7 +164,7 @@ export function DetailModal({
   const [showFaces, setShowFaces] = useState(true)
   const jobs = useSyncExternalStore(faceQueue.subscribe, faceQueue.getSnapshot)
   const [faceEditor, dispatchFaceEditor] = useReducer(faceEditorReducer, INITIAL_FACE_EDITOR)
-  const { editingFace, faceNameInput, selectedPersonId, acOpen, acHighlightIdx } = faceEditor
+  const { editingFace, faceNameInput, selectedPersonId, acOpen, acHighlightIdx, labelError } = faceEditor
   const [people, setPeople] = useState<PersonItem[]>([])
   const peopleLoadedRef = useRef(false)
   const peopleReqSeqRef = useRef(0)
@@ -382,6 +393,7 @@ export function DetailModal({
     const targetPersonId = selectedPersonId
     const targetName = targetPersonId ? undefined : trimmed
     dispatchFaceEditor({ type: 'set_ac', open: false })
+    dispatchFaceEditor({ type: 'set_error', faceId, error: null })
     faceQueue.enqueue({
       id: faceId,
       action: 'label',
@@ -407,7 +419,13 @@ export function DetailModal({
         }
         onUpdated()
       },
-      fail: (e) => onNotify(e instanceof Error ? e.message : '얼굴 이름 지정 실패'),
+      fail: (e) => {
+        const msg = e instanceof Error ? e.message : '얼굴 이름 지정 실패'
+        if (currentMedia.current === mediaId) {
+          dispatchFaceEditor({ type: 'set_error', faceId, error: msg })
+        }
+        onNotify(msg)
+      },
     })
   }
 
@@ -1178,10 +1196,29 @@ export function DetailModal({
                   const sameSpeciesPeople = people.filter(
                     (p) => (p.entity_type || 'person') === editEntityType,
                   )
-                  const trimmedQuery = faceNameInput.trim().toLowerCase()
+                  const trimmedQuery = faceNameInput.normalize('NFC').trim().toLowerCase()
                   const linkedPerson = selectedPersonId
                     ? sameSpeciesPeople.find((p) => p.id === selectedPersonId)
                     : undefined
+                  const crossSpeciesConflict =
+                    !linkedPerson && trimmedQuery.length > 0
+                      ? people.find(
+                          (p) =>
+                            (p.entity_type || 'person') !== editEntityType &&
+                            p.name.normalize('NFC').trim().toLowerCase() === trimmedQuery,
+                        )
+                      : undefined
+                  const conflictSpeciesKo =
+                    crossSpeciesConflict?.entity_type === 'cat'
+                      ? '고양이'
+                      : crossSpeciesConflict?.entity_type === 'dog'
+                        ? '강아지'
+                        : '사람'
+                  const faceAlertId = labelError
+                    ? `detail-face-error-${editingFace.id}`
+                    : crossSpeciesConflict
+                      ? `detail-face-conflict-${editingFace.id}`
+                      : undefined
                   const suggestions =
                     acOpen && !linkedPerson && trimmedQuery.length > 0
                       ? [
@@ -1197,11 +1234,14 @@ export function DetailModal({
                     dispatchFaceEditor({ type: 'select_person', person })
                   }
                   return (
-                    <div className="flex gap-1.5 pt-1">
+                    <div className="space-y-1.5 pt-1">
+                    <div className="flex gap-1.5">
                       <div className="relative min-w-0 flex-1">
                         <input
                           disabled={savingFace || reid?.state === 'running'}
                           value={faceNameInput}
+                          aria-invalid={Boolean(labelError || crossSpeciesConflict)}
+                          aria-describedby={faceAlertId}
                           autoComplete="off"
                           onFocus={() => {
                             dispatchFaceEditor({ type: 'set_ac', open: true })
@@ -1261,9 +1301,13 @@ export function DetailModal({
                                   : '인물 이름 입력...'
                           }
                           className={`w-full rounded-lg bg-[#111113] border px-2.5 py-1 text-xs text-white disabled:opacity-50 focus:outline-none ${
-                            linkedPerson
-                              ? 'border-[#30D158]/60 pr-6'
-                              : 'border-white/[0.12] focus:border-[#0A84FF]'
+                            labelError
+                              ? 'border-[#FF453A]/70 focus:border-[#FF453A]'
+                              : crossSpeciesConflict
+                                ? 'border-[#FF9F0A]/70 focus:border-[#FF9F0A]'
+                                : linkedPerson
+                                  ? 'border-[#30D158]/60 pr-6'
+                                  : 'border-white/[0.12] focus:border-[#0A84FF]'
                           }`}
                         />
                         {linkedPerson && !savingFace && reid?.state !== 'running' && (
@@ -1341,6 +1385,25 @@ export function DetailModal({
                         {savingFace || reid?.state === 'running' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                         {reid?.state === 'running' ? '매칭 중' : faceJob && faceJob !== jobs[0] ? '대기 중' : savingFace ? '저장 중…' : '저장'}
                       </button>
+                    </div>
+                    {crossSpeciesConflict && !labelError && (
+                      <p
+                        id={`detail-face-conflict-${editingFace.id}`}
+                        role="alert"
+                        className="rounded-lg border border-[#FF9F0A]/35 bg-[#FF9F0A]/10 px-2 py-1 text-[11px] text-[#FFD60A] leading-snug"
+                      >
+                        &lsquo;{crossSpeciesConflict.name}&rsquo;은(는) 이미 {conflictSpeciesKo}({crossSpeciesConflict.photo_count.toLocaleString()}장)으로 등록되어 있습니다. 다른 이름을 입력하거나 인물 · AI 탭에서 기존 항목을 변경·삭제해 주세요.
+                      </p>
+                    )}
+                    {labelError && (
+                      <p
+                        id={`detail-face-error-${editingFace.id}`}
+                        role="alert"
+                        className="rounded-lg border border-[#FF453A]/40 bg-[#FF453A]/12 px-2 py-1 text-[11px] text-[#FF8A80] leading-snug"
+                      >
+                        {labelError}
+                      </p>
+                    )}
                     </div>
                   )
                 })()}

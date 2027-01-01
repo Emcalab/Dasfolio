@@ -339,6 +339,29 @@ def find_existing_person_id(
     return None
 
 
+def entity_type_label_ko(entity_type: str | None) -> str:
+    et = (entity_type or "person").strip().lower()
+    if et == "cat":
+        return "고양이"
+    if et == "dog":
+        return "강아지"
+    return "사람"
+
+
+def cross_species_name_conflict_detail(existing_name: str, existing_entity_type: str | None) -> str:
+    et = (existing_entity_type or "person").strip().lower()
+    if et == "cat":
+        ex_with_particle = "고양이로"
+    elif et == "dog":
+        ex_with_particle = "강아지로"
+    else:
+        ex_with_particle = "사람으로"
+    return (
+        f"'{existing_name}' 이름은 이미 {ex_with_particle} 등록되어 있습니다. "
+        f"다른 이름을 입력하거나, 등록된 인물 탭에서 기존 '{existing_name}' 항목의 이름을 변경·삭제한 뒤 다시 지정해 주세요."
+    )
+
+
 def find_existing_person_any_species(conn: Any, name: str) -> tuple[int, str, str] | None:
     """Return (id, name, entity_type) if any visible person/pet already uses this normalized name."""
     target = normalize_person_name(name).casefold()

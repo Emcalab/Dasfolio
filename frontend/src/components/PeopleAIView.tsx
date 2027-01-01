@@ -50,6 +50,12 @@ function entityBadgeLabel(entityType: EntityType | undefined): string | null {
   return null
 }
 
+function entityTypeNameKo(entityType: EntityType | undefined): string {
+  if (entityType === 'cat') return '고양이'
+  if (entityType === 'dog') return '강아지'
+  return '사람'
+}
+
 export interface PeopleSnapshot {
   size?: number
   page?: number
@@ -194,6 +200,7 @@ export function PeopleAIView({
   }
   const [nameInputs, setNameInputs] = useState<Record<number, string>>({})
   const [linkPersonIds, setLinkPersonIds] = useState<Record<number, string>>({})
+  const [proposalErrors, setProposalErrors] = useState<Record<number, string>>({})
   const [focusedProposalFaceId, setFocusedProposalFaceId] = useState<number | null>(null)
   const [acHighlightIdx, setAcHighlightIdx] = useState<number>(-1)
   const [editingPersonId, setEditingPersonId] = useState<number | null>(null)
@@ -296,6 +303,7 @@ export function PeopleAIView({
     setReviewLoading(true)
     setProposals([])
     setProposalsStale(false)
+    setProposalErrors({})
     setReviewItems([])
     setSelectedReviewIds(new Set())
     setPage(0)
@@ -448,10 +456,17 @@ export function PeopleAIView({
           ? Boolean(aiReadiness.pet?.ready && petEnabled)
           : aiReadiness.scene.ready)
 
-  function queueFace(id: number, action: string, work: () => Promise<void>) {
+  function queueFace(
+    id: number,
+    action: string,
+    work: () => Promise<void>,
+    onFail?: (msg: string) => void,
+  ) {
     if (labelLock.current) return
     if (reidRunning) {
-      onNotify('인물 일괄 매칭이 진행 중입니다. 완료 후(약 3~6초) 추가 지정할 수 있습니다.')
+      const msg = '인물 일괄 매칭이 진행 중입니다. 완료 후(약 3~6초) 추가 지정할 수 있습니다.'
+      onFail?.(msg)
+      onNotify(msg)
       return
     }
     faceQueue.enqueue({
@@ -465,6 +480,12 @@ export function PeopleAIView({
           }
           return next
         })
+        setProposalErrors((prev) => {
+          if (!(id in prev)) return prev
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
         setProposalsStale(true)
         setReviewItems((prev) => prev.filter((r) => r.face_id !== id))
         setSelectedReviewIds((prev) => {
@@ -476,7 +497,9 @@ export function PeopleAIView({
       },
       fail: (error) => {
         if (faceQueue.getSnapshot().length === 1) onRefreshAI()
-        onNotify(error instanceof Error ? error.message : '인물 처리 실패')
+        const msg = error instanceof Error ? error.message : '인물 처리 실패'
+        onFail?.(msg)
+        onNotify(msg)
       },
     })
   }
@@ -485,42 +508,61 @@ export function PeopleAIView({
     const faceId = prop.representative_face_id
     const selectedPid = linkPersonIds[faceId]
     const typedName = (nameInputs[faceId] || '').trim()
+    const setCardError = (msg: string | null) => {
+      setProposalErrors((prev) => {
+        if (!msg) {
+          if (!(faceId in prev)) return prev
+          const next = { ...prev }
+          delete next[faceId]
+          return next
+        }
+        return { ...prev, [faceId]: msg }
+      })
+    }
     if (!selectedPid && !typedName) {
-      onNotify('새 인물 이름을 입력하거나 기존 인물을 선택해 주세요.')
+      const msg = '새 이름을 입력하거나 기존 항목을 선택해 주세요.'
+      setCardError(msg)
+      onNotify(msg)
       return
     }
-    queueFace(faceId, 'label', async () => {
-      const res = await api.labelFace({
-        face_id: faceId,
-        name: selectedPid ? undefined : typedName,
-        person_id: selectedPid ? Number(selectedPid) : undefined,
-        add_as_prototype: true,
-        background_reid: true,
-      })
-      if (res?.suggest_group_mode) {
-        const targetLabel = res.person_name || typedName || '해당 인물'
-        onNotify(
-          `'${targetLabel}'에 서로 다른 여러 명의 얼굴이 감지되었습니다. 그룹(여러 명) 모드를 켜면 단체사진까지 정확히 매칭됩니다.`,
-        )
-        setDismissedGroupIds((prev) => {
-          if (!prev.has(res.person_id)) return prev
-          const next = new Set(prev)
-          next.delete(res.person_id)
-          return next
+    setCardError(null)
+    queueFace(
+      faceId,
+      'label',
+      async () => {
+        const res = await api.labelFace({
+          face_id: faceId,
+          name: selectedPid ? undefined : typedName,
+          person_id: selectedPid ? Number(selectedPid) : undefined,
+          add_as_prototype: true,
+          background_reid: true,
         })
-        setPeople((prev) =>
-          prev.map((p) =>
-            p.id === res.person_id
-              ? { ...p, suggest_group_mode: true, suggest_group_reason: res.suggest_group_reason ?? 'divergent_prototypes' }
-              : p,
-          ),
-        )
-      } else {
-        onNotify('대표 얼굴을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
-      }
-      setNameInputs((m) => ({ ...m, [faceId]: '' }))
-      setLinkPersonIds((m) => ({ ...m, [faceId]: '' }))
-    })
+        if (res?.suggest_group_mode) {
+          const targetLabel = res.person_name || typedName || '해당 인물'
+          onNotify(
+            `'${targetLabel}'에 서로 다른 여러 명의 얼굴이 감지되었습니다. 그룹(여러 명) 모드를 켜면 단체사진까지 정확히 매칭됩니다.`,
+          )
+          setDismissedGroupIds((prev) => {
+            if (!prev.has(res.person_id)) return prev
+            const next = new Set(prev)
+            next.delete(res.person_id)
+            return next
+          })
+          setPeople((prev) =>
+            prev.map((p) =>
+              p.id === res.person_id
+                ? { ...p, suggest_group_mode: true, suggest_group_reason: res.suggest_group_reason ?? 'divergent_prototypes' }
+                : p,
+            ),
+          )
+        } else {
+          onNotify('대표 얼굴을 저장했습니다. (10분 유휴 시 자동 일괄 매칭 · 상단 버튼으로 즉시 실행 가능)')
+        }
+        setNameInputs((m) => ({ ...m, [faceId]: '' }))
+        setLinkPersonIds((m) => ({ ...m, [faceId]: '' }))
+      },
+      (msg) => setCardError(msg),
+    )
   }
 
   function handleReviewAction(
@@ -735,10 +777,31 @@ export function PeopleAIView({
               (p) => (p.entity_type || 'person') === propEntityType,
             )
             const rawInput = nameInputs[fid] || ''
-            const trimmedQuery = rawInput.trim().toLowerCase()
+            const trimmedQuery = rawInput.normalize('NFC').trim().toLowerCase()
             const linkedPerson = linkPersonIds[fid]
               ? sameSpeciesPeople.find((p) => String(p.id) === linkPersonIds[fid])
               : undefined
+            const crossSpeciesConflict =
+              !linkedPerson && trimmedQuery.length > 0
+                ? people.find(
+                    (p) =>
+                      (p.entity_type || 'person') !== propEntityType &&
+                      p.name.normalize('NFC').trim().toLowerCase() === trimmedQuery,
+                  )
+                : undefined
+            const alertId = proposalErrors[fid]
+              ? `proposal-error-${fid}`
+              : crossSpeciesConflict
+                ? `proposal-conflict-${fid}`
+                : undefined
+            const clearCardError = () => {
+              setProposalErrors((prev) => {
+                if (!(fid in prev)) return prev
+                const next = { ...prev }
+                delete next[fid]
+                return next
+              })
+            }
             const suggestions =
               focusedProposalFaceId === fid && trimmedQuery.length > 0 && !linkedPerson
                 ? [
@@ -755,10 +818,12 @@ export function PeopleAIView({
             const selectSuggestion = (person: PersonItem) => {
               setNameInputs((m) => ({ ...m, [fid]: person.name }))
               setLinkPersonIds((m) => ({ ...m, [fid]: String(person.id) }))
+              clearCardError()
               setFocusedProposalFaceId(null)
               setAcHighlightIdx(-1)
             }
             return (
+              <div className="space-y-1.5">
               <div className="relative">
                 <input
                   disabled={pending || reidRunning}
@@ -775,6 +840,7 @@ export function PeopleAIView({
                     const nextVal = e.target.value
                     setNameInputs((m) => ({ ...m, [fid]: nextVal }))
                     setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
+                    clearCardError()
                     setFocusedProposalFaceId(fid)
                     setAcHighlightIdx(-1)
                   }}
@@ -805,12 +871,24 @@ export function PeopleAIView({
                     }
                     if (e.key === 'Enter') handleLabelProposal(prop)
                   }}
-                  placeholder="인물 이름 입력"
+                  placeholder={
+                    propEntityType === 'cat'
+                      ? '고양이 이름 입력'
+                      : propEntityType === 'dog'
+                        ? '강아지 이름 입력'
+                        : '인물 이름 입력'
+                  }
+                  aria-invalid={Boolean(proposalErrors[fid] || crossSpeciesConflict)}
+                  aria-describedby={alertId}
                   autoComplete="off"
                   className={`w-full rounded-lg bg-[#111113] border px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none ${
-                    linkedPerson
-                      ? 'border-[#30D158]/60 pr-7'
-                      : 'border-white/[0.09] focus:border-[#0A84FF]'
+                    proposalErrors[fid]
+                      ? 'border-[#FF453A]/70 focus:border-[#FF453A]'
+                      : crossSpeciesConflict
+                        ? 'border-[#FF9F0A]/70 focus:border-[#FF9F0A]'
+                        : linkedPerson
+                          ? 'border-[#30D158]/60 pr-7'
+                          : 'border-white/[0.09] focus:border-[#0A84FF]'
                   }`}
                 />
                 {linkedPerson && (
@@ -819,6 +897,7 @@ export function PeopleAIView({
                     onClick={() => {
                       setLinkPersonIds((m) => ({ ...m, [fid]: '' }))
                       setNameInputs((m) => ({ ...m, [fid]: '' }))
+                      clearCardError()
                     }}
                     title="연결된 기존 인물 해제"
                     aria-label="연결된 인물 해제"
@@ -879,6 +958,42 @@ export function PeopleAIView({
                   </div>
                 )}
               </div>
+              {crossSpeciesConflict && !proposalErrors[fid] && (
+                <div
+                  id={`proposal-conflict-${fid}`}
+                  role="alert"
+                  className="rounded-lg border border-[#FF9F0A]/35 bg-[#FF9F0A]/10 px-2.5 py-1.5 text-[11px] text-[#FFD60A] space-y-1"
+                >
+                  <p className="leading-snug">
+                    &lsquo;{crossSpeciesConflict.name}&rsquo;은(는) 이미{' '}
+                    <span className="font-semibold">{entityTypeNameKo(crossSpeciesConflict.entity_type)}</span>
+                    ({crossSpeciesConflict.photo_count.toLocaleString()}장)으로 등록되어 있습니다. 다른 이름을 입력하거나 기존 항목의 이름을 변경·삭제한 뒤 지정해 주세요.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={pending || labeling}
+                    onClick={() => {
+                      if (operation !== null || labeling) return
+                      if (entityFilter !== 'all') changeEntityFilter('all')
+                      setSubTab('people')
+                    }}
+                    className="text-[10px] font-medium text-[#64B5FF] hover:underline disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    등록된 목록으로 이동 →
+                  </button>
+                </div>
+              )}
+              {proposalErrors[fid] && (
+                <div
+                  id={`proposal-error-${fid}`}
+                  role="alert"
+                  className="rounded-lg border border-[#FF453A]/40 bg-[#FF453A]/12 px-2.5 py-1.5 text-[11px] text-[#FF8A80] flex items-start gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#FF453A]" />
+                  <span className="leading-snug flex-1">{proposalErrors[fid]}</span>
+                </div>
+              )}
+              </div>
             )
           })()}
           {(() => {
@@ -894,6 +1009,12 @@ export function PeopleAIView({
                 onChange={(e) => {
                   const nextId = e.target.value
                   setLinkPersonIds((m) => ({ ...m, [fid]: nextId }))
+                  setProposalErrors((prev) => {
+                    if (!(fid in prev)) return prev
+                    const next = { ...prev }
+                    delete next[fid]
+                    return next
+                  })
                   if (nextId) {
                     const found = sameSpeciesPeople.find((p) => String(p.id) === nextId)
                     setNameInputs((m) => ({ ...m, [fid]: found ? found.name : '' }))

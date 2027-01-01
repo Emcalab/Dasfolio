@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .ai_face import (
     build_representative_face_proposals,
+    cross_species_name_conflict_detail,
     find_existing_person_any_species,
     find_existing_person_id,
     normalize_person_name,
@@ -1948,9 +1949,12 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                     raise HTTPException(422)
                 conflict = find_existing_person_any_species(conn, name)
                 if conflict is not None:
-                    ex_pid, _ex_name, ex_et = conflict
+                    ex_pid, ex_name, ex_et = conflict
                     if ex_et != face_entity:
-                        raise HTTPException(409, detail="이미 다른 종류로 등록된 이름입니다.")
+                        raise HTTPException(
+                            409,
+                            detail=cross_species_name_conflict_detail(ex_name, ex_et),
+                        )
                     pid = ex_pid
                 else:
                     now = utcnow_iso()
