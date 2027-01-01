@@ -455,8 +455,18 @@ export interface MediaFilter {
   sort?: 'newest' | 'oldest'
 }
 
+export interface AlbumCategory {
+  id: number
+  name: string
+  color: string
+  sort_order: number
+  album_count?: number
+}
+
 export interface Album {
   rules?: { id: number; filter: MediaFilter; recursive: boolean }[]
+  categories?: AlbumCategory[]
+  category_ids?: number[]
   id: number
   name: string
   description: string

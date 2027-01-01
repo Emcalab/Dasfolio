@@ -43,6 +43,7 @@ import { isImeComposing } from './utils/keyboard'
 import { subscribeSharedEvents, type SharedEventSubscription } from './utils/sharedEvents'
 import { AddStorageModal } from './components/AddStorageModal'
 import { AIInstallProgressModal } from './components/AIInstallProgressModal'
+import { AlbumsSection } from './components/AlbumsSection'
 import { FooterStatusBar } from './components/FooterStatusBar'
 import { FolderTreeView, type PickedFolderMap } from './components/FolderTreeView'
 import { PublicShareModal } from './components/PublicShareModal'
@@ -137,6 +138,7 @@ import type {
   AIReadiness,
   AIWorkerStatus,
   Album,
+  AlbumCategory,
   DirectoryEntry,
   IndexerStatus,
   MediaFilter,
@@ -347,6 +349,14 @@ export default function App() {
     years: Array<{ year: number; count: number }>
   } | null>(null)
   const [albums, setAlbums] = useState<Album[]>([])
+  const [albumCategories, setAlbumCategories] = useState<AlbumCategory[]>([])
+  const [modalAlbumCategoryIds, setModalAlbumCategoryIds] = useState<number[]>([])
+  const applyAlbumsRes = useCallback((res: { albums: Album[]; categories?: AlbumCategory[] }) => {
+    setAlbums(res.albums)
+    if (Array.isArray(res.categories)) {
+      setAlbumCategories(res.categories)
+    }
+  }, [])
   const [albumInnerView, setAlbumInnerView] = useState<'all' | 'folders'>('all')
   const [albumFolders, setAlbumFolders] = useState<DirectoryEntry[]>([])
   const [smartCategories, setSmartCategories] = useState<SmartCategory[]>([])
@@ -966,17 +976,17 @@ export default function App() {
   const metaPendingRef = useRef(false)
 
   const refreshAlbumsMeta = useCallback(async () => {
-    try {
-      const [albRes, smartRes] = await Promise.all([
-        api.listAlbums(),
-        api.listSmartCategories(),
-      ])
-      setAlbums(albRes.albums)
-      setSmartCategories(smartRes.smart_categories)
-    } catch {
-      // ignore transient error
+    const [albRes, smartRes] = await Promise.allSettled([
+      api.listAlbums(),
+      api.listSmartCategories(),
+    ])
+    if (albRes.status === 'fulfilled') {
+      applyAlbumsRes(albRes.value)
     }
-  }, [])
+    if (smartRes.status === 'fulfilled') {
+      setSmartCategories(smartRes.value.smart_categories)
+    }
+  }, [applyAlbumsRes])
 
   const refreshAIStatus = useCallback(async () => {
     const reidAtStart = reidEvent.current
@@ -1000,11 +1010,11 @@ export default function App() {
       setIndexerStatus(idxRes)
       setAiStatus((prev) => (reidAtStart === reidEvent.current ? aiRes : { ...aiRes, reid: prev.reid }))
       if (aiRes.readiness) setAiReadiness(aiRes.readiness)
-      setAlbums(albRes.albums)
+      applyAlbumsRes(albRes)
     } catch {
       // ignore transient error
     }
-  }, [])
+  }, [applyAlbumsRes])
 
   const loadMetaState = useCallback(async () => {
     if (metaInFlightRef.current) {
@@ -1030,7 +1040,7 @@ export default function App() {
       setIndexerStatus(idxRes)
       setAiStatus((prev) => reidAtStart === reidEvent.current ? aiRes : { ...aiRes, reid: prev.reid })
       if (aiRes.readiness) setAiReadiness(aiRes.readiness)
-      setAlbums(albRes.albums)
+      applyAlbumsRes(albRes)
       setSmartCategories(smartRes.smart_categories)
       setTimelineBuckets(bucketRes.buckets || [])
       if (backupActRes && backupAtStart === backupEventRef.current) {
@@ -1391,7 +1401,7 @@ export default function App() {
     if (tab === 'directories') api.getDirectories().then((r) => setDirectories(r.directories)).catch(() => {})
     if (tab === 'explore') api.getFacets().then(setFacets).catch(() => {})
     if (tab === 'albums') {
-      api.listAlbums().then((r) => setAlbums(r.albums)).catch(() => {})
+      api.listAlbums().then((r) => applyAlbumsRes(r)).catch(() => {})
       api.listSmartCategories().then((r) => setSmartCategories(r.smart_categories)).catch(() => {})
     }
   }, [tab, effectiveFilter, semanticMode, loadMedia])
@@ -1868,7 +1878,7 @@ export default function App() {
     }
   }
 
-  async function handleCreateAlbum(albumName: string, description = '') {
+  async function handleCreateAlbum(albumName: string, description = '', categoryIds?: number[]) {
     if (creatingAlbumRef.current) return false
     const clean = albumName.trim()
     if (!clean) {
@@ -1879,9 +1889,12 @@ export default function App() {
     setCreatingAlbum(true)
     setAlbumFormError(null)
     try {
-      const created = await api.createAlbum(clean, description.trim())
+      const created =
+        categoryIds && categoryIds.length > 0
+          ? await api.createAlbum(clean, description.trim(), [], categoryIds)
+          : await api.createAlbum(clean, description.trim())
       const res = await api.listAlbums()
-      setAlbums(res.albums)
+      applyAlbumsRes(res)
       if (tab === 'directories' && created?.id != null) {
         setQuickTargetAlbumId(String(created.id))
         setLastAppendAlbumId(String(created.id))
@@ -1889,6 +1902,7 @@ export default function App() {
       setNewAlbumName('')
       setModalAlbumName('')
       setModalAlbumDesc('')
+      setModalAlbumCategoryIds([])
       setShowCreateAlbumModal(false)
       notify(`'${clean}' 앨범을 생성했습니다.`)
       return true
@@ -1915,7 +1929,7 @@ export default function App() {
     try {
       await api.updateAlbum(albumId, { name: clean })
       const res = await api.listAlbums()
-      setAlbums(res.albums)
+      applyAlbumsRes(res)
       setRenamingAlbumId(null)
       setRenamingAlbumName('')
       notify(`앨범 이름을 '${clean}'(으)로 변경했습니다.`)
@@ -1939,7 +1953,7 @@ export default function App() {
         )
       }
       const res = await api.listAlbums()
-      setAlbums(res.albums)
+      applyAlbumsRes(res)
       const albName = res.albums.find((a) => a.id === albumId)?.name || '앨범'
       notify(
         mediaId == null
@@ -1959,7 +1973,7 @@ export default function App() {
         prev.map((m) => (m.id === mediaId ? { ...m, exclude_from_cover: next ? 1 : 0 } : m)),
       )
       const res = await api.listAlbums()
-      setAlbums(res.albums)
+      applyAlbumsRes(res)
       notify(
         next
           ? '이 사진을 대시보드·앨범 대표사진 후보에서 제외했습니다.'
@@ -4589,295 +4603,55 @@ export default function App() {
         {/* Albums & Smart Categories */}
         {tab === 'albums' && (
           <div className="max-w-5xl mx-auto w-full px-7 py-6 space-y-8">
-            <section className="space-y-4">
-              <header className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-white/[0.07]">
-                <h1 className="text-[22px] font-semibold tracking-[-0.02em]">앨범</h1>
-                <div className="flex flex-wrap items-center gap-2">
-                  <div
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] border border-white/[0.07] px-2 py-1"
-                    title={`앨범 카드 크기 ${albumTileSize}px`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setAlbumTileSize((s) => Math.max(140, s - 20))}
-                      disabled={albumTileSize <= 140}
-                      aria-label="앨범 작게"
-                      className="p-0.5 rounded hover:bg-white/[0.1] text-[#98989D] hover:text-white disabled:opacity-35 transition"
-                    >
-                      <Minus className="w-3 h-3" />
-                    </button>
-                    <input
-                      type="range"
-                      min={140}
-                      max={340}
-                      step={20}
-                      value={albumTileSize}
-                      onChange={(e) => setAlbumTileSize(Number(e.target.value))}
-                      aria-label="앨범 크기 조절"
-                      className="w-20 accent-[#0A84FF] cursor-pointer h-1"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setAlbumTileSize((s) => Math.min(340, s + 20))}
-                      disabled={albumTileSize >= 340}
-                      aria-label="앨범 크게"
-                      className="p-0.5 rounded hover:bg-white/[0.1] text-[#98989D] hover:text-white disabled:opacity-35 transition"
-                    >
-                      <Plus className="w-3 h-3" />
-                    </button>
-                  </div>
-                  <input
-                    value={newAlbumName}
-                    onChange={(e) => setNewAlbumName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (isImeComposing(e)) return
-                      if (e.key === 'Enter' && newAlbumName.trim()) {
-                        handleCreateAlbum(newAlbumName)
-                      }
-                    }}
-                    placeholder="새 앨범 이름"
-                    className="rounded-lg bg-white/[0.06] border border-white/[0.08] px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
-                  />
-                  <button
-                    type="button"
-                    disabled={creatingAlbum}
-                    onClick={() => {
-                      if (newAlbumName.trim()) {
-                        handleCreateAlbum(newAlbumName)
-                      } else {
-                        setModalAlbumName('')
-                        setModalAlbumDesc('')
-                        setAlbumFormError(null)
-                        setShowCreateAlbumModal(true)
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1 transition"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    생성
-                  </button>
-                </div>
-              </header>
-
-              {albums.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-[#8E8E93] tabular-nums">총 {albums.length.toLocaleString()}개 앨범</span>
-                  <div
-                    role="group"
-                    aria-label="앨범 정렬"
-                    className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-[#111113] border border-white/[0.08] p-0.5"
-                  >
-                    {(
-                      [
-                        ['updated', '최근 수정순'],
-                        ['captured', '최근 촬영일순'],
-                        ['name', '이름순 (ㄱㄴㄷ)'],
-                        ['count', '사진 많은 순'],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        aria-pressed={albumSort === key}
-                        onClick={() => changeAlbumSort(key)}
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
-                          albumSort === key
-                            ? 'bg-[#0A84FF] text-white'
-                            : 'text-[#98989D] hover:text-white'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {albums.length === 0 ? (
-                <div className="rounded-xl border border-white/[0.07] bg-[#1B1B1F] px-6 py-10 text-center space-y-3">
-                  <Layers className="w-7 h-7 text-[#636366] mx-auto stroke-[1.5]" />
-                  <div className="space-y-1">
-                    <div className="text-sm font-medium text-[#F5F5F7]">아직 만든 앨범이 없습니다</div>
-                    <p className="text-xs text-[#98989D]">
-                      여행·가족·베스트컷 앨범을 만들고 원하는 사진들을 모아보세요.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModalAlbumName('')
-                      setModalAlbumDesc('')
-                      setAlbumFormError(null)
-                      setShowCreateAlbumModal(true)
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium transition"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    새 앨범 만들기
-                  </button>
-                </div>
-              ) : (
-              <div
-                className="grid gap-4"
-                style={{
-                  gridTemplateColumns: `repeat(auto-fill, minmax(${albumTileSize}px, 1fr))`,
-                }}
-              >
-                {displayedAlbums.map((a) => (
-                  <div key={a.id} className="group space-y-2 min-w-0">
-                    <div
-                      onClick={() => {
-                        albumScrollTopRef.current = window.scrollY || 0
-                        setAlbumInnerView('all')
-                        setRenamingAlbumId(null)
-                        setFilter({ album_id: a.id, stack_pairs: true })
-                        setTab('timeline')
-                      }}
-                      className="aspect-square rounded-lg bg-[#1C1C20] cursor-pointer overflow-hidden flex items-center justify-center"
-                    >
-                      {a.effective_cover_id ? (
-                        <img
-                          src={`/api/media/${a.effective_cover_id}/thumb`}
-                          alt={a.name}
-                          className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-300"
-                        />
-                      ) : (
-                        <ImageIcon className="w-7 h-7 text-[#636366]" />
-                      )}
-                    </div>
-                    <div className="flex items-start justify-between gap-2 px-0.5">
-                      <div className="min-w-0 flex-1">
-                        {renamingAlbumId === a.id ? (
-                          <div className="flex items-center gap-1">
-                            <input
-                              autoFocus
-                              aria-label={`${a.name} 새 이름`}
-                              value={renamingAlbumName}
-                              onChange={(e) => setRenamingAlbumName(e.target.value)}
-                              disabled={savingAlbumRename}
-                              onKeyDown={(e) => {
-                                if (isImeComposing(e)) return
-                                if (e.key === 'Enter') void handleSaveAlbumRename(a.id)
-                                else if (e.key === 'Escape') setRenamingAlbumId(null)
-                              }}
-                              className="min-w-0 flex-1 rounded bg-[#111113] border border-[#0A84FF] px-1.5 py-0.5 text-xs text-[#F5F5F7]"
-                            />
-                            <button
-                              type="button"
-                              disabled={savingAlbumRename || !renamingAlbumName.trim()}
-                              onClick={() => void handleSaveAlbumRename(a.id)}
-                              aria-label="앨범 이름 저장"
-                              className="p-1 rounded bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-40 text-white shrink-0"
-                            >
-                              <Check className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setRenamingAlbumId(null)}
-                              aria-label="앨범 이름 변경 취소"
-                              className="p-1 rounded bg-white/[0.08] hover:bg-white/[0.15] text-[#AEAEB2] shrink-0"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          </div>
-                        ) : (
-                          <div
-                            onClick={() => {
-                              albumScrollTopRef.current = window.scrollY || 0
-                              setAlbumInnerView('all')
-                              setRenamingAlbumId(null)
-                              setFilter({ album_id: a.id, stack_pairs: true })
-                              setTab('timeline')
-                            }}
-                            className="font-medium text-[13px] text-[#F5F5F7] hover:text-[#0A84FF] truncate cursor-pointer"
-                          >
-                            {a.name}
-                          </div>
-                        )}
-                        <div className="text-[11px] text-[#636366] tabular-nums">
-                          {a.item_count.toLocaleString()}항목
-                          {a.latest_captured_at && a.latest_captured_at.length >= 7
-                            ? ` · ${a.latest_captured_at.slice(0, 7)}`
-                            : ''}
-                        </div>
-                        {!!a.rules?.length && (
-                          <details className="mt-1 text-[11px] text-[#64B5FF]">
-                            <summary className="cursor-pointer">자동 추가 · {a.rules.length}개 조건</summary>
-                            {a.rules.map(rule => (
-                              <div key={rule.id} className="mt-2 break-all text-[#AEAEB2]">
-                                {describeFilterChips(rule.filter).map(c => c.label).join(' · ') || '필터'}
-                                {rule.recursive && ' (하위 포함)'}
-                                <button
-                                  type="button"
-                                  className="ml-1.5 text-[#64B5FF] hover:underline"
-                                  onClick={() => {
-                                    setEditRuleError(null)
-                                    setEditingAlbumRule({
-                                      albumId: a.id,
-                                      albumName: a.name,
-                                      ruleId: rule.id,
-                                      filter: { ...rule.filter },
-                                      recursive: Boolean(rule.recursive),
-                                    })
-                                  }}
-                                >
-                                  수정
-                                </button>
-                                <button className="ml-1.5 text-[#FF6961] hover:underline" onClick={async () => {
-                                  const ok = await confirmAction({
-                                    title: '자동 추가 중단',
-                                    message: '이 조건의 자동 추가를 중단할까요?\n기존 사진은 유지됩니다.',
-                                    confirmLabel: '연동 해제',
-                                    destructive: true,
-                                  })
-                                  if (!ok) return
-                                  try { await api.unlinkAlbum(a.id, rule.id); void refreshAlbumsMeta() }
-                                  catch { notify('연동을 해제하지 못했습니다.') }
-                                }}>연동 해제</button>
-                              </div>
-                            ))}
-                          </details>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRenamingAlbumId(a.id)
-                            setRenamingAlbumName(a.name)
-                          }}
-                          aria-label={`${a.name} 이름 변경`}
-                          title="앨범 이름 변경"
-                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#64B5FF] transition"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const ok = await confirmAction({
-                              title: '앨범 삭제',
-                              message: `'${a.name}' 앨범을 삭제할까요?\n사진 파일은 유지됩니다.`,
-                              confirmLabel: '삭제',
-                              destructive: true,
-                            })
-                            if (!ok) return
-                            await api.deleteAlbum(a.id)
-                            void refreshAlbumsMeta()
-                          }}
-                          aria-label={`${a.name} 삭제`}
-                          title="앨범 삭제"
-                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded hover:bg-white/[0.08] text-[#98989D] hover:text-[#FF453A] transition"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              )}
-            </section>
+            <AlbumsSection
+              albums={albums}
+              categories={albumCategories}
+              displayedAlbums={displayedAlbums}
+              albumSort={albumSort}
+              onChangeAlbumSort={changeAlbumSort}
+              albumTileSize={albumTileSize}
+              onChangeAlbumTileSize={setAlbumTileSize}
+              newAlbumName={newAlbumName}
+              onChangeNewAlbumName={setNewAlbumName}
+              creatingAlbum={creatingAlbum}
+              onCreateAlbum={handleCreateAlbum}
+              onOpenCreateAlbumModal={() => {
+                setModalAlbumName('')
+                setModalAlbumDesc('')
+                setModalAlbumCategoryIds([])
+                setAlbumFormError(null)
+                setShowCreateAlbumModal(true)
+              }}
+              renamingAlbumId={renamingAlbumId}
+              renamingAlbumName={renamingAlbumName}
+              savingAlbumRename={savingAlbumRename}
+              onStartRenameAlbum={(a) => {
+                setRenamingAlbumId(a.id)
+                setRenamingAlbumName(a.name)
+              }}
+              onChangeRenamingAlbumName={setRenamingAlbumName}
+              onSaveAlbumRename={handleSaveAlbumRename}
+              onCancelRenameAlbum={() => setRenamingAlbumId(null)}
+              onOpenAlbum={(a) => {
+                albumScrollTopRef.current = window.scrollY || 0
+                setAlbumInnerView('all')
+                setRenamingAlbumId(null)
+                setFilter({ album_id: a.id, stack_pairs: true })
+                setTab('timeline')
+              }}
+              onEditAlbumRule={(payload) => {
+                setEditRuleError(null)
+                setEditingAlbumRule(payload)
+              }}
+              onRefreshAlbums={refreshAlbumsMeta}
+              onNotify={notify}
+              confirmAction={confirmAction}
+              describeFilterLabel={(flt) =>
+                describeFilterChips(flt)
+                  .map((c) => c.label)
+                  .join(' · ') || '필터'
+              }
+            />
 
             <section className="space-y-3">
               <div className="flex items-baseline justify-between gap-2">
@@ -5547,7 +5321,7 @@ export default function App() {
                   }}
                   onKeyDown={(e) => {
                     if (isImeComposing(e)) return
-                    if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc)
+                    if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc, modalAlbumCategoryIds)
                   }}
                   placeholder="예: 2025 오키나와 여행"
                   className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
@@ -5591,12 +5365,45 @@ export default function App() {
                   onChange={(e) => setModalAlbumDesc(e.target.value)}
                   onKeyDown={(e) => {
                     if (isImeComposing(e)) return
-                    if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc)
+                    if (e.key === 'Enter') handleCreateAlbum(modalAlbumName, modalAlbumDesc, modalAlbumCategoryIds)
                   }}
                   placeholder="간단한 메모나 설명"
                   className="w-full rounded-lg bg-[#111113] border border-white/[0.1] px-3 py-2 text-[#F5F5F7] placeholder:text-[#636366] focus:outline-none focus:border-[#0A84FF]"
                 />
               </div>
+              {albumCategories.length > 0 && (
+                <div className="space-y-1.5">
+                  <label className="text-[#98989D] font-medium block">카테고리 (복수 선택 · 선택)</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {albumCategories.map((cat) => {
+                      const picked = modalAlbumCategoryIds.includes(cat.id)
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          aria-pressed={picked}
+                          onClick={() =>
+                            setModalAlbumCategoryIds((prev) =>
+                              prev.includes(cat.id) ? prev.filter((id) => id !== cat.id) : [...prev, cat.id],
+                            )
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] border transition ${
+                            picked
+                              ? 'bg-[#0A84FF] border-[#0A84FF] text-white font-medium'
+                              : 'bg-[#111113] border-white/[0.12] text-[#D1D1D6] hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: picked ? '#FFFFFF' : cat.color || '#0A84FF' }}
+                          />
+                          {cat.name}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
               {albumFormError && (
                 <div className="rounded-lg bg-[#FF453A]/12 border border-[#FF453A]/35 px-3 py-2 text-[11px] text-[#FF6961]">
                   {albumFormError}
@@ -5614,7 +5421,7 @@ export default function App() {
               <button
                 type="button"
                 disabled={creatingAlbum}
-                onClick={() => handleCreateAlbum(modalAlbumName, modalAlbumDesc)}
+                onClick={() => handleCreateAlbum(modalAlbumName, modalAlbumDesc, modalAlbumCategoryIds)}
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-50 text-white text-xs font-medium"
               >
                 {creatingAlbum && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
