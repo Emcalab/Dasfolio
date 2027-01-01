@@ -63,8 +63,8 @@ export const SETTINGS_TREE_GROUPS: readonly SettingsTreeGroup[] = [
       {
         id: 'ai',
         label: '로컬 AI 모델 · 임계값',
-        description: '얼굴 Re-ID·SigLIP 2·GeoCLIP 모델 설치 및 유사도 기준',
-        keywords: ['ai', '얼굴', '인물', 're-id', 'reid', 'siglip', 'geoclip', '모델', '임계값', '유사도'],
+        description: '얼굴 Re-ID·반려동물(고양이·강아지)·SigLIP 2·GeoCLIP 모델 설치 및 기준',
+        keywords: ['ai', '얼굴', '인물', 're-id', 'reid', 'siglip', 'geoclip', '모델', '임계값', '유사도', '반려동물', '고양이', '강아지', '펫', 'pet', 'cat', 'dog', 'dinov2'],
       },
     ],
   },

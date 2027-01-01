@@ -47,7 +47,7 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
 cp "$ROOT_DIR/backend/pyproject.toml" "$CONTENTS/Resources/backend/pyproject.toml"
 cp "$ROOT_DIR/backend/uv.lock" "$CONTENTS/Resources/backend/uv.lock"
 
-echo "==> 5. Compiling native Swift launcher (Apple Silicon arm64, macOS 13.0+)..."
+echo "==> 5. Compiling native Swift launcher & Apple Vision pet helper (Apple Silicon arm64, macOS 13.0+)..."
 /usr/bin/swiftc \
   -O \
   -target arm64-apple-macos13.0 \
@@ -56,6 +56,17 @@ echo "==> 5. Compiling native Swift launcher (Apple Silicon arm64, macOS 13.0+).
   -framework WebKit \
   "$ROOT_DIR/app/Sources/DasfolioApp.swift" \
   -o "$CONTENTS/MacOS/Dasfolio"
+
+/usr/bin/swiftc \
+  -O \
+  -target arm64-apple-macos13.0 \
+  -framework Foundation \
+  -framework CoreGraphics \
+  -framework CoreML \
+  -framework ImageIO \
+  -framework Vision \
+  "$ROOT_DIR/app/Sources/PetVisionHelper.swift" \
+  -o "$CONTENTS/MacOS/DasfolioPetVision"
 
 echo "==> 6. Writing Info.plist..."
 LOCK_HASH="$(shasum -a 256 "$ROOT_DIR/backend/uv.lock" | awk '{print substr($1,1,16)}')"
@@ -107,6 +118,7 @@ if [ "$DEV_MODE" = false ]; then
 fi
 
 echo "==> 7. Ad-hoc code signing Dasfolio.app..."
+/usr/bin/codesign --force --sign - "$CONTENTS/MacOS/DasfolioPetVision"
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo ""

@@ -244,10 +244,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     tokenize = 'unicode61'
 );
 
--- Phase 2 AI Readiness Tables (Face Re-ID + SigLIP 2 Scene Queue)
+-- Phase 2 AI Readiness Tables (Face Re-ID + SigLIP 2 Scene Queue + Opt-in Pet Re-ID)
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
+    name_norm TEXT,
+    entity_type TEXT NOT NULL DEFAULT 'person' CHECK(entity_type IN ('person', 'cat', 'dog')),
     cover_face_id INTEGER,
     hidden INTEGER NOT NULL DEFAULT 0,
     is_group INTEGER NOT NULL DEFAULT 0,
@@ -258,10 +260,17 @@ CREATE TABLE IF NOT EXISTS people (
 CREATE TABLE IF NOT EXISTS face_detections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    entity_type TEXT NOT NULL DEFAULT 'person' CHECK(entity_type IN ('person', 'cat', 'dog')),
     bbox_x REAL NOT NULL,
     bbox_y REAL NOT NULL,
     bbox_w REAL NOT NULL,
     bbox_h REAL NOT NULL,
+    body_bbox_x REAL,
+    body_bbox_y REAL,
+    body_bbox_w REAL,
+    body_bbox_h REAL,
+    crop_source TEXT NOT NULL DEFAULT 'face',
+    has_landmarks INTEGER NOT NULL DEFAULT 1,
     det_score REAL NOT NULL DEFAULT 0.0,
     blur_score REAL,
     pose_yaw REAL,
@@ -271,6 +280,8 @@ CREATE TABLE IF NOT EXISTS face_detections (
     match_score REAL,
     margin_score REAL,
     embedding_blob BLOB,
+    embedding_space TEXT,
+    embedding_dim INTEGER,
     created_at TEXT NOT NULL
 );
 
@@ -298,6 +309,22 @@ CREATE TABLE IF NOT EXISTS ai_media_state (
     scene_embedding_blob BLOB,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_pet_media_state (
+    media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    species TEXT NOT NULL CHECK(species IN ('cat', 'dog')),
+    stage TEXT NOT NULL DEFAULT 'pending' CHECK(stage IN ('pending', 'done', 'error')),
+    model_id TEXT,
+    embedding_space TEXT,
+    source_kind TEXT,
+    min_confidence REAL,
+    min_box_ratio REAL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (media_id, species)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_pet_state_species_stage
+    ON ai_pet_media_state(species, stage, media_id);
 
 -- Phase 3 External Sharing Readiness Table
 CREATE TABLE IF NOT EXISTS share_links (
@@ -509,6 +536,31 @@ class Database:
                 if "is_group" not in people_cols:
                     conn.execute("ALTER TABLE people ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0")
                     conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
+                if "entity_type" not in people_cols:
+                    conn.execute(
+                        "ALTER TABLE people ADD COLUMN entity_type TEXT NOT NULL DEFAULT 'person' CHECK(entity_type IN ('person', 'cat', 'dog'))"
+                    )
+                    conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
+                if "name_norm" not in people_cols:
+                    conn.execute("ALTER TABLE people ADD COLUMN name_norm TEXT")
+                    conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
+
+                face_cols = {r["name"] for r in conn.execute("PRAGMA table_info(face_detections)")}
+                for col_name, col_ddl in (
+                    ("entity_type", "TEXT NOT NULL DEFAULT 'person' CHECK(entity_type IN ('person', 'cat', 'dog'))"),
+                    ("body_bbox_x", "REAL"),
+                    ("body_bbox_y", "REAL"),
+                    ("body_bbox_w", "REAL"),
+                    ("body_bbox_h", "REAL"),
+                    ("crop_source", "TEXT NOT NULL DEFAULT 'face'"),
+                    ("has_landmarks", "INTEGER NOT NULL DEFAULT 1"),
+                    ("embedding_space", "TEXT"),
+                    ("embedding_dim", "INTEGER"),
+                ):
+                    if col_name not in face_cols:
+                        conn.execute(f"ALTER TABLE face_detections ADD COLUMN {col_name} {col_ddl}")
+                        conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
+
                 proto_cols = {r["name"] for r in conn.execute("PRAGMA table_info(face_prototypes)")}
                 if "outlier_dismissed" not in proto_cols:
                     conn.execute("ALTER TABLE face_prototypes ADD COLUMN outlier_dismissed INTEGER NOT NULL DEFAULT 0")
@@ -524,6 +576,206 @@ class Database:
                         """
                     )
                     conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
+
+                # Backfill people.name_norm safely (merging any legacy same-name visible duplicates first)
+                import unicodedata
+
+                existing_people = conn.execute(
+                    """
+                    SELECT p.id, p.name, p.name_norm, p.entity_type, p.cover_face_id, p.hidden,
+                           (SELECT COUNT(*) FROM face_detections f WHERE f.person_id = p.id) AS face_cnt
+                    FROM people p
+                    ORDER BY face_cnt DESC, p.id ASC
+                    """
+                ).fetchall()
+                seen_visible_norm: dict[str, tuple[int, str, int | None]] = {}
+                now_norm = utcnow_iso()
+                for pr in existing_people:
+                    pid = int(pr["id"])
+                    clean_name = unicodedata.normalize("NFC", str(pr["name"] or "")).strip()
+                    norm_key = clean_name.casefold()
+                    etype = str(pr["entity_type"] or "person")
+                    is_hidden = int(pr["hidden"] or 0) != 0
+                    if not is_hidden and norm_key:
+                        prev = seen_visible_norm.get(norm_key)
+                        if prev is not None and prev[1] == etype:
+                            primary_id, _pet, primary_cover = prev
+                            if not primary_cover and pr["cover_face_id"]:
+                                conn.execute(
+                                    "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
+                                    (pr["cover_face_id"], now_norm, primary_id),
+                                )
+                                seen_visible_norm[norm_key] = (primary_id, etype, int(pr["cover_face_id"]))
+                            conn.execute(
+                                "UPDATE face_detections SET person_id = ? WHERE person_id = ?",
+                                (primary_id, pid),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO face_prototypes (person_id, face_id, is_primary, added_by, outlier_dismissed, created_at)
+                                SELECT ?, face_id, 0, added_by, COALESCE(outlier_dismissed, 0), created_at
+                                FROM face_prototypes WHERE person_id = ?
+                                ON CONFLICT(person_id, face_id) DO UPDATE SET
+                                    outlier_dismissed = MAX(outlier_dismissed, excluded.outlier_dismissed)
+                                """,
+                                (primary_id, pid),
+                            )
+                            conn.execute("DELETE FROM people WHERE id = ?", (pid,))
+                            continue
+                        if prev is not None:
+                            # Cross-species duplicate in malformed DB: disambiguate safely without colliding
+                            base_name = clean_name
+                            cand_name = f"{base_name} ({etype}#{pid})"
+                            cand_norm = cand_name.casefold()
+                            suffix_n = 2
+                            while cand_norm in seen_visible_norm:
+                                cand_name = f"{base_name} ({etype}#{pid}-{suffix_n})"
+                                cand_norm = cand_name.casefold()
+                                suffix_n += 1
+                            clean_name = cand_name
+                            norm_key = cand_norm
+                            conn.execute(
+                                "UPDATE people SET name = ?, name_norm = ?, updated_at = ? WHERE id = ?",
+                                (clean_name, norm_key, now_norm, pid),
+                            )
+                        elif pr["name_norm"] != norm_key:
+                            conn.execute(
+                                "UPDATE people SET name_norm = ? WHERE id = ?",
+                                (norm_key, pid),
+                            )
+                        seen_visible_norm[norm_key] = (
+                            pid,
+                            etype,
+                            int(pr["cover_face_id"]) if pr["cover_face_id"] is not None else None,
+                        )
+                    elif pr["name_norm"] != (norm_key or None):
+                        conn.execute(
+                            "UPDATE people SET name_norm = ? WHERE id = ?",
+                            (norm_key or None, pid),
+                        )
+
+                # Post-migration indexes & DB-level cross-species + immutability integrity triggers
+                # Executed via conn.execute() inside the active BEGIN IMMEDIATE transaction (never executescript!)
+                for ddl_stmt in (
+                    """CREATE INDEX IF NOT EXISTS idx_people_entity_type
+                        ON people(entity_type, hidden)""",
+                    """CREATE UNIQUE INDEX IF NOT EXISTS idx_people_visible_name_norm
+                        ON people(name_norm)
+                        WHERE hidden = 0 AND name_norm IS NOT NULL AND name_norm != ''""",
+                    """CREATE INDEX IF NOT EXISTS idx_face_det_entity_match
+                        ON face_detections(entity_type, match_state, person_id)""",
+                    """CREATE INDEX IF NOT EXISTS idx_face_proposal_entity_rank
+                        ON face_detections(entity_type, quality_pass DESC, det_score DESC, id)
+                        WHERE match_state = 'unassigned' AND person_id IS NULL AND embedding_blob IS NOT NULL""",
+                    "DROP TRIGGER IF EXISTS directory_face_detections_UPDATE",
+                    """CREATE TRIGGER directory_face_detections_UPDATE
+                    AFTER UPDATE OF media_id,entity_type,match_state,person_id,embedding_blob,embedding_space,quality_pass,det_score,blur_score,pose_yaw,bbox_x,bbox_y,bbox_w,bbox_h ON face_detections
+                    WHEN (
+                        OLD.media_id IS NOT NEW.media_id OR OLD.entity_type IS NOT NEW.entity_type
+                        OR OLD.match_state IS NOT NEW.match_state OR OLD.person_id IS NOT NEW.person_id
+                        OR OLD.embedding_blob IS NOT NEW.embedding_blob OR OLD.embedding_space IS NOT NEW.embedding_space
+                        OR OLD.quality_pass IS NOT NEW.quality_pass OR OLD.det_score IS NOT NEW.det_score
+                        OR OLD.blur_score IS NOT NEW.blur_score OR OLD.pose_yaw IS NOT NEW.pose_yaw
+                        OR OLD.bbox_x IS NOT NEW.bbox_x OR OLD.bbox_y IS NOT NEW.bbox_y
+                        OR OLD.bbox_w IS NOT NEW.bbox_w OR OLD.bbox_h IS NOT NEW.bbox_h
+                    )
+                    BEGIN
+                        UPDATE face_directory_state SET dirty=1 WHERE id=1 AND dirty<>1;
+                    END""",
+                    "DROP TRIGGER IF EXISTS directory_people_UPDATE",
+                    """CREATE TRIGGER directory_people_UPDATE
+                    AFTER UPDATE OF name,name_norm,entity_type,cover_face_id,hidden,is_group,updated_at ON people
+                    WHEN (
+                        OLD.name IS NOT NEW.name OR OLD.name_norm IS NOT NEW.name_norm
+                        OR OLD.entity_type IS NOT NEW.entity_type OR OLD.cover_face_id IS NOT NEW.cover_face_id
+                        OR OLD.hidden IS NOT NEW.hidden OR OLD.is_group IS NOT NEW.is_group
+                        OR OLD.updated_at IS NOT NEW.updated_at
+                    )
+                    BEGIN
+                        UPDATE face_directory_state SET dirty=1 WHERE id=1 AND dirty<>1;
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_people_entity_immutable
+                    BEFORE UPDATE OF entity_type ON people
+                    WHEN OLD.entity_type != NEW.entity_type
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type is immutable');
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_face_entity_immutable
+                    BEFORE UPDATE OF entity_type ON face_detections
+                    WHEN OLD.entity_type != NEW.entity_type
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type is immutable');
+                    END""",
+                    "DROP TRIGGER IF EXISTS enforce_people_name_norm_insert",
+                    "DROP TRIGGER IF EXISTS enforce_people_name_norm_update",
+                    """CREATE TRIGGER enforce_people_name_norm_insert
+                    BEFORE INSERT ON people
+                    WHEN NEW.hidden = 0 AND trim(COALESCE(NEW.name, '')) = ''
+                    BEGIN
+                        SELECT RAISE(ABORT, 'visible people require non-empty name');
+                    END""",
+                    """CREATE TRIGGER enforce_people_name_norm_update
+                    BEFORE UPDATE OF name, name_norm, hidden ON people
+                    WHEN NEW.hidden = 0 AND trim(COALESCE(NEW.name, '')) = ''
+                    BEGIN
+                        SELECT RAISE(ABORT, 'visible people require non-empty name');
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS autofill_people_name_norm_insert
+                    AFTER INSERT ON people
+                    WHEN NEW.hidden = 0 AND (NEW.name_norm IS NULL OR trim(NEW.name_norm) = '')
+                    BEGIN
+                        UPDATE people SET name_norm = lower(trim(NEW.name)) WHERE id = NEW.id;
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS autofill_people_name_norm_update
+                    AFTER UPDATE OF name, name_norm, hidden ON people
+                    WHEN NEW.hidden = 0 AND (NEW.name_norm IS NULL OR trim(NEW.name_norm) = '')
+                    BEGIN
+                        UPDATE people SET name_norm = lower(trim(NEW.name)) WHERE id = NEW.id;
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_face_person_entity_insert
+                    BEFORE INSERT ON face_detections
+                    WHEN NEW.person_id IS NOT NULL
+                     AND COALESCE((SELECT entity_type FROM people WHERE id = NEW.person_id), '') != NEW.entity_type
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type mismatch between face_detections and people');
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_face_person_entity_update
+                    BEFORE UPDATE OF person_id, entity_type ON face_detections
+                    WHEN NEW.person_id IS NOT NULL
+                     AND COALESCE((SELECT entity_type FROM people WHERE id = NEW.person_id), '') != NEW.entity_type
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type mismatch between face_detections and people');
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_prototype_entity_insert
+                    BEFORE INSERT ON face_prototypes
+                    WHEN COALESCE((SELECT entity_type FROM people WHERE id = NEW.person_id), '')
+                      != COALESCE((SELECT entity_type FROM face_detections WHERE id = NEW.face_id), '')
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type mismatch in face_prototypes');
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_prototype_entity_update
+                    BEFORE UPDATE OF person_id, face_id ON face_prototypes
+                    WHEN COALESCE((SELECT entity_type FROM people WHERE id = NEW.person_id), '')
+                      != COALESCE((SELECT entity_type FROM face_detections WHERE id = NEW.face_id), '')
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type mismatch in face_prototypes');
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_people_cover_entity_insert
+                    BEFORE INSERT ON people
+                    WHEN NEW.cover_face_id IS NOT NULL
+                     AND COALESCE((SELECT entity_type FROM face_detections WHERE id = NEW.cover_face_id), '') != NEW.entity_type
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type mismatch in people.cover_face_id');
+                    END""",
+                    """CREATE TRIGGER IF NOT EXISTS enforce_people_cover_entity_update
+                    BEFORE UPDATE OF cover_face_id, entity_type ON people
+                    WHEN NEW.cover_face_id IS NOT NULL
+                     AND COALESCE((SELECT entity_type FROM face_detections WHERE id = NEW.cover_face_id), '') != NEW.entity_type
+                    BEGIN
+                        SELECT RAISE(ABORT, 'entity_type mismatch in people.cover_face_id');
+                    END""",
+                ):
+                    conn.execute(ddl_stmt)
                 # Seed storage_inventory_state once for pre-existing storages that already completed indexing
                 now_seed = utcnow_iso()
                 conn.execute(
@@ -569,6 +821,72 @@ class Database:
                             self.refresh_fts_for_media(conn, row["id"])
                 if conn.execute("INSERT OR IGNORE INTO catalog_migrations VALUES ('face_action_history_backfill_v1')").rowcount:
                     backfill_existing_prototypes(conn)
+                if conn.execute("INSERT OR IGNORE INTO catalog_migrations VALUES ('pet_entity_embedding_provenance_v1')").rowcount:
+                    from .ai_models import embedding_space_for_model
+
+                    face_mid_row = conn.execute(
+                        "SELECT value_json FROM app_settings WHERE key = 'face_model_id'"
+                    ).fetchone()
+                    active_face_model = "buffalo_l"
+                    if face_mid_row:
+                        try:
+                            active_face_model = str(json.loads(face_mid_row["value_json"]) or "buffalo_l")
+                        except Exception:
+                            active_face_model = "buffalo_l"
+                    face_space = embedding_space_for_model("face", active_face_model)
+                    # Clear ignored blobs so legacy pre-switch ignored faces cannot restore stale vectors on undo
+                    conn.execute(
+                        """
+                        UPDATE face_detections
+                        SET embedding_blob = NULL, embedding_space = NULL, embedding_dim = NULL
+                        WHERE match_state = 'ignored'
+                        """
+                    )
+                    # Only stamp finite, nonzero-norm 512-dim ArcFace blobs; quarantine invalid or non-512 blobs
+                    import numpy as _np
+
+                    legacy_rows = conn.execute(
+                        """
+                        SELECT id, media_id, embedding_blob
+                        FROM face_detections
+                        WHERE entity_type = 'person'
+                          AND match_state != 'ignored'
+                          AND embedding_blob IS NOT NULL
+                          AND embedding_space IS NULL
+                        """
+                    ).fetchall()
+                    valid_fids: list[tuple[str, int]] = []
+                    invalid_fids: list[tuple[int]] = []
+                    invalid_mids: set[int] = set()
+                    for lr in legacy_rows:
+                        blob = lr["embedding_blob"]
+                        ok_blob = False
+                        if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) == 2048:
+                            vec = _np.frombuffer(blob, dtype=_np.float32)
+                            if vec.size == 512 and bool(_np.all(_np.isfinite(vec))):
+                                norm = float(_np.linalg.norm(vec))
+                                if _np.isfinite(norm) and norm > 1e-6:
+                                    ok_blob = True
+                        if ok_blob:
+                            valid_fids.append((face_space, int(lr["id"])))
+                        else:
+                            invalid_fids.append((int(lr["id"]),))
+                            invalid_mids.add(int(lr["media_id"]))
+                    if valid_fids:
+                        conn.executemany(
+                            "UPDATE face_detections SET embedding_space = ?, embedding_dim = 512 WHERE id = ?",
+                            valid_fids,
+                        )
+                    if invalid_fids:
+                        conn.executemany(
+                            "UPDATE face_detections SET embedding_blob = NULL, embedding_space = NULL, embedding_dim = NULL WHERE id = ?",
+                            invalid_fids,
+                        )
+                        conn.executemany(
+                            "UPDATE ai_media_state SET face_stage = 'pending' WHERE media_id = ?",
+                            [(m,) for m in invalid_mids],
+                        )
+                    conn.execute("UPDATE face_directory_state SET dirty=1 WHERE id=1")
                 conn.commit()
             finally:
                 conn.close()
@@ -694,13 +1012,43 @@ class Database:
                 pass
         return RuntimeSettings(**merge_settings_dict(defaults, stored))
 
-    def save_runtime_settings(self, updates: dict[str, Any]) -> RuntimeSettings:
-        current = self.get_runtime_settings().model_dump()
-        merged = merge_settings_dict(current, updates)
-        validated = RuntimeSettings(**merged)
+    def save_runtime_settings(
+        self,
+        updates: dict[str, Any],
+        *,
+        allow_model_ids: bool = False,
+    ) -> RuntimeSettings:
+        """Atomically read, merge, validate, and persist runtime settings inside a single write lock.
+
+        Model ID keys are excluded unless allow_model_ids=True so concurrent ordinary settings writes
+        can never silently overwrite an atomic /api/ai/models/switch transaction.
+        """
+        _model_keys = {"face_model_id", "scene_model_id", "geo_model_id", "pet_model_id"}
+        safe_updates = (
+            dict(updates)
+            if allow_model_ids
+            else {k: v for k, v in updates.items() if k not in _model_keys}
+        )
+        defaults = RuntimeSettings().model_dump()
         now = utcnow_iso()
         with self.write() as conn:
-            for k, v in validated.model_dump().items():
+            rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
+            stored: dict[str, Any] = {}
+            for row in rows:
+                try:
+                    stored[row["key"]] = json.loads(row["value_json"])
+                except Exception:
+                    pass
+            current = RuntimeSettings(**merge_settings_dict(defaults, stored)).model_dump()
+            merged = merge_settings_dict(current, safe_updates)
+            validated = RuntimeSettings(**merged)
+            validated_dump = validated.model_dump()
+            keys_to_write = (
+                validated_dump.keys()
+                if allow_model_ids
+                else [k for k in validated_dump.keys() if k not in _model_keys]
+            )
+            for k in keys_to_write:
                 conn.execute(
                     """
                     INSERT INTO app_settings (key, value_json, updated_at)
@@ -709,7 +1057,7 @@ class Database:
                         value_json = excluded.value_json,
                         updated_at = excluded.updated_at
                     """,
-                    (k, json.dumps(v, ensure_ascii=False), now),
+                    (k, json.dumps(validated_dump[k], ensure_ascii=False), now),
                 )
         return validated
 

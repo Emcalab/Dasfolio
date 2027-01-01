@@ -31,12 +31,18 @@ from . import __version__
 from .ai_face import (
     build_representative_face_proposals,
     deduplicate_same_name_people,
+    find_existing_person_any_species,
     find_existing_person_id,
     get_face_engine,
     normalize_person_name,
     run_high_precision_reid,
 )
 from .ai_geo import get_geo_engine
+from .ai_pet import (
+    close_pet_vision_worker,
+    get_pet_embedding_engine,
+    get_pet_runtime_info,
+)
 from .ai_models import (
     AIModelLifecycleManager,
     build_model_comparison,
@@ -152,6 +158,7 @@ class AppState:
         self.model_lifecycle: AIModelLifecycleManager = AIModelLifecycleManager(
             emit_cb=lambda payload: self.broadcaster.publish("ai_readiness", payload)
         )
+        self.ai_worker._model_lifecycle = self.model_lifecycle
         self.storage_coord: StorageOperationCoordinator = StorageOperationCoordinator()
         self.workspace_manager: WorkspaceManager = WorkspaceManager(
             owner_db_getter=lambda: self.db,
@@ -462,12 +469,13 @@ class ExportBackupReq(BaseModel):
 
 
 class AIStartReq(BaseModel):
-    mode: Literal["both", "face", "scene", "geo", "all"] = "both"
+    mode: Literal["both", "face", "scene", "geo", "pet", "all"] = "both"
     storage_id: int | None = None
     year: int | None = None
     dir_path: str | None = None
     reprocess_errors: bool = False
     reprocess_all_geo: bool = False
+    reprocess_all_pet: bool = False
 
 
 class FaceLabelReq(BaseModel):
@@ -511,14 +519,14 @@ class PersonMergeReq(BaseModel):
 
 
 class ModelActionReq(BaseModel):
-    kind: Literal["face", "scene", "geo"]
+    kind: Literal["face", "scene", "geo", "pet"]
     target_model_id: str
     reembed_now: bool = True
     download_now: bool = True
 
 
 class ModelInstallReq(BaseModel):
-    kind: Literal["both", "face", "scene", "geo", "all"] = "both"
+    kind: Literal["both", "face", "scene", "geo", "pet", "all"] = "both"
 
 
 class PublicShareConfigReq(BaseModel):
@@ -574,7 +582,7 @@ def create_app(
                 try:
                     rt = state.db.get_runtime_settings()
                     readiness = state.model_lifecycle.get_readiness(
-                        rt.face_model_id, rt.scene_model_id, rt.geo_model_id
+                        rt.face_model_id, rt.scene_model_id, rt.geo_model_id, rt.pet_model_id
                     )
                     if not (readiness.get("scene") or {}).get("ready"):
                         return
@@ -609,6 +617,7 @@ def create_app(
                     state.ai_worker.stop_and_wait(timeout=10.0)
                 except Exception:
                     pass
+            close_pet_vision_worker()
             if state.indexer.is_running():
                 state.indexer.request_safe_eject()
             else:
@@ -994,15 +1003,37 @@ def create_app(
     @app.patch("/api/settings/runtime", dependencies=[Depends(require_access)])
     def patch_runtime_settings(payload: dict[str, Any]) -> dict[str, Any]:
         previous = state.db.get_runtime_settings().model_dump()
+        for mk in ("face_model_id", "scene_model_id", "geo_model_id", "pet_model_id"):
+            if mk in payload and payload[mk] != previous.get(mk):
+                raise HTTPException(
+                    status_code=400,
+                    detail="AI 모델 변경은 전용 모델 교체 API(/api/ai/models/switch)를 사용해 주세요.",
+                )
         updated = state.db.save_runtime_settings(payload)
+        updated_dict = updated.model_dump()
+        face_changed = any(k.startswith("face_reid_") and previous.get(k) != updated_dict.get(k) for k in updated_dict)
+        pet_changed = any(
+            (k.startswith("pet_reid_") or k == "pet_auto_confirm_enabled") and previous.get(k) != updated_dict.get(k)
+            for k in updated_dict
+        )
         reid_stats = None
-        if any(k.startswith("face_reid_") and previous.get(k) != v for k,v in updated.model_dump().items()):
+        reid_entities: list[str] = []
+        if face_changed:
+            reid_entities.append("person")
+        if pet_changed:
+            reid_entities.extend(updated.enabled_pet_species())
+        if reid_entities:
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=updated.face_reid_auto_threshold,
                 review_threshold=updated.face_reid_review_threshold,
                 margin_threshold=updated.face_reid_margin_threshold,
+                entity_types=tuple(reid_entities),
+                pet_auto_confirm_enabled=updated.pet_auto_confirm_enabled,
+                pet_auto_threshold=updated.pet_reid_auto_threshold,
+                pet_review_threshold=updated.pet_reid_review_threshold,
+                pet_margin_threshold=updated.pet_reid_margin_threshold,
             )
-        return {"runtime": updated.model_dump(), "reid": reid_stats}
+        return {"runtime": updated_dict, "reid": reid_stats}
 
     @app.patch("/api/settings/bootstrap", dependencies=[Depends(require_access)])
     def patch_bootstrap_settings(
@@ -2263,6 +2294,7 @@ def create_app(
         stacks_stopped = state.db.stop_background()
         closed_streams = state.broadcaster.close_all()
         ai_stopped = state.ai_worker.stop_and_wait(timeout=5.0)
+        close_pet_vision_worker()
         idx_res = state.indexer.request_safe_eject(wait_timeout=6.0)
         # Safety watchdog: if SIGTERM never arrives within 20s, auto-resume so this server can never stay wedged.
         state.schedule_shutdown_watchdog(delay_sec=20.0)
@@ -2325,6 +2357,7 @@ def create_app(
                     rt.face_model_id,
                     rt.scene_model_id,
                     rt.geo_model_id,
+                    rt.pet_model_id,
                 )
                 init_ready = {
                     "type": "ai_readiness",
@@ -2916,7 +2949,9 @@ def create_app(
 
             face_rows = conn.execute(
                 """
-                SELECT f.id, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
+                SELECT f.id, COALESCE(f.entity_type, 'person') AS entity_type,
+                       f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
+                       f.crop_source, f.has_landmarks,
                        f.det_score, f.blur_score, f.pose_yaw, f.quality_pass,
                        f.person_id, p.name AS person_name,
                        f.match_state, f.match_score, f.margin_score
@@ -3956,7 +3991,7 @@ def create_app(
     def _get_current_readiness() -> dict[str, Any]:
         rt = state.db.get_runtime_settings()
         return state.model_lifecycle.get_readiness(
-            rt.face_model_id, rt.scene_model_id, rt.geo_model_id
+            rt.face_model_id, rt.scene_model_id, rt.geo_model_id, rt.pet_model_id
         )
 
     @app.get("/api/ai/status", dependencies=[Depends(require_access)])
@@ -3968,6 +4003,7 @@ def create_app(
     @app.get("/api/ai/models", dependencies=[Depends(require_access)])
     def list_ai_models() -> dict[str, Any]:
         settings = state.db.get_runtime_settings()
+        enabled_species = settings.enabled_pet_species()
         with state.db.read() as conn:
             row = conn.execute(
                 """
@@ -3978,47 +4014,77 @@ def create_app(
                 FROM ai_media_state
                 """
             ).fetchone()
+            if enabled_species:
+                sp_ph = ",".join("?" for _ in enabled_species)
+                pet_done = int(
+                    conn.execute(
+                        f"SELECT COUNT(DISTINCT media_id) FROM ai_pet_media_state WHERE species IN ({sp_ph}) AND stage = 'done'",
+                        enabled_species,
+                    ).fetchone()[0]
+                )
+            else:
+                pet_done = int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT media_id) FROM ai_pet_media_state WHERE stage = 'done'"
+                    ).fetchone()[0]
+                )
         return {
             "active": {
                 "face_model_id": settings.face_model_id,
                 "scene_model_id": settings.scene_model_id,
                 "geo_model_id": settings.geo_model_id,
+                "pet_model_id": settings.pet_model_id,
             },
             "readiness": state.model_lifecycle.get_readiness(
-                settings.face_model_id, settings.scene_model_id, settings.geo_model_id
+                settings.face_model_id,
+                settings.scene_model_id,
+                settings.geo_model_id,
+                settings.pet_model_id,
             ),
             "affected_counts": {
                 "face": int(row["face_done"] or 0) if row else 0,
                 "scene": int(row["scene_done"] or 0) if row else 0,
                 "geo": int(row["geo_done"] or 0) if row else 0,
+                "pet": pet_done,
             },
             "face_models": serialize_catalog("face", settings.face_model_id),
             "scene_models": serialize_catalog("scene", settings.scene_model_id),
             "geo_models": serialize_catalog("geo", settings.geo_model_id),
+            "pet_models": serialize_catalog("pet", settings.pet_model_id),
         }
 
     @app.get("/api/ai/models/compare", dependencies=[Depends(require_access)])
     def compare_ai_models(
-        kind: Literal["face", "scene", "geo"],
+        kind: Literal["face", "scene", "geo", "pet"],
         target_model_id: str,
     ) -> dict[str, Any]:
         settings = state.db.get_runtime_settings()
-        current_id = (
-            settings.face_model_id
-            if kind == "face"
-            else (settings.geo_model_id if kind == "geo" else settings.scene_model_id)
-        )
+        if kind == "face":
+            current_id = settings.face_model_id
+        elif kind == "scene":
+            current_id = settings.scene_model_id
+        elif kind == "geo":
+            current_id = settings.geo_model_id
+        elif kind == "pet":
+            current_id = settings.pet_model_id
+        else:
+            raise HTTPException(status_code=400, detail=f"지원하지 않는 모델 종류입니다: {kind}")
+
         with state.db.read() as conn:
-            col = (
-                "face_stage"
-                if kind == "face"
-                else ("geoclip_stage" if kind == "geo" else "scene_stage")
-            )
-            affected = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM ai_media_state WHERE {col} = 'done'"
-                ).fetchone()[0]
-            )
+            if kind == "pet":
+                affected = int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT media_id) FROM ai_pet_media_state WHERE stage = 'done'"
+                    ).fetchone()[0]
+                )
+            else:
+                col_map = {"face": "face_stage", "scene": "scene_stage", "geo": "geoclip_stage"}
+                col = col_map[kind]
+                affected = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM ai_media_state WHERE {col} = 'done'"
+                    ).fetchone()[0]
+                )
         try:
             return build_model_comparison(kind, current_id, target_model_id, affected)
         except ValueError as exc:
@@ -4027,11 +4093,14 @@ def create_app(
     def _emit_readiness_now() -> dict[str, Any]:
         rt_now = state.db.get_runtime_settings()
         return state.model_lifecycle.emit(
-            rt_now.face_model_id, rt_now.scene_model_id, rt_now.geo_model_id
+            rt_now.face_model_id,
+            rt_now.scene_model_id,
+            rt_now.geo_model_id,
+            rt_now.pet_model_id,
         )
 
     def _load_model_with_progress(
-        kind: Literal["face", "scene", "geo"],
+        kind: Literal["face", "scene", "geo", "pet"],
         model_id: str,
         op_state: Literal["installing", "updating"] = "installing",
     ) -> None:
@@ -4160,7 +4229,11 @@ def create_app(
                         else (
                             "MPS 100K GPS 갤러리 임베딩 사전 계산 중..."
                             if kind == "geo"
-                            else "MPS BF16 메모리 적재 및 텍스트 임베딩 준비 중..."
+                            else (
+                                "Apple Vision + DINOv2-Reg 엔진 워밍업 중..."
+                                if kind == "pet"
+                                else "MPS BF16 메모리 적재 및 텍스트 임베딩 준비 중..."
+                            )
                         ),
                         percent=warm_pct,
                         message=f"{label} 엔진 워밍업 중 ({warm_pct:.0f}%)...",
@@ -4202,8 +4275,12 @@ def create_app(
                 get_face_engine()._ensure_loaded(model_id=model_id)
             elif kind == "geo":
                 get_geo_engine()._ensure_loaded(model_id=model_id)
-            else:
+            elif kind == "pet":
+                get_pet_embedding_engine()._ensure_loaded(model_id=model_id)
+            elif kind == "scene":
                 get_scene_engine()._ensure_loaded(model_id=model_id)
+            else:
+                raise ValueError(f"지원하지 않는 모델 종류입니다: {kind}")
             elapsed = time.monotonic() - t0
             final_bytes = inspect_local_model(kind, model_id)["disk_bytes"]
             final_mb = final_bytes / (1024 * 1024)
@@ -4245,18 +4322,20 @@ def create_app(
         import threading
 
         settings = state.db.get_runtime_settings()
-        kinds: list[Literal["face", "scene", "geo"]] = (
-            ["face", "scene", "geo"]
+        kinds: list[Literal["face", "scene", "geo", "pet"]] = (
+            ["face", "scene", "geo", "pet"]
             if req.kind == "all"
             else (["face", "scene"] if req.kind == "both" else [req.kind])
         )
-        to_install: list[tuple[Literal["face", "scene", "geo"], str]] = []
+        model_id_map = {
+            "face": settings.face_model_id,
+            "scene": settings.scene_model_id,
+            "geo": settings.geo_model_id,
+            "pet": settings.pet_model_id,
+        }
+        to_install: list[tuple[Literal["face", "scene", "geo", "pet"], str]] = []
         for k in kinds:
-            mid = (
-                settings.face_model_id
-                if k == "face"
-                else (settings.geo_model_id if k == "geo" else settings.scene_model_id)
-            )
+            mid = model_id_map[k]
             if not inspect_local_model(k, mid)["downloaded"]:
                 to_install.append((k, mid))
 
@@ -4330,29 +4409,45 @@ def create_app(
                 detail="진행 중인 AI 작업이 아직 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.",
             )
 
-        setting_key = (
-            "face_model_id"
-            if req.kind == "face"
-            else ("geo_model_id" if req.kind == "geo" else "scene_model_id")
-        )
-        updated_settings = state.db.save_runtime_settings({setting_key: req.target_model_id})
+        setting_key_map = {
+            "face": "face_model_id",
+            "scene": "scene_model_id",
+            "geo": "geo_model_id",
+            "pet": "pet_model_id",
+        }
+        if req.kind not in setting_key_map:
+            raise HTTPException(status_code=400, detail=f"지원하지 않는 모델 종류입니다: {req.kind}")
+        setting_key = setting_key_map[req.kind]
 
-        # H3: Mark embeddings as pending in the new vector space while STRICTLY PRESERVING
-        # user_confirmed faces, face_prototypes, named people, custom tags, albums, ratings, and favorites!
+        # Atomically persist new model ID + invalidate ONLY the switched model's embedding space
+        # (clearing ALL rows of that entity_type including ignored so undo cannot resurrect stale dims)
+        # while strictly preserving user_confirmed labels, prototypes, named people/pets, albums, and tags!
+        now_sw = utcnow_iso()
         with state.db.write() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (setting_key, json.dumps(req.target_model_id, ensure_ascii=False), now_sw),
+            )
             if req.kind == "face":
                 conn.execute("UPDATE ai_media_state SET face_stage = 'pending'")
                 reset_media = conn.execute(
                     """SELECT DISTINCT media_id FROM face_detections
-                       WHERE match_state = 'auto_confirmed'
+                       WHERE COALESCE(entity_type, 'person') = 'person'
+                         AND match_state = 'auto_confirmed'
                          AND id NOT IN (SELECT face_id FROM face_prototypes)"""
                 ).fetchall()
-                # Clear old-model embeddings for ALL faces, but preserve user_confirmed & prototype labels
                 conn.execute(
                     """
                     UPDATE face_detections
-                    SET embedding_blob = NULL
-                    WHERE match_state != 'ignored'
+                    SET embedding_blob = NULL, embedding_space = NULL, embedding_dim = NULL
+                    WHERE COALESCE(entity_type, 'person') = 'person'
                     """
                 )
                 conn.execute(
@@ -4360,7 +4455,35 @@ def create_app(
                     UPDATE face_detections
                     SET match_state = 'unassigned', person_id = NULL,
                         match_score = NULL, margin_score = NULL
-                    WHERE match_state NOT IN ('ignored', 'user_confirmed')
+                    WHERE COALESCE(entity_type, 'person') = 'person'
+                      AND match_state NOT IN ('ignored', 'user_confirmed')
+                      AND id NOT IN (SELECT face_id FROM face_prototypes)
+                    """
+                )
+                for media in reset_media:
+                    _sync_person_tags_for_media(conn, int(media["media_id"]))
+            elif req.kind == "pet":
+                conn.execute("UPDATE ai_pet_media_state SET stage = 'pending'")
+                reset_media = conn.execute(
+                    """SELECT DISTINCT media_id FROM face_detections
+                       WHERE entity_type IN ('cat', 'dog')
+                         AND match_state = 'auto_confirmed'
+                         AND id NOT IN (SELECT face_id FROM face_prototypes)"""
+                ).fetchall()
+                conn.execute(
+                    """
+                    UPDATE face_detections
+                    SET embedding_blob = NULL, embedding_space = NULL, embedding_dim = NULL
+                    WHERE entity_type IN ('cat', 'dog')
+                    """
+                )
+                conn.execute(
+                    """
+                    UPDATE face_detections
+                    SET match_state = 'unassigned', person_id = NULL,
+                        match_score = NULL, margin_score = NULL
+                    WHERE entity_type IN ('cat', 'dog')
+                      AND match_state NOT IN ('ignored', 'user_confirmed')
                       AND id NOT IN (SELECT face_id FROM face_prototypes)
                     """
                 )
@@ -4370,19 +4493,26 @@ def create_app(
                 conn.execute(
                     "UPDATE ai_media_state SET geoclip_stage = 'pending' WHERE geoclip_stage != 'rejected'"
                 )
-            else:
+            elif req.kind == "scene":
                 conn.execute(
                     "UPDATE ai_media_state SET scene_stage = 'pending', scene_embedding_blob = NULL"
                 )
+            else:
+                raise HTTPException(status_code=400, detail=f"지원하지 않는 모델 종류입니다: {req.kind}")
+
+        # Bump worker generation so any in-flight work cannot commit stale vectors
+        with state.ai_worker._lock:
+            state.ai_worker._generation += 1
+        updated_settings = state.db.get_runtime_settings()
 
         already_downloaded = inspect_local_model(req.kind, req.target_model_id)["downloaded"]
         if not req.download_now:
-            # Switched config only; if model isn't downloaded yet, readiness automatically marks it disabled
             state.model_lifecycle.set_op_state(req.kind, "idle", None, None)
             readiness = state.model_lifecycle.emit(
                 updated_settings.face_model_id,
                 updated_settings.scene_model_id,
                 updated_settings.geo_model_id,
+                updated_settings.pet_model_id,
             )
             return {
                 "ok": True,
@@ -4393,7 +4523,6 @@ def create_app(
                 "runtime": updated_settings.model_dump(),
             }
 
-        # Immediately mark as `updating` -> disables AI features globally while updating!
         state.model_lifecycle.start_session([(req.kind, req.target_model_id, "updating")])
         state.model_lifecycle.append_log(
             req.kind,
@@ -4402,15 +4531,18 @@ def create_app(
         )
         readiness = _emit_readiness_now()
 
+        def _can_auto_reembed_pet(rt: Any) -> bool:
+            return bool(rt.enabled_pet_species()) and bool(get_pet_runtime_info().get("vision_available"))
+
         def _bg_update() -> None:
             try:
                 _load_model_with_progress(req.kind, req.target_model_id, op_state="updating")
                 state.model_lifecycle.set_op_state(req.kind, "idle", None, None)
                 rt = state.db.get_runtime_settings()
                 state.model_lifecycle.emit(
-                    rt.face_model_id, rt.scene_model_id, rt.geo_model_id
+                    rt.face_model_id, rt.scene_model_id, rt.geo_model_id, rt.pet_model_id
                 )
-                if req.reembed_now:
+                if req.reembed_now and (req.kind != "pet" or _can_auto_reembed_pet(rt)):
                     state.ai_worker.start(mode=req.kind)
             except Exception as exc:
                 state.model_lifecycle.set_op_state(
@@ -4421,7 +4553,7 @@ def create_app(
                 )
                 rt = state.db.get_runtime_settings()
                 state.model_lifecycle.emit(
-                    rt.face_model_id, rt.scene_model_id, rt.geo_model_id
+                    rt.face_model_id, rt.scene_model_id, rt.geo_model_id, rt.pet_model_id
                 )
 
         if already_downloaded:
@@ -4434,7 +4566,9 @@ def create_app(
             "ok": True,
             "kind": req.kind,
             "active_model_id": req.target_model_id,
-            "reembed_started": req.reembed_now and already_downloaded,
+            "reembed_started": req.reembed_now and already_downloaded and (
+                req.kind != "pet" or _can_auto_reembed_pet(updated_settings)
+            ),
             "readiness": readiness,
             "runtime": updated_settings.model_dump(),
         }
@@ -4442,6 +4576,7 @@ def create_app(
     @app.post("/api/ai/start", dependencies=[Depends(require_access)])
     def start_ai_worker(req: AIStartReq) -> dict[str, Any]:
         readiness = _get_current_readiness()
+        settings = state.db.get_runtime_settings()
         if req.mode in ("face", "both", "all") and not readiness["face"]["ready"]:
             raise HTTPException(
                 status_code=409,
@@ -4457,6 +4592,29 @@ def create_app(
                 status_code=409,
                 detail="GeoCLIP 위치 추정 모델이 설치되지 않았거나 업데이트 중입니다. 설정에서 위치 추정 모델을 먼저 설치해 주세요.",
             )
+        if req.mode in ("both", "all") and settings.enabled_pet_species():
+            pet_op = str((readiness.get("pet") or {}).get("op_state") or "idle")
+            if pet_op in ("installing", "updating"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="반려동물 Re-ID 모델(DINOv2) 설치 또는 교체가 진행 중입니다. 완료 후 다시 시도해 주세요.",
+                )
+        if req.mode == "pet":
+            if not settings.enabled_pet_species():
+                raise HTTPException(
+                    status_code=400,
+                    detail="설정에서 고양이 또는 강아지 중 하나 이상을 먼저 선택해 주세요.",
+                )
+            if not get_pet_runtime_info().get("vision_available"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="이 환경에서는 Apple Vision 반려동물 감지를 사용할 수 없습니다 (Apple Silicon macOS 필요).",
+                )
+            if not (readiness.get("pet") or {}).get("ready"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="반려동물 Re-ID 모델(DINOv2)이 설치되지 않았거나 업데이트 중입니다. 설정에서 먼저 설치해 주세요.",
+                )
         state.db.start_background(state)
         return state.ai_worker.start(
             mode=req.mode,
@@ -4465,6 +4623,7 @@ def create_app(
             dir_path=req.dir_path,
             reprocess_errors=req.reprocess_errors,
             reprocess_all_geo=req.reprocess_all_geo,
+            reprocess_all_pet=req.reprocess_all_pet,
         )
 
     @app.post("/api/ai/pause", dependencies=[Depends(require_access)])
@@ -4487,37 +4646,62 @@ def create_app(
             headers={"Cache-Control": "private, max-age=86400"},
         )
 
+    def _resolve_entity_types_filter(entity_type: str) -> tuple[str, ...]:
+        et = (entity_type or "all").strip().lower()
+        if et == "person":
+            return ("person",)
+        if et == "pet":
+            return ("cat", "dog")
+        if et in ("cat", "dog"):
+            return (et,)
+        return ("person", "cat", "dog")
+
     @app.get("/api/ai/faces/proposals", dependencies=[Depends(require_access)])
     def get_face_proposals(
         sim_threshold: float = Query(default=0.56, ge=0.35, le=0.85),
         max_proposals: int = Query(default=100, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
         cached: bool = False,
+        entity_type: Literal["all", "person", "pet", "cat", "dog"] = Query(default="all"),
     ) -> dict[str, Any]:
         if cached and sim_threshold == 0.56:
-            return state.db.face_directory.cached_response(max_proposals, offset=offset)
+            return state.db.face_directory.cached_response(
+                max_proposals, offset=offset, entity_type=entity_type
+            )
         proposals = build_representative_face_proposals(
-            state.db, sim_threshold=sim_threshold, max_proposals=offset + max_proposals
+            state.db,
+            sim_threshold=sim_threshold,
+            max_proposals=offset + max_proposals,
+            entity_types=_resolve_entity_types_filter(entity_type),
         )
         return {"proposals": proposals[offset:]}
 
     @app.get("/api/ai/faces/review-queue", dependencies=[Depends(require_access)])
-    def get_face_review_queue(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    def get_face_review_queue(
+        limit: int = Query(default=100, ge=1, le=500),
+        entity_type: Literal["all", "person", "pet", "cat", "dog"] = Query(default="all"),
+    ) -> dict[str, Any]:
+        allowed_entities = _resolve_entity_types_filter(entity_type)
+        eph = ",".join("?" for _ in allowed_entities)
         with state.db.read() as conn:
             rows = conn.execute(
-                """
-                SELECT f.id AS face_id, f.media_id, f.person_id, f.match_score, f.margin_score,
+                f"""
+                SELECT f.id AS face_id, f.media_id, f.person_id,
+                       COALESCE(f.entity_type, 'person') AS entity_type,
+                       f.match_score, f.margin_score,
                        f.det_score, f.quality_pass,
                        p.name AS person_name, p.cover_face_id,
                        m.filename, m.file_size, m.captured_at
                 FROM face_detections f
                 JOIN people p ON p.id = f.person_id
                 JOIN media_items m ON m.id = f.media_id
-                WHERE f.match_state = 'needs_review' AND m.is_missing = 0 AND m.hidden = 0 AND p.hidden = 0
+                WHERE f.match_state = 'needs_review'
+                  AND COALESCE(f.entity_type, 'person') IN ({eph})
+                  AND m.is_missing = 0 AND m.hidden = 0 AND p.hidden = 0
                 ORDER BY f.match_score DESC, f.id ASC
                 LIMIT ?
                 """,
-                (min(1500, limit * 4),),
+                (*allowed_entities, min(1500, limit * 4)),
             ).fetchall()
 
         # Group duplicate copies of the same photo (same person + filename + file_size) into one card
@@ -4552,12 +4736,15 @@ def create_app(
 
         now = utcnow_iso()
         db = state.db
+        face_entity_type = "person"
         with db.write() as conn:
             f = conn.execute(
-                "SELECT id, media_id, person_id FROM face_detections WHERE id = ?", (req.face_id,)
+                "SELECT id, media_id, person_id, COALESCE(entity_type, 'person') AS entity_type FROM face_detections WHERE id = ?",
+                (req.face_id,),
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="얼굴을 찾을 수 없습니다.")
+            face_entity_type = str(f["entity_type"] or "person")
             if req.expected_person_id is not None and f["person_id"] != req.expected_person_id:
                 raise HTTPException(
                     status_code=409,
@@ -4572,27 +4759,40 @@ def create_app(
             if pid is None:
                 clean_name = normalize_person_name(req.name)
                 if not clean_name:
-                    raise HTTPException(status_code=400, detail="인물 이름 또는 기존 인물 ID가 필요합니다.")
-                existing_pid = find_existing_person_id(conn, clean_name)
-                if existing_pid is not None:
-                    pid = existing_pid
-                    row_ex = conn.execute("SELECT name FROM people WHERE id = ?", (pid,)).fetchone()
-                    person_name = str(row_ex["name"]) if row_ex else clean_name
+                    raise HTTPException(status_code=400, detail="이름 또는 기존 대상 ID가 필요합니다.")
+                conflict = find_existing_person_any_species(conn, clean_name)
+                if conflict is not None:
+                    ex_pid, ex_name, ex_etype = conflict
+                    if ex_etype != face_entity_type:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"'{ex_name}' 이름은 이미 다른 종류({ex_etype})로 등록되어 있습니다. 다른 이름을 입력해 주세요.",
+                        )
+                    pid = ex_pid
+                    person_name = ex_name
                 else:
                     cur = conn.execute(
                         """
-                        INSERT INTO people (name, cover_face_id, hidden, created_at, updated_at)
-                        VALUES (?, ?, 0, ?, ?)
+                        INSERT INTO people (name, name_norm, entity_type, cover_face_id, hidden, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, 0, ?, ?)
                         """,
-                        (clean_name, req.face_id, now, now),
+                        (clean_name, clean_name.casefold(), face_entity_type, req.face_id, now, now),
                     )
                     pid = int(cur.lastrowid)
                     created_person_id = pid
                     person_name = clean_name
             else:
-                p_row = conn.execute("SELECT id, name, cover_face_id FROM people WHERE id = ?", (pid,)).fetchone()
+                p_row = conn.execute(
+                    "SELECT id, name, cover_face_id, COALESCE(entity_type, 'person') AS entity_type FROM people WHERE id = ? AND hidden = 0",
+                    (pid,),
+                ).fetchone()
                 if not p_row:
-                    raise HTTPException(status_code=404, detail="지정한 인물을 찾을 수 없습니다.")
+                    raise HTTPException(status_code=404, detail="지정한 대상을 찾을 수 없습니다.")
+                if str(p_row["entity_type"] or "person") != face_entity_type:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="서로 다른 종류(사람·고양이·강아지) 간에는 연결할 수 없습니다.",
+                    )
                 person_name = str(p_row["name"] or "")
                 if not p_row["cover_face_id"]:
                     conn.execute(
@@ -4651,28 +4851,35 @@ def create_app(
             )
 
         suggest_group_reason: str | None = None
-        try:
-            from .ai_face import detect_group_mode_candidates
+        if face_entity_type == "person":
+            try:
+                from .ai_face import detect_group_mode_candidates
 
-            with db.read() as rconn:
-                suggest_group_reason = detect_group_mode_candidates(rconn, [pid]).get(pid)
-        except Exception:
-            suggest_group_reason = None
+                with db.read() as rconn:
+                    suggest_group_reason = detect_group_mode_candidates(rconn, [pid]).get(pid)
+            except Exception:
+                suggest_group_reason = None
 
         reid_stats = None
         if req.background_reid and req.run_reid_now:
-            state.ai_worker.queue_reid(db)
+            state.ai_worker.queue_reid(db, entity_types=(face_entity_type,))
         elif req.run_reid_now:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
+                entity_types=(face_entity_type,),
+                pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                pet_auto_threshold=settings.pet_reid_auto_threshold,
+                pet_review_threshold=settings.pet_reid_review_threshold,
+                pet_margin_threshold=settings.pet_reid_margin_threshold,
             )
         return {
             "ok": True,
             "person_id": pid,
             "person_name": person_name,
+            "entity_type": face_entity_type,
             "reid": reid_stats,
             "suggest_group_mode": suggest_group_reason is not None,
             "suggest_group_reason": suggest_group_reason,
@@ -4879,29 +5086,42 @@ def create_app(
     def review_faces_batch(req: FaceBatchReviewReq) -> dict[str, Any]:
         db = state.db
         had_removed_protos = False
+        affected_entities: set[str] = set()
         with db.write() as conn:
             if req.action == "ignore":
                 from .person_edit import check_pending_batch
                 check_pending_batch(conn, req.face_ids, req.expected_people)
-            if req.action in ("reject", "ignore") and req.face_ids:
+            if req.face_ids:
                 ph = ",".join("?" for _ in req.face_ids)
-                had_removed_protos = bool(
-                    conn.execute(
-                        f"SELECT 1 FROM face_prototypes WHERE face_id IN ({ph}) LIMIT 1",
-                        [int(fid) for fid in req.face_ids],
-                    ).fetchone()
-                )
+                for er in conn.execute(
+                    f"SELECT DISTINCT COALESCE(entity_type, 'person') AS et FROM face_detections WHERE id IN ({ph})",
+                    [int(fid) for fid in req.face_ids],
+                ).fetchall():
+                    affected_entities.add(str(er["et"] or "person"))
+                if req.action in ("reject", "ignore"):
+                    had_removed_protos = bool(
+                        conn.execute(
+                            f"SELECT 1 FROM face_prototypes WHERE face_id IN ({ph}) LIMIT 1",
+                            [int(fid) for fid in req.face_ids],
+                        ).fetchone()
+                    )
             processed = _apply_face_review_in_conn(conn, req.face_ids, req.action, expand_duplicates=True)
         reid_stats = None
         should_reid = (req.action == "confirm_as_prototype" or had_removed_protos) and processed > 0
+        reid_entities = tuple(sorted(affected_entities)) if affected_entities else ("person",)
         if req.background_reid and should_reid:
-            state.ai_worker.queue_reid(db)
+            state.ai_worker.queue_reid(db, entity_types=reid_entities)
         elif should_reid:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
+                entity_types=reid_entities,
+                pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                pet_auto_threshold=settings.pet_reid_auto_threshold,
+                pet_review_threshold=settings.pet_reid_review_threshold,
+                pet_margin_threshold=settings.pet_reid_margin_threshold,
             )
         return {"ok": True, "processed": processed, "reid": reid_stats}
 
@@ -4909,15 +5129,18 @@ def create_app(
     def review_face(face_id: int, req: FaceReviewReq) -> dict[str, Any]:
         reid_stats = None
         db = state.db
+        face_entity = "person"
         with db.write() as conn:
             if req.action == "ignore":
                 from .person_edit import check_pending_batch
                 check_pending_batch(conn, [face_id])
             f = conn.execute(
-                "SELECT id, media_id, person_id FROM face_detections WHERE id = ?", (face_id,)
+                "SELECT id, media_id, person_id, COALESCE(entity_type, 'person') AS entity_type FROM face_detections WHERE id = ?",
+                (face_id,),
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="얼굴을 찾을 수 없습니다.")
+            face_entity = str(f["entity_type"] or "person")
             if req.expected_person_id is not None and f["person_id"] != req.expected_person_id:
                 raise HTTPException(409, detail="후보 인물이 바뀌었습니다. 다시 확인해 주세요.")
             if req.action in ("confirm", "confirm_as_prototype") and f["person_id"] is None:
@@ -4933,23 +5156,41 @@ def create_app(
 
         should_reid = req.action == "confirm_as_prototype" or had_removed_proto
         if req.background_reid and should_reid:
-            state.ai_worker.queue_reid(db)
+            state.ai_worker.queue_reid(db, entity_types=(face_entity,))
         elif should_reid:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
+                entity_types=(face_entity,),
+                pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                pet_auto_threshold=settings.pet_reid_auto_threshold,
+                pet_review_threshold=settings.pet_reid_review_threshold,
+                pet_margin_threshold=settings.pet_reid_margin_threshold,
             )
         return {"ok": True, "processed": processed, "reid": reid_stats}
 
     @app.post("/api/ai/reid/run", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
-    def trigger_reid() -> dict[str, Any]:
+    def trigger_reid(
+        entity_type: Literal["all", "person", "pet", "cat", "dog"] = Query(default="all"),
+    ) -> dict[str, Any]:
         settings = state.db.get_runtime_settings()
+        if entity_type == "all":
+            entities: tuple[str, ...] = ("person",) + settings.enabled_pet_species()
+        elif entity_type == "pet":
+            entities = settings.enabled_pet_species() or ("cat", "dog")
+        else:
+            entities = (entity_type,)
         stats = state.ai_worker.run_reid_tracked(
             auto_threshold=settings.face_reid_auto_threshold,
             review_threshold=settings.face_reid_review_threshold,
             margin_threshold=settings.face_reid_margin_threshold,
+            entity_types=entities,
+            pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+            pet_auto_threshold=settings.pet_reid_auto_threshold,
+            pet_review_threshold=settings.pet_reid_review_threshold,
+            pet_margin_threshold=settings.pet_reid_margin_threshold,
         )
         return {"ok": True, "reid": stats}
 
@@ -4991,16 +5232,20 @@ def create_app(
 
         reid_queued = False
         if res.get("needs_reid"):
-            state.ai_worker.queue_reid(state.db)
+            ents = tuple(res.get("entity_types") or ("person",))
+            state.ai_worker.queue_reid(state.db, entity_types=ents)
             reid_queued = True
         return {**res, "reid_queued": reid_queued}
 
     @app.get("/api/ai/people", dependencies=[Depends(require_access)])
-    def list_people() -> dict[str, Any]:
-        rows = state.db.face_directory.people()
+    def list_people(
+        entity_type: Literal["all", "person", "pet", "cat", "dog"] = Query(default="all"),
+    ) -> dict[str, Any]:
+        rows = state.db.face_directory.people(entity_type=entity_type)
         people = [
             {
                 **dict(r),
+                "entity_type": str(r.get("entity_type") or "person"),
                 "is_group": bool(r.get("is_group", 0)),
                 "suggest_group_mode": bool(r.get("suggest_group_mode", False)),
                 "suggest_group_reason": r.get("suggest_group_reason"),
@@ -5030,11 +5275,13 @@ def create_app(
 
         db = state.db
         now = utcnow_iso()
+        entity_type = "person"
         with db.write(domains=("faces",)) as conn:
             row = conn.execute(
                 """
                 SELECT fp.person_id, fp.face_id, COALESCE(fp.outlier_dismissed, 0) AS outlier_dismissed,
                        COALESCE(p.is_group, 0) AS is_group,
+                       COALESCE(p.entity_type, 'person') AS entity_type,
                        p.name AS person_name, f.media_id, f.embedding_blob
                 FROM face_prototypes fp
                 JOIN people p ON p.id = fp.person_id
@@ -5046,11 +5293,12 @@ def create_app(
                 (person_id, face_id),
             ).fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="해당 인물의 대표 얼굴을 찾을 수 없습니다.")
+                raise HTTPException(status_code=404, detail="해당 대상의 대표 이미지를 찾을 수 없습니다.")
+            entity_type = str(row["entity_type"] or "person")
             if int(row["is_group"] or 0) == 1:
                 raise HTTPException(status_code=400, detail="그룹(여러 명) 모드 인물에는 적용할 수 없습니다.")
             if not row["embedding_blob"]:
-                raise HTTPException(status_code=400, detail="얼굴 임베딩이 없는 항목입니다.")
+                raise HTTPException(status_code=400, detail="임베딩이 없는 항목입니다.")
             prev_val = int(row["outlier_dismissed"] or 0)
             if prev_val != 1:
                 conn.execute(
@@ -5063,7 +5311,7 @@ def create_app(
                     action_type="confirm_prototype_outlier",
                     person_id=person_id,
                     person_name=str(row["person_name"] or ""),
-                    summary=f"'{row['person_name']}' 대표 얼굴 동일인 확정 (특징 반영)",
+                    summary=f"'{row['person_name']}' 대표 이미지 동일 개체 확정 (특징 반영)",
                     before={
                         "person_id": person_id,
                         "face_id": face_id,
@@ -5075,7 +5323,7 @@ def create_app(
                     created_at=now,
                 )
         if prev_val != 1:
-            state.ai_worker.queue_reid(db)
+            state.ai_worker.queue_reid(db, entity_types=(entity_type,))
         return {"ok": True, "person_id": person_id, "face_id": face_id, "reid": state.ai_worker.reid.status()}
 
     @app.patch("/api/ai/people/{person_id}", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
@@ -5083,12 +5331,17 @@ def create_app(
         from .face_history import record_face_action
         from .person_edit import rename_person
 
+        entity_type = "person"
         with state.db.write() as conn:
             conn.execute("BEGIN IMMEDIATE")
             before_row = conn.execute(
-                "SELECT id, name, cover_face_id, COALESCE(is_group, 0) AS is_group FROM people WHERE id=? AND hidden=0",
+                "SELECT id, name, cover_face_id, COALESCE(entity_type, 'person') AS entity_type, COALESCE(is_group, 0) AS is_group FROM people WHERE id=? AND hidden=0",
                 (person_id,),
             ).fetchone()
+            if before_row:
+                entity_type = str(before_row["entity_type"] or "person")
+            if req.is_group and entity_type != "person":
+                raise HTTPException(status_code=400, detail="반려동물 개체는 그룹(여러 명) 모드를 지원하지 않습니다.")
             if req.name is not None:
                 rename_person(state.db, conn, person_id, req.name, req.expected_name)
                 if before_row:
@@ -5106,6 +5359,12 @@ def create_app(
                             face_count=0,
                         )
             if req.cover_face_id is not None:
+                cf_row = conn.execute(
+                    "SELECT COALESCE(entity_type, 'person') AS entity_type FROM face_detections WHERE id = ?",
+                    (req.cover_face_id,),
+                ).fetchone()
+                if not cf_row or str(cf_row["entity_type"] or "person") != entity_type:
+                    raise HTTPException(status_code=400, detail="대표 이미지의 종류가 일치하지 않습니다.")
                 conn.execute("UPDATE people SET cover_face_id=?, updated_at=? WHERE id=?",
                              (req.cover_face_id, utcnow_iso(), person_id))
             if req.is_group is not None:
@@ -5133,14 +5392,31 @@ def create_app(
                         face_count=0,
                     )
         if req.is_group is not None:
-            state.ai_worker.queue_reid(state.db)
+            state.ai_worker.queue_reid(state.db, entity_types=(entity_type,))
         return {"ok": True}
 
     @app.post("/api/ai/people/merge", dependencies=[Depends(require_access), Depends(state.face_admission.register)])
     def merge_people(req: PersonMergeReq) -> dict[str, Any]:
         if req.source_person_id == req.target_person_id:
-            raise HTTPException(status_code=400, detail="서로 다른 두 인물을 선택해 주세요.")
+            raise HTTPException(status_code=400, detail="서로 다른 두 대상을 선택해 주세요.")
+        target_entity_type = "person"
         with state.db.write() as conn:
+            src_row = conn.execute(
+                "SELECT id, COALESCE(entity_type, 'person') AS entity_type FROM people WHERE id = ? AND hidden = 0",
+                (req.source_person_id,),
+            ).fetchone()
+            tgt_row = conn.execute(
+                "SELECT id, COALESCE(entity_type, 'person') AS entity_type FROM people WHERE id = ? AND hidden = 0",
+                (req.target_person_id,),
+            ).fetchone()
+            if not src_row or not tgt_row:
+                raise HTTPException(status_code=404, detail="병합할 대상을 찾을 수 없습니다.")
+            if str(src_row["entity_type"]) != str(tgt_row["entity_type"]):
+                raise HTTPException(
+                    status_code=400,
+                    detail="서로 다른 종류(사람·고양이·강아지)는 병합할 수 없습니다.",
+                )
+            target_entity_type = str(tgt_row["entity_type"])
             mids = [
                 int(r["media_id"])
                 for r in conn.execute(
@@ -5170,6 +5446,11 @@ def create_app(
             auto_threshold=settings.face_reid_auto_threshold,
             review_threshold=settings.face_reid_review_threshold,
             margin_threshold=settings.face_reid_margin_threshold,
+            entity_types=(target_entity_type,),
+            pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+            pet_auto_threshold=settings.pet_reid_auto_threshold,
+            pet_review_threshold=settings.pet_reid_review_threshold,
+            pet_margin_threshold=settings.pet_reid_margin_threshold,
         )
         return {"ok": True, "reid": reid_stats}
 

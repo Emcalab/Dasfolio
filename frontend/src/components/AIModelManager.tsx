@@ -283,6 +283,8 @@ export function AIModelManager({ onModelSwitched, onOpenInstallProgress, onNotif
 
       {renderModelList('얼굴 Re-ID 모델 (Apple Neural Engine / CoreML)', catalog.face_models)}
       {renderModelList('장면 검색 · AI 피처 모델 (SigLIP 2 / MPS)', catalog.scene_models)}
+      {catalog.pet_models && catalog.pet_models.length > 0 &&
+        renderModelList('반려동물 개체 Re-ID 모델 (Apple Vision 감지 + DINOv2-Reg · Apache 2.0 · 선택)', catalog.pet_models)}
       {catalog.geo_models && catalog.geo_models.length > 0 &&
         renderModelList('전용 AI 위치 추정 모델 (GeoCLIP · GPS/날짜 없는 옛날 사진용)', catalog.geo_models)}
 

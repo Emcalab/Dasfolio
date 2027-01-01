@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .ai_face import (
     build_representative_face_proposals,
+    find_existing_person_any_species,
     find_existing_person_id,
     normalize_person_name,
     run_high_precision_reid,
@@ -133,6 +134,7 @@ class MediaAlbumDTO(BaseModel):
 
 class MediaFaceDTO(BaseModel):
     id: int
+    entity_type: str = "person"
     bbox_x: float
     bbox_y: float
     bbox_w: float
@@ -432,14 +434,14 @@ class _AIWorkerWorkspaceProxy:
         ai = self._owner_ai
         return ai.reid if ai is not None else None
 
-    def queue_reid(self, db=None):
+    def queue_reid(self, db=None, entity_types: tuple[str, ...] | None = None):
         ws = self._get_ws()
         if ws is not None:
             target_db = db if db is not None else ws.db
             ai = self._owner_ai
             analysis = getattr(ai, "_thread", None) if ai is not None else None
-            return ws.reid_queue.enqueue(target_db, analysis)
-        return self._owner_ai.queue_reid(db)
+            return ws.reid_queue.enqueue(target_db, analysis, entity_types=entity_types)
+        return self._owner_ai.queue_reid(db, entity_types=entity_types)
 
     def __getattr__(self, name: str):
         ai = self._owner_ai
@@ -787,7 +789,9 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
     @app.post(BASE + "/search/semantic", response_model=MediaPage, response_model_exclude_none=True)
     def semantic(req: Semantic, device=scoped("ai:search")):
         rt = state.db.get_runtime_settings()
-        ready = state.model_lifecycle.get_readiness(rt.face_model_id, rt.scene_model_id, rt.geo_model_id)
+        ready = state.model_lifecycle.get_readiness(
+            rt.face_model_id, rt.scene_model_id, rt.geo_model_id, rt.pet_model_id
+        )
         if not ready["scene"]["ready"]:
             raise HTTPException(409)
         allowed = None
@@ -846,8 +850,23 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
             visible(conn, media_id)
             return state.db.photo_stacks.details(conn, media_id)
 
+    def _mobile_entity_types(entity_type: str) -> tuple[str, ...]:
+        et = (entity_type or "person").strip().lower()
+        if et == "all":
+            return ("person", "cat", "dog")
+        if et == "pet":
+            return ("cat", "dog")
+        if et in ("cat", "dog"):
+            return (et,)
+        return ("person",)
+
     @app.get(BASE + "/media/{media_id}", response_model=MediaDetail, response_model_exclude_none=True)
-    def detail(media_id: int, response: Response, device=library):
+    def detail(
+        media_id: int,
+        response: Response,
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
+        device=library,
+    ):
         with state.db.read() as conn:
             row = visible(conn, media_id)
             online_ids = online_storage_ids(conn)
@@ -867,6 +886,13 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 tag_clauses.append("t.category!='folder' AND mt.source!='folder_rule'")
             if "people:read" not in device.scopes:
                 tag_clauses.append("t.category!='person'")
+            elif entity_type == "person":
+                tag_clauses.append(
+                    "NOT (t.category='person' AND EXISTS ("
+                    "SELECT 1 FROM people p WHERE p.hidden=0 "
+                    "AND p.name_norm=lower(trim(t.name)) "
+                    "AND COALESCE(p.entity_type,'person')!='person'))"
+                )
             tags = [
                 MediaTagDTO(**dict(r))
                 for r in conn.execute(
@@ -887,16 +913,21 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
             ]
             faces_list: list[MediaFaceDTO] = []
             if "people:read" in device.scopes:
+                allowed_ents = _mobile_entity_types(entity_type)
+                eph = ",".join("?" for _ in allowed_ents)
                 faces_list = [
                     MediaFaceDTO(**dict(r))
                     for r in conn.execute(
-                        """SELECT f.id,f.bbox_x,f.bbox_y,f.bbox_w,f.bbox_h,
-                                  f.person_id,p.name person_name,f.match_state,f.match_score
-                           FROM face_detections f
-                           LEFT JOIN people p ON p.id=f.person_id
-                           WHERE f.media_id=? AND f.match_state!='ignored' AND coalesce(p.hidden,0)=0
-                           ORDER BY f.bbox_x ASC""",
-                        (media_id,),
+                        f"""SELECT f.id, COALESCE(f.entity_type, 'person') AS entity_type,
+                                   f.bbox_x,f.bbox_y,f.bbox_w,f.bbox_h,
+                                   f.person_id,p.name person_name,f.match_state,f.match_score
+                            FROM face_detections f
+                            LEFT JOIN people p ON p.id=f.person_id
+                            WHERE f.media_id=? AND f.match_state!='ignored'
+                              AND COALESCE(f.entity_type, 'person') IN ({eph})
+                              AND coalesce(p.hidden,0)=0
+                            ORDER BY f.bbox_x ASC""",
+                        (media_id, *allowed_ents),
                     ).fetchall()
                 ]
             return MediaDetail(**base, tags=tags, albums=albums_list, faces=faces_list)
@@ -1528,13 +1559,36 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         return out
 
     @app.get(BASE + "/tags")
-    def list_tags(category: str | None = None, q: str = "", limit: int = Query(300, ge=1, le=1000), device=library):
+    def list_tags(
+        category: str | None = None,
+        q: str = "",
+        limit: int = Query(300, ge=1, le=1000),
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
+        device=library,
+    ):
         clauses = [VISIBLE]
         args: list = []
         if "search:folders" not in device.scopes:
             clauses.append("t.category != 'folder' AND mt.source != 'folder_rule'")
         if "people:read" not in device.scopes:
             clauses.append("t.category != 'person'")
+        elif entity_type == "person":
+            clauses.append(
+                "NOT (t.category = 'person' AND EXISTS ("
+                "SELECT 1 FROM people p WHERE p.hidden = 0 "
+                "AND p.name_norm = lower(trim(t.name)) "
+                "AND COALESCE(p.entity_type, 'person') != 'person'))"
+            )
+        elif entity_type in ("pet", "cat", "dog"):
+            allowed_ents = _mobile_entity_types(entity_type)
+            eph = ",".join("?" for _ in allowed_ents)
+            clauses.append(
+                f"(t.category != 'person' OR EXISTS ("
+                f"SELECT 1 FROM people p WHERE p.hidden = 0 "
+                f"AND p.name_norm = lower(trim(t.name)) "
+                f"AND COALESCE(p.entity_type, 'person') IN ({eph})))"
+            )
+            args.extend(allowed_ents)
         if category:
             clauses.append("t.category = ?")
             args.append(category)
@@ -1731,11 +1785,14 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         return {"ok": True}
 
     @app.get(BASE + "/people")
-    def people(device=scoped("people:read")):
-        return {"people": state.db.face_directory.people(mobile=True)}
+    def people(
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
+        device=scoped("people:read"),
+    ):
+        return {"people": state.db.face_directory.people(mobile=True, entity_type=entity_type)}
 
     def face(conn, fid):
-        return one(conn, f"SELECT m.*,f.person_id {FACES} AND f.id=?", (fid,))
+        return one(conn, f"SELECT m.*,f.person_id,COALESCE(f.entity_type,'person') AS entity_type {FACES} AND f.id=?", (fid,))
 
     @app.get(BASE + "/faces/{face_id}/crop")
     def crop(face_id: int, device=scoped("people:read")):
@@ -1749,14 +1806,24 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         return state.ai_worker.reid.status()
 
     @app.get(BASE + "/faces/proposals")
-    def proposals(max_proposals: int = Query(100, ge=1, le=1000),
-                  offset: int = Query(0, ge=0), cached: bool = False, device=review):
+    def proposals(
+        max_proposals: int = Query(100, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+        cached: bool = False,
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
+        device=review,
+    ):
         if cached:
-            result = state.db.face_directory.cached_response(max_proposals, mobile=True, offset=offset)
+            result = state.db.face_directory.cached_response(
+                max_proposals, mobile=True, offset=offset, entity_type=entity_type
+            )
             groups = result["proposals"]
         else:
             groups = build_representative_face_proposals(
-                state.db, max_proposals=offset + max_proposals, mobile=True
+                state.db,
+                max_proposals=offset + max_proposals,
+                mobile=True,
+                entity_types=_mobile_entity_types(entity_type),
             )[offset:]
         for group in groups:
             group["crop_url"] = BASE + f'/faces/{group["representative_face_id"]}/crop'
@@ -1765,13 +1832,21 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         return result if cached else {"proposals": groups}
 
     @app.get(BASE + "/faces/review-queue")
-    def queue(limit: int = Query(100, ge=1, le=300), device=review):
+    def queue(
+        limit: int = Query(100, ge=1, le=300),
+        entity_type: Literal["person", "pet", "cat", "dog", "all"] = Query(default="all"),
+        device=review,
+    ):
+        allowed_ents = _mobile_entity_types(entity_type)
+        eph = ",".join("?" for _ in allowed_ents)
         raw = rows(
-            f"""SELECT f.id face_id,f.media_id,f.person_id,p.name person_name,p.cover_face_id,
+            f"""SELECT f.id face_id,f.media_id,f.person_id,COALESCE(f.entity_type,'person') entity_type,
+                p.name person_name,p.cover_face_id,
                 f.match_score,f.margin_score,m.filename,m.file_size
                 {FACES} AND f.match_state='needs_review' AND p.id IS NOT NULL
+                AND COALESCE(f.entity_type,'person') IN ({eph})
                 ORDER BY f.match_score DESC, f.id ASC LIMIT ?""",
-            (min(1200, limit * 4),),
+            (*allowed_ents, min(1200, limit * 4)),
         )
         grouped: dict[tuple[int, str, int], dict] = {}
         items: list[dict] = []
@@ -1788,6 +1863,7 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 "face_id": int(r["face_id"]),
                 "media_id": int(r["media_id"]),
                 "person_id": int(r["person_id"]),
+                "entity_type": str(r.get("entity_type") or "person"),
                 "person_name": r["person_name"],
                 "cover_face_id": r["cover_face_id"],
                 "match_score": r["match_score"],
@@ -1800,14 +1876,20 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
             items.append(entry)
         return {"items": items}
 
-    def assign(conn, fid, mid, pid, prototype, ignored=False):
+    def assign(conn, fid, mid, pid, prototype, ignored=False, face_entity_type: str | None = None):
         now = utcnow_iso()
         if pid is None:
             conn.execute("""UPDATE face_detections SET person_id=NULL,match_score=NULL,
                 margin_score=NULL,match_state=? WHERE id=?""", ("ignored" if ignored else "unassigned", fid))
             conn.execute("DELETE FROM face_prototypes WHERE face_id=?", (fid,))
         else:
-            one(conn, "SELECT id FROM people WHERE id=? AND hidden=0", (pid,))
+            p_row = one(conn, "SELECT id, COALESCE(entity_type,'person') AS entity_type FROM people WHERE id=? AND hidden=0", (pid,))
+            f_et = face_entity_type
+            if f_et is None:
+                f_row = one(conn, "SELECT COALESCE(entity_type,'person') AS entity_type FROM face_detections WHERE id=?", (fid,))
+                f_et = str(f_row["entity_type"] or "person")
+            if str(p_row["entity_type"] or "person") != f_et:
+                raise HTTPException(400, detail="서로 다른 종류(사람·고양이·강아지) 간에는 연결할 수 없습니다.")
             conn.execute("""UPDATE face_detections SET person_id=?,match_score=1,
                 match_state='user_confirmed' WHERE id=?""", (pid, fid))
             conn.execute("DELETE FROM face_prototypes WHERE face_id=? AND person_id<>?", (fid, pid))
@@ -1822,54 +1904,64 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         state.db.refresh_fts_for_media(conn, mid)
         return {"ok": True, "person_id": pid}
 
-    def _expand_duplicate_review_faces(conn, face_ids: list[int]) -> list[tuple[int, int, int | None]]:
+    def _expand_duplicate_review_faces(conn, face_ids: list[int]) -> list[tuple[int, int, int | None, str]]:
         seen: set[int] = set()
-        result: list[tuple[int, int, int | None]] = []
+        result: list[tuple[int, int, int | None, str]] = []
         for raw_fid in face_ids:
             fid = int(raw_fid)
             if fid in seen:
                 continue
             r = conn.execute(
-                f"SELECT f.id AS fid, m.id AS mid, f.person_id, m.filename, m.file_size {FACES} AND f.id=?",
+                f"SELECT f.id AS fid, m.id AS mid, f.person_id, COALESCE(f.entity_type,'person') AS et, m.filename, m.file_size {FACES} AND f.id=?",
                 (fid,),
             ).fetchone()
             if not r:
                 continue
             seen.add(fid)
-            result.append((fid, int(r["mid"]), r["person_id"]))
+            et = str(r["et"] or "person")
+            result.append((fid, int(r["mid"]), r["person_id"], et))
             if r["person_id"] is not None:
                 for dr in conn.execute(
-                    f"""SELECT f.id AS fid, m.id AS mid, f.person_id
+                    f"""SELECT f.id AS fid, m.id AS mid, f.person_id, COALESCE(f.entity_type,'person') AS et
                         {FACES} AND f.match_state='needs_review' AND f.person_id=?
+                        AND COALESCE(f.entity_type,'person')=?
                         AND m.filename=? AND COALESCE(m.file_size, 0)=?""",
-                    (int(r["person_id"]), r["filename"], int(r["file_size"] or 0)),
+                    (int(r["person_id"]), et, r["filename"], int(r["file_size"] or 0)),
                 ).fetchall():
                     dfid = int(dr["fid"])
                     if dfid not in seen:
                         seen.add(dfid)
-                        result.append((dfid, int(dr["mid"]), dr["person_id"]))
+                        result.append((dfid, int(dr["mid"]), dr["person_id"], str(dr["et"] or "person")))
         return result
 
     @app.post(BASE + "/faces/label", dependencies=[Depends(_face_admission_register)])
     def label(req: FaceLabelReq, device=review):
         db = state.db
+        face_entity = "person"
         with db.write() as conn:
             row = face(conn, req.face_id)
+            face_entity = str(row["entity_type"] or "person")
             pid = req.person_id
             if pid is None:
                 name = normalize_person_name(req.name)
                 if not name:
                     raise HTTPException(422)
-                existing_pid = find_existing_person_id(conn, name)
-                if existing_pid is not None:
-                    pid = existing_pid
+                conflict = find_existing_person_any_species(conn, name)
+                if conflict is not None:
+                    ex_pid, _ex_name, ex_et = conflict
+                    if ex_et != face_entity:
+                        raise HTTPException(409, detail="이미 다른 종류로 등록된 이름입니다.")
+                    pid = ex_pid
                 else:
                     now = utcnow_iso()
-                    pid = conn.execute("""INSERT INTO people(name,cover_face_id,created_at,updated_at)
-                        VALUES (?,?,?,?)""", (name, req.face_id, now, now)).lastrowid
-            res = assign(conn, req.face_id, row["id"], pid, req.add_as_prototype)
+                    pid = conn.execute(
+                        """INSERT INTO people(name,name_norm,entity_type,cover_face_id,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?)""",
+                        (name, name.casefold(), face_entity, req.face_id, now, now),
+                    ).lastrowid
+            res = assign(conn, req.face_id, row["id"], pid, req.add_as_prototype, face_entity_type=face_entity)
         if req.background_reid and req.run_reid_now:
-            state.ai_worker.queue_reid(db)
+            state.ai_worker.queue_reid(db, entity_types=(face_entity,))
         elif req.run_reid_now:
             settings = state.db.get_runtime_settings()
             run_high_precision_reid(
@@ -1877,6 +1969,11 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
+                entity_types=(face_entity,),
+                pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                pet_auto_threshold=settings.pet_reid_auto_threshold,
+                pet_review_threshold=settings.pet_reid_review_threshold,
+                pet_margin_threshold=settings.pet_reid_margin_threshold,
             )
         return res
 
@@ -1898,21 +1995,37 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
     def review_faces_batch(req: FaceBatchReviewReq, device=review):
         processed = 0
         db = state.db
+        affected_entities: set[str] = set()
         with db.write() as conn:
-            if req.action == "ignore":
+            if req.action == "ignore" or req.expected_people is not None:
                 from .person_edit import check_pending_batch
                 check_pending_batch(conn, req.face_ids, req.expected_people)
             targets = _expand_duplicate_review_faces(conn, req.face_ids)
-            for fid, mid, existing_pid in targets:
+            for fid, mid, existing_pid, et in targets:
+                cur_state = conn.execute(
+                    "SELECT match_state, person_id FROM face_detections WHERE id=?", (fid,)
+                ).fetchone()
+                if not cur_state or cur_state["match_state"] != "needs_review":
+                    continue
                 pid = None
                 if req.action.startswith("confirm"):
-                    pid = existing_pid
+                    pid = cur_state["person_id"]
                     if pid is None:
                         continue
-                assign(conn, fid, mid, pid, req.action == "confirm_as_prototype", req.action == "ignore")
+                assign(
+                    conn,
+                    fid,
+                    mid,
+                    pid,
+                    req.action == "confirm_as_prototype",
+                    req.action == "ignore",
+                    face_entity_type=et,
+                )
+                affected_entities.add(et)
                 processed += 1
+        reid_entities = tuple(sorted(affected_entities)) if affected_entities else ("person",)
         if req.background_reid and req.action == "confirm_as_prototype" and processed > 0:
-            state.ai_worker.queue_reid(db)
+            state.ai_worker.queue_reid(db, entity_types=reid_entities)
         elif req.action == "confirm_as_prototype" and processed > 0:
             settings = state.db.get_runtime_settings()
             run_high_precision_reid(
@@ -1920,28 +2033,43 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
+                entity_types=reid_entities,
+                pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                pet_auto_threshold=settings.pet_reid_auto_threshold,
+                pet_review_threshold=settings.pet_reid_review_threshold,
+                pet_margin_threshold=settings.pet_reid_margin_threshold,
             )
         return {"ok": True, "processed": processed}
 
     @app.post(BASE + "/faces/{face_id}/review", dependencies=[Depends(_face_admission_register)])
     def review_face(face_id: int, req: FaceReviewReq, device=review):
         db = state.db
+        face_entity = "person"
         with db.write() as conn:
             if req.action == "ignore":
                 from .person_edit import check_pending_batch
                 check_pending_batch(conn, [face_id])
             row = face(conn, face_id)
+            face_entity = str(row["entity_type"] or "person")
             if req.expected_person_id is not None and row["person_id"] != req.expected_person_id:
                 raise HTTPException(409, detail="후보 인물이 바뀌었습니다. 다시 확인해 주세요.")
             if req.action.startswith("confirm") and row["person_id"] is None:
                 raise HTTPException(400)
             targets = _expand_duplicate_review_faces(conn, [face_id])
             last_res = {"ok": True, "person_id": row["person_id"]}
-            for fid, mid, existing_pid in targets:
+            for fid, mid, existing_pid, et in targets:
                 pid = existing_pid if req.action.startswith("confirm") else None
-                last_res = assign(conn, fid, mid, pid, req.action == "confirm_as_prototype", req.action == "ignore")
+                last_res = assign(
+                    conn,
+                    fid,
+                    mid,
+                    pid,
+                    req.action == "confirm_as_prototype",
+                    req.action == "ignore",
+                    face_entity_type=et,
+                )
         if req.background_reid and req.action == "confirm_as_prototype":
-            state.ai_worker.queue_reid(db)
+            state.ai_worker.queue_reid(db, entity_types=(face_entity,))
         elif req.action == "confirm_as_prototype":
             settings = state.db.get_runtime_settings()
             run_high_precision_reid(
@@ -1949,6 +2077,11 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
+                entity_types=(face_entity,),
+                pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
+                pet_auto_threshold=settings.pet_reid_auto_threshold,
+                pet_review_threshold=settings.pet_reid_review_threshold,
+                pet_margin_threshold=settings.pet_reid_margin_threshold,
             )
         return last_res
 
@@ -1959,7 +2092,17 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
         ai = ai_worker.get_status() if ai_worker is not None else {}
         with state.db.read() as conn:
             st_rows = conn.execute("SELECT id, name, status FROM storages ORDER BY id").fetchall()
+            # Option A: v1.2.0 mobile default entity_type='all' includes both human and pet reviews,
+            # so needs_review_count matches /faces/review-queue 1:1 while exposing per-kind breakdown.
+            rev_row = conn.execute(
+                f"""SELECT
+                        SUM(CASE WHEN COALESCE(f.entity_type, 'person') = 'person' THEN 1 ELSE 0 END) AS human_rev,
+                        SUM(CASE WHEN COALESCE(f.entity_type, 'person') IN ('cat', 'dog') THEN 1 ELSE 0 END) AS pet_rev
+                    {FACES} AND f.match_state='needs_review' AND p.id IS NOT NULL"""
+            ).fetchone()
         storages_online = sum(1 for r in st_rows if r["status"] == "online")
+        human_needs_review = int(rev_row["human_rev"] or 0) if rev_row else 0
+        pet_needs_review = int(rev_row["pet_rev"] or 0) if rev_row else 0
         return {
             "catalog_epoch": device.catalog_epoch,
             "state": idx["state"],
@@ -1974,7 +2117,9 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 "state": ai.get("state", "idle"),
                 "stage_label": ai.get("stage_label", ""),
                 "percent": ai.get("percent", 0.0),
-                "needs_review_count": ai.get("needs_review_count", 0),
+                "needs_review_count": human_needs_review + pet_needs_review,
+                "human_needs_review_count": human_needs_review,
+                "pet_needs_review_count": pet_needs_review,
                 "scene_ready": bool((ai.get("readiness") or {}).get("scene", {}).get("ready")),
                 "face_ready": bool((ai.get("readiness") or {}).get("face", {}).get("ready")),
             },

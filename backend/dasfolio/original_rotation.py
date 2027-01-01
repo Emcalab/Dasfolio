@@ -554,9 +554,13 @@ def staged_rotate(
                         (journal_id,),
                     )
 
-                # Rotate stored face bounding boxes so overlays remain aligned
+                # Rotate stored face/pet bounding boxes (both display bbox and body_bbox) so overlays & preservation stay aligned
                 face_rows = conn.execute(
-                    "SELECT id, bbox_x, bbox_y, bbox_w, bbox_h FROM face_detections WHERE media_id = ?",
+                    """
+                    SELECT id, bbox_x, bbox_y, bbox_w, bbox_h,
+                           body_bbox_x, body_bbox_y, body_bbox_w, body_bbox_h
+                    FROM face_detections WHERE media_id = ?
+                    """,
                     (row["id"],),
                 ).fetchall()
                 updated_faces: list[tuple[int, float, float, float, float]] = []
@@ -568,9 +572,29 @@ def staged_rotate(
                         float(fr["bbox_h"]),
                         cw_degrees,
                     )
+                    if (
+                        fr["body_bbox_x"] is not None
+                        and fr["body_bbox_y"] is not None
+                        and fr["body_bbox_w"] is not None
+                        and fr["body_bbox_h"] is not None
+                    ):
+                        bnx, bny, bnw, bnh = rotate_bbox_normalized(
+                            float(fr["body_bbox_x"]),
+                            float(fr["body_bbox_y"]),
+                            float(fr["body_bbox_w"]),
+                            float(fr["body_bbox_h"]),
+                            cw_degrees,
+                        )
+                    else:
+                        bnx = bny = bnw = bnh = None
                     conn.execute(
-                        "UPDATE face_detections SET bbox_x = ?, bbox_y = ?, bbox_w = ?, bbox_h = ? WHERE id = ?",
-                        (nx, ny, nw, nh, fr["id"]),
+                        """
+                        UPDATE face_detections
+                        SET bbox_x = ?, bbox_y = ?, bbox_w = ?, bbox_h = ?,
+                            body_bbox_x = ?, body_bbox_y = ?, body_bbox_w = ?, body_bbox_h = ?
+                        WHERE id = ?
+                        """,
+                        (nx, ny, nw, nh, bnx, bny, bnw, bnh, fr["id"]),
                     )
                     updated_faces.append((int(fr["id"]), nx, ny, nw, nh))
 

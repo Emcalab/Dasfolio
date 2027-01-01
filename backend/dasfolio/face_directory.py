@@ -50,9 +50,20 @@ END;
 """
 
 
+def _matches_entity_filter(entity_type: str | None, filter_val: str | None) -> bool:
+    ft = (filter_val or "all").strip().lower()
+    et = (entity_type or "person").strip().lower()
+    if ft in ("", "all"):
+        return True
+    if ft == "pet":
+        return et in ("cat", "dog")
+    return et == ft
+
+
 def people_rows(conn, mobile):
     if mobile:
-        rows = conn.execute(f"""SELECT p.id,p.name,count(DISTINCT f.media_id) photo_count,
+        rows = conn.execute(f"""SELECT p.id,p.name,COALESCE(p.entity_type,'person') AS entity_type,
+            count(DISTINCT f.media_id) photo_count,
             coalesce(max(f.id) FILTER (WHERE f.id=p.cover_face_id),min(f.id)) cover_face_id
             FROM people p JOIN face_detections f ON f.person_id=p.id
             JOIN media_items m ON m.id=f.media_id WHERE {MOBILE_VISIBLE} AND p.hidden=0
@@ -61,6 +72,7 @@ def people_rows(conn, mobile):
     else:
         rows = conn.execute("""
                 SELECT p.*,
+                    COALESCE(p.entity_type, 'person') AS entity_type,
                     (SELECT COUNT(DISTINCT f.media_id) FROM face_detections f
                      JOIN media_items m ON m.id = f.media_id
                      WHERE f.person_id = p.id AND f.match_state IN ('auto_confirmed', 'user_confirmed')
@@ -76,9 +88,13 @@ def people_rows(conn, mobile):
     if not mobile and result:
         from .ai_face import count_prototype_outliers, detect_group_mode_candidates
 
-        non_group_ids = [int(r["id"]) for r in result if not r.get("is_group")]
-        suggestions = detect_group_mode_candidates(conn, non_group_ids) if non_group_ids else {}
-        outlier_counts = count_prototype_outliers(conn, non_group_ids) if non_group_ids else {}
+        non_group_person_ids = [
+            int(r["id"]) for r in result
+            if not r.get("is_group") and (r.get("entity_type") or "person") == "person"
+        ]
+        non_group_all_ids = [int(r["id"]) for r in result if not r.get("is_group")]
+        suggestions = detect_group_mode_candidates(conn, non_group_person_ids) if non_group_person_ids else {}
+        outlier_counts = count_prototype_outliers(conn, non_group_all_ids) if non_group_all_ids else {}
         for r in result:
             pid = int(r["id"])
             reason = suggestions.get(pid)
@@ -175,36 +191,51 @@ class FaceDirectory:
                 return
             conn.executemany("INSERT OR REPLACE INTO face_directory VALUES (?,?,?)", snapshots)
 
-    def people(self, mobile=False):
+    def people(self, mobile=False, entity_type: str = "all"):
         with self.db.read() as conn:
             row = conn.execute("""SELECT people FROM face_directory, face_directory_state
                                   WHERE mobile=? AND dirty=0""", (mobile,)).fetchone()
             if not row:
-                return people_rows(conn, mobile)
-            items = json.loads(row[0])
-            if not mobile and items and (
-                "suggest_group_mode" not in items[0] or "outlier_prototype_count" not in items[0]
-            ):
-                from .ai_face import count_prototype_outliers, detect_group_mode_candidates
+                items = people_rows(conn, mobile)
+            else:
+                items = json.loads(row[0])
+                if items and "entity_type" not in items[0]:
+                    pid_map = {
+                        int(r["id"]): str(r["entity_type"] or "person")
+                        for r in conn.execute("SELECT id, COALESCE(entity_type, 'person') AS entity_type FROM people").fetchall()
+                    }
+                    for r in items:
+                        r["entity_type"] = pid_map.get(int(r["id"]), "person")
+                if not mobile and items and (
+                    "suggest_group_mode" not in items[0]
+                    or "outlier_prototype_count" not in items[0]
+                ):
+                    from .ai_face import count_prototype_outliers, detect_group_mode_candidates
 
-                non_group_ids = [int(r["id"]) for r in items if not r.get("is_group")]
-                suggestions = detect_group_mode_candidates(conn, non_group_ids) if non_group_ids else {}
-                outlier_counts = count_prototype_outliers(conn, non_group_ids) if non_group_ids else {}
-                for r in items:
-                    pid = int(r["id"])
-                    reason = suggestions.get(pid)
-                    r["suggest_group_mode"] = reason is not None
-                    r["suggest_group_reason"] = reason
-                    r["outlier_prototype_count"] = int(outlier_counts.get(pid, 0))
-            return items
+                    non_group_person_ids = [
+                        int(r["id"]) for r in items
+                        if not r.get("is_group") and (r.get("entity_type") or "person") == "person"
+                    ]
+                    non_group_all_ids = [int(r["id"]) for r in items if not r.get("is_group")]
+                    suggestions = detect_group_mode_candidates(conn, non_group_person_ids) if non_group_person_ids else {}
+                    outlier_counts = count_prototype_outliers(conn, non_group_all_ids) if non_group_all_ids else {}
+                    for r in items:
+                        pid = int(r["id"])
+                        reason = suggestions.get(pid)
+                        r["suggest_group_mode"] = reason is not None
+                        r["suggest_group_reason"] = reason
+                        r["outlier_prototype_count"] = int(outlier_counts.get(pid, 0))
+        return [r for r in items if _matches_entity_filter(r.get("entity_type"), entity_type)]
 
-    def proposals(self, limit, mobile=False):
+    def proposals(self, limit, mobile=False, entity_type: str = "all"):
         with self.db.read() as conn:
             conn.execute("BEGIN")
             try:
                 pending = bool(self._dirty(conn))
                 row = conn.execute("SELECT proposals FROM face_directory WHERE mobile=?", (mobile,)).fetchone()
                 groups = json.loads(row[0]) if row else []
+                if groups and entity_type not in ("", "all"):
+                    groups = [g for g in groups if _matches_entity_filter(g.get("entity_type"), entity_type)]
                 if pending and groups:
                     # While rebuilding, never return a stale assignment or a hidden photo.
                     visible = MOBILE_VISIBLE if mobile else "m.hidden=0 AND m.is_missing=0"
@@ -215,13 +246,13 @@ class FaceDirectory:
                           AND f.match_state='unassigned' AND f.person_id IS NULL
                           AND f.embedding_blob IS NOT NULL""", (json.dumps(ids),))}
                     groups = [g for g in groups if valid.issuperset(g["face_ids"])]
-                return groups[:limit], pending
+                return groups[:limit] if limit is not None else groups, pending
             finally:
                 if conn.in_transaction:
                     conn.rollback()
 
-    def cached_response(self, limit, mobile=False, offset=0):
-        groups, pending = self.proposals(CANDIDATE_LIMIT, mobile)
+    def cached_response(self, limit, mobile=False, offset=0, entity_type: str = "all"):
+        groups, pending = self.proposals(None, mobile, entity_type=entity_type)
         stopped = self._stop.is_set()
         return {
             "proposals": groups[offset:offset + limit], "total": len(groups),

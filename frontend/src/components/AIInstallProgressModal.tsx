@@ -198,7 +198,8 @@ export function AIInstallProgressModal({
     Boolean(readiness.has_error) ||
     readiness.face.op_state === 'error' ||
     readiness.scene.op_state === 'error' ||
-    readiness.geo?.op_state === 'error'
+    readiness.geo?.op_state === 'error' ||
+    readiness.pet?.op_state === 'error'
   const isBusy = readiness.any_busy
   const showGeoCard = Boolean(
     readiness.geo &&
@@ -206,9 +207,16 @@ export function AIInstallProgressModal({
         readiness.geo.installed ||
         logs.some((l) => l.kind === 'geo')),
   )
+  const showPetCard = Boolean(
+    readiness.pet &&
+      (readiness.pet.op_state !== 'idle' ||
+        readiness.pet.installed ||
+        logs.some((l) => l.kind === 'pet')),
+  )
   const allDone =
     readiness.all_ready &&
     (!showGeoCard || Boolean(readiness.geo?.ready)) &&
+    (!showPetCard || Boolean(readiness.pet?.ready)) &&
     !isBusy &&
     !hasError
 
@@ -230,9 +238,16 @@ export function AIInstallProgressModal({
   const facePct = readiness.face.ready ? 100 : (readiness.face.percent ?? 0)
   const scenePct = readiness.scene.ready ? 100 : (readiness.scene.percent ?? 0)
   const geoPct = readiness.geo ? (readiness.geo.ready ? 100 : (readiness.geo.percent ?? 0)) : 0
-  const overallPct = showGeoCard
-    ? Math.round((facePct + scenePct + geoPct) / 3)
-    : Math.round((facePct + scenePct) / 2)
+  const petPct = readiness.pet ? (readiness.pet.ready ? 100 : (readiness.pet.percent ?? 0)) : 0
+  const activePcts = [
+    facePct,
+    scenePct,
+    ...(showGeoCard ? [geoPct] : []),
+    ...(showPetCard ? [petPct] : []),
+  ]
+  const overallPct = Math.round(
+    activePcts.reduce((acc, v) => acc + v, 0) / Math.max(1, activePcts.length),
+  )
 
   async function copyLogs() {
     const text = logs
@@ -339,8 +354,17 @@ export function AIInstallProgressModal({
               subtitle="SigLIP 2 / MPS BF16"
               item={readiness.scene}
             />
+            {showPetCard && readiness.pet && (
+              <div className={showGeoCard ? '' : 'md:col-span-2'}>
+                <ModelProgressCard
+                  title="반려동물 개체 Re-ID (DINOv2)"
+                  subtitle="Apple Vision + DINOv2-Reg / MPS"
+                  item={readiness.pet}
+                />
+              </div>
+            )}
             {showGeoCard && readiness.geo && (
-              <div className="md:col-span-2">
+              <div className={showPetCard ? '' : 'md:col-span-2'}>
                 <ModelProgressCard
                   title="전용 위치 추정 (GeoCLIP)"
                   subtitle="CLIP ViT-L/14 + 100K GPS / MPS"

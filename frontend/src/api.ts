@@ -584,15 +584,16 @@ export const api = {
       { method: 'POST' },
     ),
 
-  // Phase 2 Local AI (Face Re-ID & SigLIP 2)
+  // Phase 2 Local AI (Face Re-ID, Pet Re-ID & SigLIP 2)
   getAIStatus: () => apiFetch<AIWorkerStatus>('/api/ai/status'),
   startAI: (payload: {
-    mode: 'both' | 'face' | 'scene' | 'geo' | 'all'
+    mode: 'both' | 'face' | 'scene' | 'geo' | 'pet' | 'all'
     storage_id?: number | null
     year?: number | null
     dir_path?: string | null
     reprocess_errors?: boolean
     reprocess_all_geo?: boolean
+    reprocess_all_pet?: boolean
   }) =>
     apiFetch<AIWorkerStatus>('/api/ai/start', {
       method: 'POST',
@@ -601,7 +602,10 @@ export const api = {
   pauseAI: () => apiFetch<AIWorkerStatus>('/api/ai/pause', { method: 'POST' }),
   resumeAI: () => apiFetch<AIWorkerStatus>('/api/ai/resume', { method: 'POST' }),
 
-  listPeople: () => apiFetch<{ people: PersonItem[] }>('/api/ai/people'),
+  listPeople: (entityType: import('./types').EntityFilter = 'all') =>
+    apiFetch<{ people: PersonItem[] }>(
+      `/api/ai/people${entityType && entityType !== 'all' ? `?entity_type=${encodeURIComponent(entityType)}` : ''}`,
+    ),
   getPersonPrototypes: (id: number) =>
     apiFetch<import('./types').PersonPrototypesResponse>(`/api/ai/people/${id}/prototypes`),
   confirmPersonPrototypeOutlier: (personId: number, faceId: number) =>
@@ -630,11 +634,19 @@ export const api = {
   deletePerson: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/ai/people/${id}`, { method: 'DELETE' }),
 
-  getFaceProposals: (sim_threshold = 0.56, maxProposals = 100, offset = 0) =>
+  getFaceProposals: (
+    sim_threshold = 0.56,
+    maxProposals = 100,
+    offset = 0,
+    entityType: import('./types').EntityFilter = 'all',
+  ) =>
     apiFetch<{ proposals: FaceProposal[]; total?: number; refreshing?: boolean; paused?: boolean }>(
-      `/api/ai/faces/proposals?cached=true&sim_threshold=${sim_threshold}&max_proposals=${maxProposals}&offset=${offset}`,
+      `/api/ai/faces/proposals?cached=true&sim_threshold=${sim_threshold}&max_proposals=${maxProposals}&offset=${offset}&entity_type=${encodeURIComponent(entityType)}`,
     ),
-  getFaceReviewQueue: () => apiFetch<{ items: FaceReviewItem[] }>('/api/ai/faces/review-queue'),
+  getFaceReviewQueue: (entityType: import('./types').EntityFilter = 'all') =>
+    apiFetch<{ items: FaceReviewItem[] }>(
+      `/api/ai/faces/review-queue?entity_type=${encodeURIComponent(entityType)}`,
+    ),
   getFaceHistory: (opts?: {
     limit?: number
     offset?: number
@@ -711,9 +723,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ face_ids, action, expected_people, background_reid: true }),
     }),
-  runReID: () =>
+  runReID: (entityType: import('./types').EntityFilter = 'all') =>
     apiFetch<{ ok: boolean; reid: { auto_confirmed: number; needs_review: number; unassigned: number } }>(
-      '/api/ai/reid/run',
+      `/api/ai/reid/run?entity_type=${encodeURIComponent(entityType)}`,
       { method: 'POST' },
     ),
   flushReIDNow: () =>
@@ -728,22 +740,22 @@ export const api = {
     ),
 
   listAIModels: () => apiFetch<AIModelCatalogPayload>('/api/ai/models'),
-  installAIModels: (kind: 'both' | 'face' | 'scene' | 'geo' | 'all' = 'both') =>
+  installAIModels: (kind: 'both' | 'face' | 'scene' | 'geo' | 'pet' | 'all' = 'both') =>
     apiFetch<{ ok: boolean; already_installed: boolean; readiness: AIReadiness }>(
       '/api/ai/models/install',
       { method: 'POST', body: JSON.stringify({ kind }) },
     ),
-  compareAIModels: (kind: 'face' | 'scene' | 'geo', target_model_id: string) =>
+  compareAIModels: (kind: 'face' | 'scene' | 'geo' | 'pet', target_model_id: string) =>
     apiFetch<AIModelComparison>(
       `/api/ai/models/compare?kind=${kind}&target_model_id=${encodeURIComponent(target_model_id)}`,
     ),
-  downloadAIModel: (kind: 'face' | 'scene' | 'geo', target_model_id: string) =>
+  downloadAIModel: (kind: 'face' | 'scene' | 'geo' | 'pet', target_model_id: string) =>
     apiFetch<{ ok: boolean }>('/api/ai/models/download', {
       method: 'POST',
       body: JSON.stringify({ kind, target_model_id }),
     }),
   switchAIModel: (
-    kind: 'face' | 'scene' | 'geo',
+    kind: 'face' | 'scene' | 'geo' | 'pet',
     target_model_id: string,
     reembed_now: boolean,
     download_now = true,

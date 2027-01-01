@@ -712,6 +712,10 @@ final class DasfolioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
         env["DASFOLIO_FRONTEND_DIST"] = frontendDist
+        if let helperURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("DasfolioPetVision"),
+           FileManager.default.isExecutableFile(atPath: helperURL.path) {
+            env["DASFOLIO_PET_VISION_BIN"] = helperURL.path
+        }
         backendInstanceId = UUID().uuidString
         env["DASFOLIO_INSTANCE_ID"] = backendInstanceId
         if let pyPath = extraPythonPath {

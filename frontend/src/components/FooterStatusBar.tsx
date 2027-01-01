@@ -401,6 +401,28 @@ export function FooterStatusBar({
                       </div>
                     </div>
 
+                    {((aiStatus.pet_done_count ?? 0) > 0 || (aiStatus.total_pets ?? 0) > 0 || aiStatus.mode === 'pet') && (
+                      <div className="col-span-2 rounded-lg bg-white/[0.03] border border-white/[0.06] p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between text-[10.5px]">
+                          <span className="text-[#D1D1D6] font-medium">반려동물 인식 (Apple Vision + DINOv2)</span>
+                          <span className="text-[#98989D] tabular-nums">
+                            {(aiStatus.pet_done_count ?? 0).toLocaleString()} / {eligible.toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                          <div
+                            className="h-full bg-[#FF9F0A] transition-all duration-300"
+                            style={{
+                              width: `${eligible > 0 ? Math.min(100, ((aiStatus.pet_done_count ?? 0) / eligible) * 100) : 0}%`,
+                            }}
+                          />
+                        </div>
+                        <div className="text-[10px] text-[#636366] tabular-nums">
+                          감지 {(aiStatus.total_pets ?? 0).toLocaleString()}건 · 등록 반려동물 {aiStatus.named_pets_count ?? 0}마리
+                        </div>
+                      </div>
+                    )}
+
                     {(reidActive || reidError || reid?.state === 'completed' || aiStatus.named_people_count > 0) && (
                       <div className="col-span-2 rounded-lg bg-white/[0.03] border border-white/[0.06] p-2.5 space-y-1.5">
                         <div className="flex items-center justify-between text-[10.5px]">
