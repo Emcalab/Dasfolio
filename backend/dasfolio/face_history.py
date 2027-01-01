@@ -319,6 +319,8 @@ def undo_face_action(
     restored_faces = 0
     needs_reid = False
     affected_entity_types: set[str] = set()
+    primary_fid = int(row["primary_face_id"]) if row["primary_face_id"] is not None else None
+    action_pid = int(row["person_id"]) if row["person_id"] is not None else None
 
     if action_type == "rename":
         pid = int(before["person_id"])
@@ -382,7 +384,7 @@ def undo_face_action(
             cur_face = conn.execute(
                 """
                 SELECT id, media_id, COALESCE(entity_type, 'person') AS entity_type,
-                       person_id, embedding_space, (embedding_blob IS NOT NULL) AS has_blob
+                       person_id, match_state, embedding_space, (embedding_blob IS NOT NULL) AS has_blob
                 FROM face_detections WHERE id = ?
                 """,
                 (fid,),
@@ -398,24 +400,42 @@ def undo_face_action(
 
             snap_entity = str(snap.get("entity_type") or cur_entity)
             if snap_entity != cur_entity:
-                continue
+                if not (snap_entity in ("cat", "dog") and cur_entity in ("cat", "dog")):
+                    continue
+                is_cluster_companion = primary_fid is not None and fid != primary_fid
+                # Never overwrite a cluster companion face that was later explicitly assigned/confirmed,
+                # or a primary face that was later reassigned to a different pet.
+                if is_cluster_companion:
+                    if (
+                        cur_face["person_id"] is not None
+                        or str(cur_face["match_state"] or "unassigned") != "unassigned"
+                    ):
+                        continue
+                elif (
+                    action_pid is not None
+                    and cur_face["person_id"] is not None
+                    and int(cur_face["person_id"]) != action_pid
+                ):
+                    continue
+                affected_entity_types.add(snap_entity)
 
+            restore_entity = snap_entity
             prev_pid = snap.get("person_id")
             if prev_pid is not None:
                 prev_pid = int(prev_pid)
                 exists = conn.execute(
                     "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
-                    (prev_pid, cur_entity),
+                    (prev_pid, restore_entity),
                 ).fetchone()
                 if not exists:
                     prev_pid = None
 
             snap_space = snap.get("embedding_space")
             cur_space = cur_face["embedding_space"]
-            active_space = active_spaces.get(cur_entity)
+            active_space = active_spaces.get(restore_entity)
             if active_space is None:
-                active_space = _active_space_for_entity(cur_entity)
-                active_spaces[cur_entity] = active_space
+                active_space = _active_space_for_entity(restore_entity)
+                active_spaces[restore_entity] = active_space
             if snap_space:
                 space_compatible = bool(
                     cur_space and snap_space == cur_space and cur_space == active_space
@@ -443,22 +463,29 @@ def undo_face_action(
                 restored_score = None if space_changed else snap.get("match_score")
                 restored_margin = None if space_changed else snap.get("margin_score")
 
+            for cr in conn.execute("SELECT id FROM people WHERE cover_face_id = ?", (fid,)).fetchall():
+                affected_pids.add(int(cr["id"]))
+            if snap_entity != cur_entity:
+                conn.execute(
+                    "UPDATE people SET cover_face_id = NULL, updated_at = ? WHERE cover_face_id = ?",
+                    (now, fid),
+                )
+            conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (fid,))
             conn.execute(
                 """
                 UPDATE face_detections
-                SET person_id = ?, match_state = ?, match_score = ?, margin_score = ?
+                SET entity_type = ?, person_id = ?, match_state = ?, match_score = ?, margin_score = ?
                 WHERE id = ?
                 """,
-                (prev_pid, restored_state, restored_score, restored_margin, fid),
+                (restore_entity, prev_pid, restored_state, restored_score, restored_margin, fid),
             )
-            conn.execute("DELETE FROM face_prototypes WHERE face_id = ?", (fid,))
             proto_rows = snap.get("prototype_rows")
             if isinstance(proto_rows, list) and proto_rows:
                 for pr in proto_rows:
                     ppid = int(pr["person_id"])
                     if conn.execute(
                         "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
-                        (ppid, cur_entity),
+                        (ppid, restore_entity),
                     ).fetchone():
                         conn.execute(
                             """
@@ -480,7 +507,7 @@ def undo_face_action(
                     ppid = int(proto_pid)
                     if conn.execute(
                         "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
-                        (ppid, cur_entity),
+                        (ppid, restore_entity),
                     ).fetchone():
                         conn.execute(
                             """
@@ -494,7 +521,7 @@ def undo_face_action(
                 cpid = int(cover_pid)
                 if prev_pid == cpid and conn.execute(
                     "SELECT 1 FROM people WHERE id = ? AND hidden = 0 AND COALESCE(entity_type, 'person') = ?",
-                    (cpid, cur_entity),
+                    (cpid, restore_entity),
                 ).fetchone():
                     conn.execute(
                         "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",

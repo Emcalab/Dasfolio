@@ -131,13 +131,13 @@ describe('Pet Recognition & Individual Re-ID UI', () => {
     expect(screen.getByText('나비')).toBeTruthy()
     expect(screen.getByText('초코')).toBeTruthy()
 
-    // Selecting cat '나비' as merge source must exclude human '철수' and dog '초코' from merge target options
+    // Selecting cat '나비' as merge source must exclude human '철수' while allowing dog '초코' (pet species correction)
     const srcSelect = screen.getByRole('combobox', { name: '합칠 인물' })
     const tgtSelect = screen.getByRole('combobox', { name: '대상 인물' })
     fireEvent.change(srcSelect, { target: { value: '2' } })
     const targetOptionLabels = Array.from(tgtSelect.querySelectorAll('option')).map((o) => o.textContent || '')
     expect(targetOptionLabels.some((t) => t.includes('철수'))).toBe(false)
-    expect(targetOptionLabels.some((t) => t.includes('초코'))).toBe(false)
+    expect(targetOptionLabels.some((t) => t.includes('초코'))).toBe(true)
 
     // Switch filter pill to '🐾 반려동물'
     fireEvent.click(screen.getByRole('button', { name: '🐾 반려동물' }))
@@ -315,7 +315,7 @@ describe('Pet Recognition & Individual Re-ID UI', () => {
     const opts = Array.from(select.querySelectorAll('option')).map((o) => o.textContent || '')
     expect(opts.some((t) => t.includes('치즈'))).toBe(true)
     expect(opts.some((t) => t.includes('철수'))).toBe(false)
-    expect(opts.some((t) => t.includes('초코'))).toBe(false)
+    expect(opts.some((t) => t.includes('초코'))).toBe(true)
   })
 
   it('shows pet detection badge in DetailModal and isolates autocomplete to matching species', async () => {
@@ -418,9 +418,9 @@ describe('Pet Recognition & Individual Re-ID UI', () => {
     fireEvent.focus(input)
     fireEvent.change(input, { target: { value: '초' } })
 
-    expect(await screen.findByText('초치즈냥')).toBeTruthy()
-    expect(screen.queryByText('초철수')).toBeNull()
-    expect(screen.queryByText('초코견')).toBeNull()
+    expect(await screen.findByText(/초치즈냥/)).toBeTruthy()
+    expect(screen.getByText(/초코견/)).toBeTruthy()
+    expect(screen.queryByText(/초철수/)).toBeNull()
   })
 
   it('displays pet DINOv2 model download card in AIInstallProgressModal', async () => {
@@ -696,6 +696,81 @@ describe('Pet Recognition & Individual Re-ID UI', () => {
     fireEvent.change(input, { target: { value: '용이냥' } })
     await waitFor(() => {
       expect(screen.queryByRole('alert')).toBeNull()
+    })
+  })
+
+  it('allows linking a Vision-misclassified dog proposal to an existing registered cat with species correction notice and cluster_face_ids', async () => {
+    vi.spyOn(api, 'listPeople').mockResolvedValue({
+      people: [
+        { id: 1, name: '철수', entity_type: 'person', cover_face_id: 10, crop_url: null, photo_count: 50, review_count: 0, prototype_count: 1 },
+        { id: 97, name: '용이', entity_type: 'cat', cover_face_id: 230221, crop_url: null, photo_count: 113, review_count: 259, prototype_count: 1 },
+      ],
+    })
+    vi.spyOn(api, 'getFaceProposals').mockResolvedValue({
+      total: 1,
+      proposals: [
+        {
+          cluster_id: 'c_230693',
+          entity_type: 'dog',
+          representative_face_id: 230693,
+          representative_media_id: 600,
+          crop_url: '/api/ai/faces/230693/crop',
+          count: 14,
+          face_ids: [230693, 230694, 230695],
+          media_ids: [600, 601, 602],
+          quality_score: 0.93,
+          samples: [{ face_id: 230693, media_id: 600, crop_url: '/api/ai/faces/230693/crop', det_score: 0.93 }],
+        },
+      ],
+    })
+    vi.spyOn(api, 'getFaceReviewQueue').mockResolvedValue({ items: [] })
+    const labelSpy = vi.spyOn(api, 'labelFace').mockResolvedValue({
+      ok: true,
+      person_id: 97,
+      person_name: '용이',
+      entity_type: 'cat',
+      corrected_cluster_count: 2,
+      reid: null,
+    })
+
+    render(
+      <PeopleAIView
+        aiStatus={baseAIStatus}
+        aiReadiness={baseReadiness}
+        petEnabled={true}
+        storages={[]}
+        onRefreshAI={vi.fn()}
+        onOpenInstallProgress={vi.fn()}
+        onJumpToPerson={vi.fn()}
+        onOpenPhoto={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /대표 얼굴 제안/ }))
+
+    // Dropdown MUST still render registered cats even when 0 dogs exist, while excluding humans
+    const select = (await screen.findByDisplayValue('또는 기존 반려동물 대표 사진으로 추가...')) as HTMLSelectElement
+    const optionTexts = Array.from(select.options).map((o) => o.textContent || '')
+    expect(optionTexts.some((t) => t.includes('용이'))).toBe(true)
+    expect(optionTexts.some((t) => t.includes('철수'))).toBe(false)
+
+    // Selecting '용이' shows automatic species correction hint with cluster count (no red/amber conflict alert!)
+    fireEvent.change(select, { target: { value: '97' } })
+    const corrHint = await screen.findByText(/이 묶음 14건이/)
+    expect(corrHint.textContent).toContain('강아지 →')
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Submitting passes person_id=97 and cluster_face_ids for clean species correction
+    fireEvent.click(screen.getByRole('button', { name: /지정 & Re-ID/ }))
+    await waitFor(() => {
+      expect(labelSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          face_id: 230693,
+          person_id: 97,
+          cluster_face_ids: [230693, 230694, 230695],
+        }),
+      )
     })
   })
 })

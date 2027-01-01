@@ -195,10 +195,13 @@ def test_legacy_db_migration_and_db_integrity_triggers(tmp_path: Path) -> None:
     with pytest.raises(sqlite3.IntegrityError, match="entity_type mismatch"):
         with db.write() as conn:
             conn.execute("UPDATE face_detections SET person_id = 1 WHERE id = ?", (cat_fid,))
-    # Trying to mutate entity_type must ABORT at DB level
+    # Trying to mutate people.entity_type or face_detections person<->pet must ABORT at DB level
     with pytest.raises(sqlite3.IntegrityError, match="entity_type is immutable"):
         with db.write() as conn:
             conn.execute("UPDATE people SET entity_type = 'dog' WHERE id = ?", (cat_pid,))
+    with pytest.raises(sqlite3.IntegrityError, match="entity_type is immutable"):
+        with db.write() as conn:
+            conn.execute("UPDATE face_detections SET entity_type = 'person' WHERE id = ?", (cat_fid,))
     # Trying to insert duplicate visible name_norm across species must fail UNIQUE index
     with pytest.raises(sqlite3.IntegrityError):
         with db.write() as conn:
@@ -435,16 +438,20 @@ def test_desktop_and_mobile_pet_apis_and_model_switch_isolation(tmp_path: Path, 
         assert r_c.json()["entity_type"] == "cat"
         cat_pid = r_c.json()["person_id"]
 
-        # Cross-species label by person_id -> 400
-        r_bad_link = client.post("/api/ai/faces/label", json={"face_id": f_dog, "person_id": cat_pid, "run_reid_now": False})
+        # Cross-domain (person <-> pet) label by person_id -> 400
+        r_bad_link = client.post("/api/ai/faces/label", json={"face_id": f_dog, "person_id": human_pid, "run_reid_now": False})
         assert r_bad_link.status_code == 400
 
-        # Cross-species duplicate name -> 409 with localized Korean species guidance
-        r_bad_name = client.post("/api/ai/faces/label", json={"face_id": f_dog, "name": "나비", "run_reid_now": False})
+        # Cross-domain (person <-> pet) duplicate name -> 409 with localized Korean species guidance
+        r_bad_name = client.post("/api/ai/faces/label", json={"face_id": f_dog, "name": "철수", "run_reid_now": False})
         assert r_bad_name.status_code == 409
         bad_detail = r_bad_name.json()["detail"]
-        assert "고양이로 등록" in bad_detail
-        assert "(cat)" not in bad_detail
+        assert "사람으로 등록" in bad_detail
+        assert "(person)" not in bad_detail
+
+        r_bad_human_pet_name = client.post("/api/ai/faces/label", json={"face_id": f_human, "name": "나비", "run_reid_now": False})
+        assert r_bad_human_pet_name.status_code == 409
+        assert "고양이로 등록" in r_bad_human_pet_name.json()["detail"]
 
         # Cross-species rename conflict -> 409 with localized Korean species guidance
         r_bad_rename = client.patch(f"/api/ai/people/{cat_pid}", json={"name": "철수"})
@@ -1349,3 +1356,149 @@ def test_review_regressions_undo_null_space_pet_outlier_undo_settings_isolation_
     rt_info = get_pet_runtime_info()
     assert "vision_binary" not in rt_info
     assert rt_info["vision_binary_source"] in ("override", "bundled", "development", "unavailable")
+
+
+def test_pet_cat_dog_species_correction_cluster_undo_and_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """User-directed cat <-> dog correction (e.g., Vision misclassifying a Sphynx cat as dog) works across label, similarity-checked cluster flip, undo protection, and merge while keeping person <-> pet strictly blocked."""
+    from fastapi.testclient import TestClient
+
+    from dasfolio.app import create_app
+
+    cfg_dir = tmp_path / "app_support_corr"
+    das_root = tmp_path / "DAS_pet_corr"
+    das_root.mkdir(parents=True)
+    monkeypatch.setenv("DASFOLIO_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("DASFOLIO_DISABLE_KEYCHAIN", "1")
+    app = create_app()
+    state = app.state.dasfolio
+    state.db.save_runtime_settings({"pet_detect_cat": True, "pet_detect_dog": True})
+    _sid, mids = _seed_storage_and_media(state.db, das_root, count=4)
+    now = utcnow_iso()
+    pet_space = embedding_space_for_model("pet", DEFAULT_PET_MODEL_ID)
+
+    with state.db.write() as conn:
+        cat_pid = int(
+            conn.execute(
+                "INSERT INTO people (name, name_norm, entity_type, hidden, created_at, updated_at) VALUES ('용이', '용이', 'cat', 0, ?, ?)",
+                (now, now),
+            ).lastrowid
+        )
+        f_cat = int(
+            conn.execute(
+                """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                   person_id, match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+                   VALUES (?, 'cat', 0.1, 0.1, 0.4, 0.4, 0.95, 1, ?, 'user_confirmed', ?, ?, 768, ?)""",
+                (mids[0], cat_pid, embedding_to_blob(_unit_vec(768, 1)), pet_space, now),
+            ).lastrowid
+        )
+        conn.execute("UPDATE people SET cover_face_id = ? WHERE id = ?", (f_cat, cat_pid))
+        conn.execute("INSERT INTO face_prototypes (person_id, face_id, is_primary, created_at) VALUES (?, ?, 1, ?)", (cat_pid, f_cat, now))
+        f_dog1 = int(
+            conn.execute(
+                """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                   match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+                   VALUES (?, 'dog', 0.2, 0.2, 0.3, 0.3, 0.92, 1, 'unassigned', ?, ?, 768, ?)""",
+                (mids[1], embedding_to_blob(_unit_vec(768, 1)), pet_space, now),
+            ).lastrowid
+        )
+        f_dog2 = int(
+            conn.execute(
+                """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                   match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+                   VALUES (?, 'dog', 0.2, 0.2, 0.3, 0.3, 0.91, 1, 'unassigned', ?, ?, 768, ?)""",
+                (mids[2], embedding_to_blob(_unit_vec(768, 1)), pet_space, now),
+            ).lastrowid
+        )
+        # Orthogonal unrelated dog detection must NEVER be flipped via cluster_face_ids!
+        f_dog3 = int(
+            conn.execute(
+                """INSERT INTO face_detections (media_id, entity_type, bbox_x, bbox_y, bbox_w, bbox_h, det_score, quality_pass,
+                   match_state, embedding_blob, embedding_space, embedding_dim, created_at)
+                   VALUES (?, 'dog', 0.2, 0.2, 0.3, 0.3, 0.90, 1, 'unassigned', ?, ?, 768, ?)""",
+                (mids[3], embedding_to_blob(_unit_vec(768, 9)), pet_space, now),
+            ).lastrowid
+        )
+
+    with TestClient(app) as client:
+        # 0) Oversized cluster_face_ids (>500) rejected with 422
+        r_over = client.post(
+            "/api/ai/faces/label",
+            json={
+                "face_id": f_dog1,
+                "person_id": cat_pid,
+                "cluster_face_ids": list(range(1, 505)),
+                "run_reid_now": False,
+            },
+        )
+        assert r_over.status_code == 422
+
+        # 1) Label Vision-misclassified dog detection as existing cat '용이'; orthogonal f_dog3 must NOT flip!
+        r_corr = client.post(
+            "/api/ai/faces/label",
+            json={
+                "face_id": f_dog1,
+                "person_id": cat_pid,
+                "cluster_face_ids": [f_dog1, f_dog2, f_dog3],
+                "run_reid_now": False,
+            },
+        )
+        assert r_corr.status_code == 200
+        body = r_corr.json()
+        assert body["person_id"] == cat_pid
+        assert body["entity_type"] == "cat"
+        assert body["corrected_cluster_count"] == 1
+
+        with state.db.read() as conn:
+            d1 = conn.execute("SELECT entity_type, person_id, match_state FROM face_detections WHERE id = ?", (f_dog1,)).fetchone()
+            d2 = conn.execute("SELECT entity_type, person_id, match_state FROM face_detections WHERE id = ?", (f_dog2,)).fetchone()
+            d3 = conn.execute("SELECT entity_type, person_id, match_state FROM face_detections WHERE id = ?", (f_dog3,)).fetchone()
+            assert d1["entity_type"] == "cat" and d1["person_id"] == cat_pid and d1["match_state"] == "user_confirmed"
+            assert d2["entity_type"] == "cat" and d2["person_id"] is None and d2["match_state"] == "unassigned"
+            assert d3["entity_type"] == "dog" and d3["person_id"] is None and d3["match_state"] == "unassigned"
+
+        # 2) Undo restores BOTH f_dog1 and unassigned f_dog2 back to 'dog'
+        hist_items = client.get("/api/ai/faces/history?limit=5").json()["items"]
+        assert len(hist_items) >= 1
+        r_undo = client.post(f"/api/ai/faces/history/{hist_items[0]['id']}/undo")
+        assert r_undo.status_code == 200
+        with state.db.read() as conn:
+            d1u = conn.execute("SELECT entity_type, person_id, match_state FROM face_detections WHERE id = ?", (f_dog1,)).fetchone()
+            d2u = conn.execute("SELECT entity_type, person_id, match_state FROM face_detections WHERE id = ?", (f_dog2,)).fetchone()
+            assert d1u["entity_type"] == "dog" and d1u["person_id"] is None and d1u["match_state"] == "unassigned"
+            assert d2u["entity_type"] == "dog" and d2u["person_id"] is None and d2u["match_state"] == "unassigned"
+
+        # 3) If f_dog2 is later explicitly confirmed by user, undoing the earlier cluster correction MUST NOT clobber f_dog2!
+        r_corr2 = client.post(
+            "/api/ai/faces/label",
+            json={
+                "face_id": f_dog1,
+                "name": "용이",
+                "cluster_face_ids": [f_dog1, f_dog2],
+                "run_reid_now": False,
+            },
+        )
+        assert r_corr2.status_code == 200
+        corr2_hist_id = client.get("/api/ai/faces/history?limit=5").json()["items"][0]["id"]
+        r_explicit_d2 = client.post(
+            "/api/ai/faces/label",
+            json={"face_id": f_dog2, "name": "애기", "run_reid_now": False},
+        )
+        assert r_explicit_d2.status_code == 200
+        aegi_pid = r_explicit_d2.json()["person_id"]
+        r_undo2 = client.post(f"/api/ai/faces/history/{corr2_hist_id}/undo")
+        assert r_undo2.status_code == 200
+        with state.db.read() as conn:
+            d1u2 = conn.execute("SELECT entity_type, person_id, match_state FROM face_detections WHERE id = ?", (f_dog1,)).fetchone()
+            d2u2 = conn.execute("SELECT entity_type, person_id, match_state FROM face_detections WHERE id = ?", (f_dog2,)).fetchone()
+            assert d1u2["entity_type"] == "dog" and d1u2["person_id"] is None
+            assert d2u2["entity_type"] == "cat" and d2u2["person_id"] == aegi_pid and d2u2["match_state"] == "user_confirmed"
+
+        # 4) Merge a separate dog entity into cat '용이' succeeds and converts its detections to cat
+        r_new_dog = client.post("/api/ai/faces/label", json={"face_id": f_dog3, "name": "오분류강아지", "run_reid_now": False})
+        assert r_new_dog.status_code == 200
+        dog_pid = r_new_dog.json()["person_id"]
+        r_merge = client.post("/api/ai/people/merge", json={"source_person_id": dog_pid, "target_person_id": cat_pid})
+        assert r_merge.status_code == 200
+        with state.db.read() as conn:
+            d3m = conn.execute("SELECT entity_type, person_id FROM face_detections WHERE id = ?", (f_dog3,)).fetchone()
+            assert d3m["entity_type"] == "cat" and d3m["person_id"] == cat_pid

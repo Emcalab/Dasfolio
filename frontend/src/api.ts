@@ -678,11 +678,14 @@ export const api = {
     add_as_prototype?: boolean
     run_reid_now?: boolean
     background_reid?: boolean
+    cluster_face_ids?: number[]
   }) =>
     apiFetch<{
       ok: boolean
       person_id: number
       person_name?: string
+      entity_type?: import('./types').EntityType
+      corrected_cluster_count?: number
       reid: Record<string, number> | null
       suggest_group_mode?: boolean
       suggest_group_reason?: 'same_photo_multi_face' | 'divergent_prototypes' | null

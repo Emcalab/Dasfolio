@@ -42,12 +42,22 @@ export function PersonPrototypesModal({
   reidRunningRef.current = reidRunning
 
   const targetEntityType = data?.person.entity_type || 'person'
+  const targetIsPet = targetEntityType === 'cat' || targetEntityType === 'dog'
   const otherPeople = useMemo(
     () =>
       allPeople
-        .filter((p) => p.id !== personId && (p.entity_type || 'person') === targetEntityType)
-        .sort((a, b) => compareKoreanNames(a.name, b.name)),
-    [allPeople, personId, targetEntityType],
+        .filter((p) => {
+          if (p.id === personId) return false
+          const pIsPet = p.entity_type === 'cat' || p.entity_type === 'dog'
+          return pIsPet === targetIsPet
+        })
+        .sort((a, b) => {
+          const aSame = (a.entity_type || 'person') === targetEntityType ? 0 : 1
+          const bSame = (b.entity_type || 'person') === targetEntityType ? 0 : 1
+          if (aSame !== bSame) return aSame - bSame
+          return compareKoreanNames(a.name, b.name)
+        }),
+    [allPeople, personId, targetEntityType, targetIsPet],
   )
 
   async function load(opts?: { silentOnError?: boolean }) {
@@ -433,6 +443,7 @@ export function PersonPrototypesModal({
                           <option value="">다른 인물 선택…</option>
                           {otherPeople.map((p) => (
                             <option key={p.id} value={p.id}>
+                              {p.entity_type === 'cat' ? '🐱 ' : p.entity_type === 'dog' ? '🐶 ' : ''}
                               {p.name}
                             </option>
                           ))}

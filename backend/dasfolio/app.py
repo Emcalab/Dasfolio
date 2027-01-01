@@ -487,6 +487,7 @@ class FaceLabelReq(BaseModel):
     expected_person_id: int | None = None
     add_as_prototype: bool = True
     run_reid_now: bool = True
+    cluster_face_ids: list[int] | None = Field(default=None, max_length=500)
 
 
 class FaceReviewReq(BaseModel):
@@ -4738,21 +4739,27 @@ def create_app(
         now = utcnow_iso()
         db = state.db
         face_entity_type = "person"
+        target_entity_type = "person"
+        corrected_cluster_count = 0
         with db.write() as conn:
             f = conn.execute(
-                "SELECT id, media_id, person_id, COALESCE(entity_type, 'person') AS entity_type FROM face_detections WHERE id = ?",
+                """
+                SELECT id, media_id, person_id, COALESCE(entity_type, 'person') AS entity_type,
+                       embedding_blob, embedding_space
+                FROM face_detections WHERE id = ?
+                """,
                 (req.face_id,),
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="얼굴을 찾을 수 없습니다.")
             face_entity_type = str(f["entity_type"] or "person")
+            target_entity_type = face_entity_type
             if req.expected_person_id is not None and f["person_id"] != req.expected_person_id:
                 raise HTTPException(
                     status_code=409,
                     detail="대상 얼굴의 인물이 이미 변경되었습니다. 새로고침 후 다시 시도해 주세요.",
                 )
 
-            before_faces = snapshot_faces_before(conn, [req.face_id])
             created_person_id: int | None = None
             person_name = ""
 
@@ -4765,10 +4772,12 @@ def create_app(
                 if conflict is not None:
                     ex_pid, ex_name, ex_etype = conflict
                     if ex_etype != face_entity_type:
-                        raise HTTPException(
-                            status_code=409,
-                            detail=cross_species_name_conflict_detail(ex_name, ex_etype),
-                        )
+                        if not (ex_etype in ("cat", "dog") and face_entity_type in ("cat", "dog")):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=cross_species_name_conflict_detail(ex_name, ex_etype),
+                            )
+                        target_entity_type = ex_etype
                     pid = ex_pid
                     person_name = ex_name
                 else:
@@ -4789,27 +4798,64 @@ def create_app(
                 ).fetchone()
                 if not p_row:
                     raise HTTPException(status_code=404, detail="지정한 대상을 찾을 수 없습니다.")
-                if str(p_row["entity_type"] or "person") != face_entity_type:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="서로 다른 종류(사람·고양이·강아지) 간에는 연결할 수 없습니다.",
-                    )
+                p_etype = str(p_row["entity_type"] or "person")
+                if p_etype != face_entity_type:
+                    if not (p_etype in ("cat", "dog") and face_entity_type in ("cat", "dog")):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="사람과 반려동물 간에는 연결할 수 없습니다.",
+                        )
+                    target_entity_type = p_etype
                 person_name = str(p_row["name"] or "")
-                if not p_row["cover_face_id"]:
-                    conn.execute(
-                        "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
-                        (req.face_id, now, pid),
-                    )
 
-            conn.execute(
-                """
-                UPDATE face_detections
-                SET person_id = ?, match_state = 'user_confirmed', match_score = 1.0, margin_score = 1.0
-                WHERE id = ?
-                """,
-                (pid, req.face_id),
-            )
-            # Remove stale prototype links on any previous person and repair covers for every affected owner.
+            species_corrected = target_entity_type != face_entity_type
+            eligible_cluster_ids: list[int] = []
+            if species_corrected and req.cluster_face_ids:
+                import numpy as np
+
+                cand_ids = [
+                    int(cid)
+                    for cid in dict.fromkeys(req.cluster_face_ids)
+                    if int(cid) != int(req.face_id) and int(cid) > 0
+                ]
+                seed_blob = f["embedding_blob"]
+                seed_space = f["embedding_space"]
+                if cand_ids and seed_blob:
+                    seed_vec = np.frombuffer(seed_blob, dtype=np.float32)
+                    seed_norm = float(np.linalg.norm(seed_vec))
+                    if seed_norm > 0 and np.isfinite(seed_norm):
+                        seed_unit = seed_vec / seed_norm
+                        cph = ",".join("?" for _ in cand_ids)
+                        cand_rows = conn.execute(
+                            f"""
+                            SELECT id, embedding_blob, embedding_space
+                            FROM face_detections
+                            WHERE id IN ({cph})
+                              AND person_id IS NULL
+                              AND match_state = 'unassigned'
+                              AND COALESCE(entity_type, 'person') = ?
+                              AND embedding_blob IS NOT NULL
+                              AND NOT EXISTS (SELECT 1 FROM face_prototypes fp WHERE fp.face_id = face_detections.id)
+                              AND NOT EXISTS (SELECT 1 FROM people p WHERE p.cover_face_id = face_detections.id)
+                            """,
+                            (*cand_ids, face_entity_type),
+                        ).fetchall()
+                        for cr in cand_rows:
+                            if seed_space and cr["embedding_space"] != seed_space:
+                                continue
+                            cvec = np.frombuffer(cr["embedding_blob"], dtype=np.float32)
+                            if cvec.shape != seed_unit.shape:
+                                continue
+                            cnorm = float(np.linalg.norm(cvec))
+                            if cnorm <= 0 or not np.isfinite(cnorm):
+                                continue
+                            sim = float(np.dot(seed_unit, cvec / cnorm))
+                            if np.isfinite(sim) and sim >= 0.56:
+                                eligible_cluster_ids.append(int(cr["id"]))
+
+            before_faces = snapshot_faces_before(conn, [req.face_id, *eligible_cluster_ids])
+
+            # Remove stale prototype links & clear stale cover references on any previous owner before mutating entity_type/person_id.
             affected_prev_pids: set[int] = set()
             if f["person_id"] is not None and int(f["person_id"]) != pid:
                 affected_prev_pids.add(int(f["person_id"]))
@@ -4827,6 +4873,41 @@ def create_app(
                 "DELETE FROM face_prototypes WHERE face_id = ? AND person_id != ?",
                 (req.face_id, pid),
             )
+            if affected_prev_pids:
+                conn.execute(
+                    "UPDATE people SET cover_face_id = NULL, updated_at = ? WHERE cover_face_id = ? AND id != ?",
+                    (now, req.face_id, pid),
+                )
+
+            conn.execute(
+                """
+                UPDATE face_detections
+                SET entity_type = ?, person_id = ?, match_state = 'user_confirmed', match_score = 1.0, margin_score = 1.0
+                WHERE id = ?
+                """,
+                (target_entity_type, pid, req.face_id),
+            )
+            if eligible_cluster_ids:
+                conn.executemany(
+                    """
+                    UPDATE face_detections
+                    SET entity_type = ?
+                    WHERE id = ? AND person_id IS NULL AND match_state = 'unassigned'
+                    """,
+                    [(target_entity_type, cid) for cid in eligible_cluster_ids],
+                )
+                corrected_cluster_count = len(eligible_cluster_ids)
+
+            if created_person_id is None:
+                cover_row = conn.execute(
+                    "SELECT cover_face_id FROM people WHERE id = ?",
+                    (pid,),
+                ).fetchone()
+                if cover_row and not cover_row["cover_face_id"]:
+                    conn.execute(
+                        "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?",
+                        (req.face_id, now, pid),
+                    )
             if req.add_as_prototype:
                 conn.execute(
                     """
@@ -4838,21 +4919,26 @@ def create_app(
             for prev_pid in affected_prev_pids:
                 _repair_person_cover(conn, prev_pid)
             _sync_person_tags_for_media(conn, int(f["media_id"]))
+            summary_text = (
+                f"'{person_name}' 대표 이미지 지정 (종 교정 {1 + corrected_cluster_count}건)"
+                if species_corrected
+                else f"'{person_name}' {'대표 얼굴 지정' if req.add_as_prototype else '얼굴 지정'}"
+            )
             record_face_action(
                 conn,
                 action_type="label",
                 person_id=pid,
                 person_name=person_name,
-                summary=f"'{person_name}' {'대표 얼굴 지정' if req.add_as_prototype else '얼굴 지정'}",
+                summary=summary_text,
                 before={"faces": before_faces, "created_person_id": created_person_id},
                 primary_face_id=int(req.face_id),
                 primary_media_id=int(f["media_id"]),
-                face_count=1,
+                face_count=1 + corrected_cluster_count,
                 created_at=now,
             )
 
         suggest_group_reason: str | None = None
-        if face_entity_type == "person":
+        if target_entity_type == "person":
             try:
                 from .ai_face import detect_group_mode_candidates
 
@@ -4861,16 +4947,17 @@ def create_app(
             except Exception:
                 suggest_group_reason = None
 
+        reid_entities = tuple(sorted({face_entity_type, target_entity_type}))
         reid_stats = None
         if req.background_reid and req.run_reid_now:
-            state.ai_worker.queue_reid(db, entity_types=(face_entity_type,))
+            state.ai_worker.queue_reid(db, entity_types=reid_entities)
         elif req.run_reid_now:
             settings = state.db.get_runtime_settings()
             reid_stats = state.ai_worker.run_reid_tracked(
                 auto_threshold=settings.face_reid_auto_threshold,
                 review_threshold=settings.face_reid_review_threshold,
                 margin_threshold=settings.face_reid_margin_threshold,
-                entity_types=(face_entity_type,),
+                entity_types=reid_entities,
                 pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
                 pet_auto_threshold=settings.pet_reid_auto_threshold,
                 pet_review_threshold=settings.pet_reid_review_threshold,
@@ -4880,7 +4967,8 @@ def create_app(
             "ok": True,
             "person_id": pid,
             "person_name": person_name,
-            "entity_type": face_entity_type,
+            "entity_type": target_entity_type,
+            "corrected_cluster_count": corrected_cluster_count,
             "reid": reid_stats,
             "suggest_group_mode": suggest_group_reason is not None,
             "suggest_group_reason": suggest_group_reason,
@@ -5412,12 +5500,36 @@ def create_app(
             ).fetchone()
             if not src_row or not tgt_row:
                 raise HTTPException(status_code=404, detail="병합할 대상을 찾을 수 없습니다.")
-            if str(src_row["entity_type"]) != str(tgt_row["entity_type"]):
-                raise HTTPException(
-                    status_code=400,
-                    detail="서로 다른 종류(사람·고양이·강아지)는 병합할 수 없습니다.",
-                )
+            src_entity_type = str(src_row["entity_type"])
             target_entity_type = str(tgt_row["entity_type"])
+            if src_entity_type != target_entity_type:
+                if not (src_entity_type in ("cat", "dog") and target_entity_type in ("cat", "dog")):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="사람과 반려동물 간에는 병합할 수 없습니다.",
+                    )
+            from .face_history import _repair_person_cover
+
+            moved_fids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM face_detections WHERE person_id = ?",
+                    (req.source_person_id,),
+                ).fetchall()
+            ]
+            other_cover_pids: set[int] = set()
+            if moved_fids:
+                mph = ",".join("?" for _ in moved_fids)
+                for r in conn.execute(
+                    f"SELECT id FROM people WHERE cover_face_id IN ({mph}) AND id NOT IN (?, ?)",
+                    (*moved_fids, req.source_person_id, req.target_person_id),
+                ).fetchall():
+                    other_cover_pids.add(int(r["id"]))
+                if other_cover_pids:
+                    conn.execute(
+                        f"UPDATE people SET cover_face_id = NULL, updated_at = ? WHERE cover_face_id IN ({mph}) AND id NOT IN (?, ?)",
+                        (utcnow_iso(), *moved_fids, req.source_person_id, req.target_person_id),
+                    )
             mids = [
                 int(r["media_id"])
                 for r in conn.execute(
@@ -5426,8 +5538,8 @@ def create_app(
                 ).fetchall()
             ]
             conn.execute(
-                "UPDATE face_detections SET person_id = ? WHERE person_id = ?",
-                (req.target_person_id, req.source_person_id),
+                "UPDATE face_detections SET person_id = ?, entity_type = ? WHERE person_id = ?",
+                (req.target_person_id, target_entity_type, req.source_person_id),
             )
             conn.execute(
                 """
@@ -5439,15 +5551,19 @@ def create_app(
                 (req.target_person_id, req.source_person_id),
             )
             conn.execute("DELETE FROM people WHERE id = ?", (req.source_person_id,))
+            for cpid in other_cover_pids:
+                _repair_person_cover(conn, cpid)
+            _repair_person_cover(conn, req.target_person_id)
             for mid in mids:
                 _sync_person_tags_for_media(conn, mid)
 
+        reid_entities = tuple(sorted({src_entity_type, target_entity_type}))
         settings = state.db.get_runtime_settings()
         reid_stats = state.ai_worker.run_reid_tracked(
             auto_threshold=settings.face_reid_auto_threshold,
             review_threshold=settings.face_reid_review_threshold,
             margin_threshold=settings.face_reid_margin_threshold,
-            entity_types=(target_entity_type,),
+            entity_types=reid_entities,
             pet_auto_confirm_enabled=settings.pet_auto_confirm_enabled,
             pet_auto_threshold=settings.pet_reid_auto_threshold,
             pet_review_threshold=settings.pet_reid_review_threshold,
