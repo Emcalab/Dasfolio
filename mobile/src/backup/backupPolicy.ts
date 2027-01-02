@@ -193,6 +193,7 @@ export function deriveBackupUiSummary(input: BackupUiPolicyInput): BackupUiSumma
     }
   }
 
+  const isPinnedPersonalTarget = Boolean((targets as { pinned_target?: unknown }).pinned_target)
   const targetStorage = targets.storages.find((s) => s.id === prefs.storageId)
   if (!targetStorage || targetStorage.status !== 'online') {
     return {
@@ -204,7 +205,7 @@ export function deriveBackupUiSummary(input: BackupUiPolicyInput): BackupUiSumma
       tone: 'warn',
     }
   }
-  if (!targetStorage.backup_base_dir) {
+  if (!isPinnedPersonalTarget && !targetStorage.backup_base_dir) {
     return {
       code: 'folder_unassigned',
       label: '기준 폴더 미지정',
@@ -212,7 +213,10 @@ export function deriveBackupUiSummary(input: BackupUiPolicyInput): BackupUiSumma
       tone: 'warn',
     }
   }
-  if (!isTargetSubdirUnderBase(prefs.targetSubdir, targetStorage.backup_base_dir)) {
+  if (
+    !isPinnedPersonalTarget &&
+    !isTargetSubdirUnderBase(prefs.targetSubdir, targetStorage.backup_base_dir)
+  ) {
     return {
       code: 'folder_unassigned',
       label: '폴더 재지정 필요',

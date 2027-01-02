@@ -1,6 +1,8 @@
 package expo.modules.dasfoliobackupnative
 
 import android.Manifest
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
@@ -19,6 +21,10 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -40,32 +46,37 @@ class DasfolioBackupNativeModule : Module() {
    * Returns true if active network is Wi-Fi, OR if active network is VPN backed by Wi-Fi (and NOT Cellular).
    */
   private fun checkWifiSafe(ctx: Context): Boolean {
-    val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    val active = cm.activeNetwork ?: return false
-    val activeCaps = cm.getNetworkCapabilities(active) ?: return false
-    if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-      return true
-    }
-    if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-      var hasWifiUnderlying = false
-      var hasCellularUnderlying = false
-      @Suppress("DEPRECATION")
-      for (net in cm.allNetworks) {
-        val c = cm.getNetworkCapabilities(net) ?: continue
-        if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-          c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        ) {
-          hasWifiUnderlying = true
-        }
-        if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-          c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        ) {
-          hasCellularUnderlying = true
-        }
+    return try {
+      val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return false
+      val active = cm.activeNetwork ?: return false
+      val activeCaps = cm.getNetworkCapabilities(active) ?: return false
+      if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+        return true
       }
-      return hasWifiUnderlying && !hasCellularUnderlying
+      if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+        var hasWifiUnderlying = false
+        var hasCellularUnderlying = false
+        @Suppress("DEPRECATION")
+        for (net in cm.allNetworks) {
+          val c = cm.getNetworkCapabilities(net) ?: continue
+          if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+          ) {
+            hasWifiUnderlying = true
+          }
+          if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+          ) {
+            hasCellularUnderlying = true
+          }
+        }
+        return hasWifiUnderlying && !hasCellularUnderlying
+      }
+      false
+    } catch (_: Throwable) {
+      false
     }
-    return false
   }
 
   override fun definition() = ModuleDefinition {
@@ -119,6 +130,118 @@ class DasfolioBackupNativeModule : Module() {
         ctx,
         Manifest.permission.ACCESS_MEDIA_LOCATION
       ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    AsyncFunction("writeCrashReport") { report: String ->
+      val ctx = appContext.reactContext ?: return@AsyncFunction false
+      try {
+        val safe = report
+          .replace(Regex("Bearer\\s+[A-Za-z0-9._-]+"), "Bearer [REDACTED]")
+          .take(12000)
+        File(ctx.filesDir, "dasfolio_last_crash.txt").writeText(safe)
+        true
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    AsyncFunction("getPendingCrashReport") { ->
+      val ctx = appContext.reactContext ?: return@AsyncFunction null
+      try {
+        val crashFile = File(ctx.filesDir, "dasfolio_last_crash.txt")
+        val ackFile = File(ctx.filesDir, "dasfolio_last_exit_ack_ts.txt")
+        val ackTs = try {
+          if (ackFile.exists()) ackFile.readText().trim().toLongOrNull() ?: 0L else 0L
+        } catch (_: Throwable) {
+          0L
+        }
+
+        val parts = mutableListOf<String>()
+        if (crashFile.exists()) {
+          val txt = crashFile.readText().trim()
+          if (txt.isNotEmpty()) {
+            parts.add(txt)
+          }
+        }
+
+        var latestExitTs = ackTs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          try {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val reasons = am?.getHistoricalProcessExitReasons(ctx.packageName, 0, 5) ?: emptyList()
+            val crashExit = reasons.firstOrNull { info ->
+              info.timestamp > ackTs && (
+                info.reason == ApplicationExitInfo.REASON_CRASH ||
+                info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                info.reason == ApplicationExitInfo.REASON_ANR ||
+                info.reason == ApplicationExitInfo.REASON_LOW_MEMORY
+              )
+            }
+            if (crashExit != null) {
+              latestExitTs = crashExit.timestamp
+              val reasonName = when (crashExit.reason) {
+                ApplicationExitInfo.REASON_CRASH -> "CRASH (Java/Kotlin)"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE (C/C++ SIGSEGV/SIGABRT)"
+                ApplicationExitInfo.REASON_ANR -> "ANR"
+                ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY (OOM)"
+                else -> "REASON_${crashExit.reason}"
+              }
+              val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+              }
+              val traceSnippet = try {
+                crashExit.traceInputStream?.use { ins ->
+                  val buf = ByteArray(4096)
+                  val n = ins.read(buf)
+                  if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                } ?: ""
+              } catch (_: Throwable) {
+                ""
+              }
+              val exitBlock = buildString {
+                appendLine("=== Android Historical Exit Info ===")
+                appendLine("Time: ${fmt.format(Date(crashExit.timestamp))}")
+                appendLine("Android: API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
+                appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
+                appendLine("Reason: $reasonName (status=${crashExit.status})")
+                if (!crashExit.description.isNullOrBlank()) {
+                  appendLine("Description: ${crashExit.description}")
+                }
+                if (traceSnippet.isNotBlank()) {
+                  appendLine("Trace:")
+                  append(traceSnippet.take(4000))
+                }
+              }
+              parts.add(exitBlock.trim())
+            }
+          } catch (_: Throwable) {
+            // ignore OEM ActivityManager quirks
+          }
+        }
+
+        if (parts.isEmpty()) return@AsyncFunction null
+        mapOf(
+          "report" to parts.joinToString("\n\n").take(14000),
+          "exitTimestamp" to latestExitTs.toDouble(),
+        )
+      } catch (_: Throwable) {
+        null
+      }
+    }
+
+    AsyncFunction("clearPendingCrashReport") { exitTimestamp: Double ->
+      val ctx = appContext.reactContext ?: return@AsyncFunction false
+      try {
+        val crashFile = File(ctx.filesDir, "dasfolio_last_crash.txt")
+        if (crashFile.exists()) crashFile.delete()
+        val ts = exitTimestamp.toLong()
+        if (ts > 0L) {
+          File(ctx.filesDir, "dasfolio_last_exit_ack_ts.txt").writeText(ts.toString())
+        }
+        true
+      } catch (_: Throwable) {
+        false
+      }
     }
 
     // Export original unredacted bytes via MediaStore.setRequireOriginal (API 29+) with strict permission check

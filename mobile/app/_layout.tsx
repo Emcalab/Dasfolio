@@ -14,7 +14,16 @@ import { useBackupStore } from '@/store/backupStore'
 import { useSessionStore } from '@/store/sessionStore'
 import { authenticateDeviceOwner, getBiometricCapability } from '@/security/biometricGate'
 import { PermissionNoticeModal } from '@/components/PermissionNoticeModal'
+import { CrashErrorBoundary, CrashReportModal } from '@/components/CrashReportModal'
+import {
+  type PendingCrashReport,
+  clearPendingCrashReport,
+  getPendingCrashReport,
+  installGlobalJsCrashHandler,
+} from '@/utils/crashReporter'
 import { RADII, SPACING } from '@/theme/tokens'
+
+installGlobalJsCrashHandler()
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -114,6 +123,7 @@ function RootNavigator() {
   const lockNow = useSessionStore((s) => s.lockNow)
   const refreshSessionMeta = useSessionStore((s) => s.refreshSessionMeta)
   const [privacyShield, setPrivacyShield] = useState(false)
+  const [pendingCrash, setPendingCrash] = useState<PendingCrashReport | null>(null)
   const sawBackgroundRef = useRef(false)
   const redirectedInitialTabRef = useRef(false)
   const lastAutoSyncRef = useRef<number>(0)
@@ -144,6 +154,9 @@ function RootNavigator() {
 
   useEffect(() => {
     void hydrate()
+    void getPendingCrashReport().then((found) => {
+      if (found) setPendingCrash(found)
+    })
   }, [hydrate])
 
   const isDemoMode = useSessionStore((s) => s.isDemoMode)
@@ -292,6 +305,15 @@ function RootNavigator() {
         </View>
       ) : null}
       <PermissionNoticeModal />
+      <CrashReportModal
+        visible={pendingCrash !== null}
+        report={pendingCrash?.report ?? ''}
+        onDismiss={() => {
+          const ts = pendingCrash?.exitTimestamp ?? 0
+          setPendingCrash(null)
+          void clearPendingCrashReport(ts)
+        }}
+      />
     </View>
   )
 }
@@ -310,7 +332,9 @@ export default function RootLayout() {
               void updatePrefs({ themePreference })
             }}
           >
-            <RootNavigator />
+            <CrashErrorBoundary>
+              <RootNavigator />
+            </CrashErrorBoundary>
           </ThemeProvider>
         </QueryClientProvider>
       </SafeAreaProvider>

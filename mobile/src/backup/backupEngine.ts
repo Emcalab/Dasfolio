@@ -946,8 +946,14 @@ export class MobileBackupEngine {
           })
           return { status: 'storage_unavailable', uploaded: 0, skipped: 0, failed: 0, error: msg }
         }
+        const isPinnedPersonalTarget = Boolean(targets.pinned_target)
         const chosen = targets.storages.find((s) => s.id === prefs.storageId)
-        if (!chosen || !chosen.writable || chosen.status !== 'online' || !chosen.backup_base_dir) {
+        if (
+          !chosen ||
+          !chosen.writable ||
+          chosen.status !== 'online' ||
+          (!isPinnedPersonalTarget && !chosen.backup_base_dir)
+        ) {
           this.emitProgress({ running: false, phaseLabel: '', lastError: null })
           return {
             status: 'storage_unavailable',
@@ -957,7 +963,10 @@ export class MobileBackupEngine {
             error: '선택한 DAS 저장소가 오프라인이거나 쓰기 불가 상태입니다.',
           }
         }
-        if (!isTargetSubdirUnderBase(prefs.targetSubdir, chosen.backup_base_dir)) {
+        if (
+          !isPinnedPersonalTarget &&
+          !isTargetSubdirUnderBase(prefs.targetSubdir, chosen.backup_base_dir)
+        ) {
           const msg = '웹 설정에서 모바일 백업 기준 폴더가 변경되었습니다. 백업 대상 폴더를 다시 지정해 주세요.'
           this.emitProgress({
             running: false,

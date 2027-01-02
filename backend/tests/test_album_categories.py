@@ -225,9 +225,10 @@ def test_mobile_albums_endpoint_exposes_additive_categories(
             res = mclient.get("/api/mobile/v1/albums", headers={"Authorization": f"Bearer {token}"})
             assert res.status_code == 200
             data = res.json()
-            assert len(data["categories"]) == 1
-            assert data["categories"][0]["name"] == "여행"
-            assert data["categories"][0]["album_count"] == 1
+            assert "categories" not in data
+            assert len(data["album_categories"]) == 1
+            assert data["album_categories"][0]["name"] == "여행"
+            assert data["album_categories"][0]["album_count"] == 1
             by_id = {a["id"]: a for a in data["albums"]}
             assert by_id[aids[0]]["category_ids"] == [cat_id]
             assert by_id[aids[0]]["categories"] == [{"id": cat_id, "name": "여행", "color": "#0A84FF"}]

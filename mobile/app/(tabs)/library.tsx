@@ -294,13 +294,13 @@ export default function Library() {
 
   const empty =
     data &&
-    ('albums' in data
+    (tab === 0 && 'albums' in data
       ? !data.albums.length
-      : 'tags' in data
+      : tab === 1 && 'tags' in data
         ? !data.tags.length
-        : 'categories' in data
+        : tab === 2 && 'categories' in data
           ? !data.categories.length
-          : 'directories' in data
+          : tab === 4 && 'directories' in data
             ? !data.directories.length
             : false)
 
@@ -399,7 +399,7 @@ export default function Library() {
         {error && <EmptyState title="불러오지 못했습니다" actionLabel="다시 시도" onAction={reload} />}
         {empty && !loading && !error && <EmptyState title="아직 항목이 없습니다" />}
 
-        {data && 'albums' in data && sortedAlbums.length > 0 && (
+        {tab === 0 && data && 'albums' in data && sortedAlbums.length > 0 && (
           <View style={{ gap: 12 }}>
             <ScrollView
               horizontal
@@ -467,7 +467,7 @@ export default function Library() {
           </View>
         )}
 
-        {data && 'tags' in data && data.tags.length > 0 && (
+        {tab === 1 && data && 'tags' in data && data.tags.length > 0 && (
           <View style={{ gap: 12 }}>
             <TextInput
               value={tagQuery}
@@ -527,7 +527,8 @@ export default function Library() {
           </View>
         )}
 
-        {data &&
+        {tab === 2 &&
+          data &&
           'categories' in data &&
           data.categories.map((cat) => (
             <SectionCard key={cat.id} style={styles.row}>
@@ -548,7 +549,7 @@ export default function Library() {
             </SectionCard>
           ))}
 
-        {data && 'summary' in data && (
+        {tab === 3 && data && 'summary' in data && (
           <>
             <SectionCard style={{ gap: 8 }}>
               <Text style={[title, { fontSize: 22 }]}>
@@ -574,7 +575,7 @@ export default function Library() {
           </>
         )}
 
-        {folders && data && 'directories' in data && folderRoots.length > 0 && (
+        {tab === 4 && folders && data && 'directories' in data && folderRoots.length > 0 && (
           <View
             style={[
               styles.treeBox,

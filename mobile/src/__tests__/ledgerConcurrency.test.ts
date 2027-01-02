@@ -351,3 +351,53 @@ describe('SingleFlightRunner (syncPresenceCursor deduplication & teardown drain)
     }
   })
 })
+
+describe('Serialized session lifecycle (hydrateForSession vs abortAndResetSession)', () => {
+  it('never closes the active DB when two hydrateForSession calls overlap for the same scope', async () => {
+    const lifecycleQueue = new AsyncSerialQueue()
+    let sessionGen = 0
+    let dbOpenScope: string | null = null
+    let scopeSerialized: string | null = null
+    let openCalls = 0
+    let teardownCalls = 0
+    let syncPresenceCalls = 0
+
+    const hydrate = async (scope: string) => {
+      const myGen = ++sessionGen
+      await lifecycleQueue.run(async () => {
+        if (myGen !== sessionGen) return
+        const alreadyOpenSameScope = scopeSerialized === scope && dbOpenScope === scope
+        if (scopeSerialized && scopeSerialized !== scope) {
+          teardownCalls += 1
+          dbOpenScope = null
+        }
+        await new Promise((r) => setTimeout(r, 10))
+        if (myGen !== sessionGen) return
+        if (!alreadyOpenSameScope) {
+          openCalls += 1
+          dbOpenScope = scope
+          await new Promise((r) => setTimeout(r, 10))
+          if (myGen !== sessionGen) return
+        }
+        scopeSerialized = scope
+        if (!alreadyOpenSameScope) {
+          syncPresenceCalls += 1
+        }
+      })
+    }
+
+    // Simulate cold launch: sessionStore.hydrate() + refreshSessionMeta() firing back-to-back
+    await Promise.all([hydrate('srv:role1:dev1:1:ws:role1'), hydrate('srv:role1:dev1:1:ws:role1')])
+    assert.equal(dbOpenScope, 'srv:role1:dev1:1:ws:role1')
+    assert.equal(teardownCalls, 0)
+    assert.equal(openCalls, 1)
+    assert.equal(syncPresenceCalls, 1)
+
+    // Subsequent sequential refresh for the same scope is a no-op (no duplicate DB open or presence sync)
+    await hydrate('srv:role1:dev1:1:ws:role1')
+    assert.equal(dbOpenScope, 'srv:role1:dev1:1:ws:role1')
+    assert.equal(teardownCalls, 0)
+    assert.equal(openCalls, 1)
+    assert.equal(syncPresenceCalls, 1)
+  })
+})
