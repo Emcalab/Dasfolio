@@ -19,12 +19,20 @@ export interface NativeChunkUploadResult {
   body: string
 }
 
+export interface NativeCrashReportResult {
+  report: string
+  exitTimestamp: number
+}
+
 interface DasfolioBackupNativeModuleType {
   cleanupStagingDir(): Promise<boolean>
   deleteTempFile(uri: string): Promise<boolean>
   cancelChunkUpload(requestId: string): Promise<boolean>
   isWifiAvailable(): Promise<boolean>
   hasAccessMediaLocation?(): Promise<boolean>
+  writeCrashReport?(report: string): Promise<boolean>
+  getPendingCrashReport?(): Promise<NativeCrashReportResult | null>
+  clearPendingCrashReport?(exitTimestamp: number): Promise<boolean>
   inspectAssetLocalResources(assetId: string): Promise<NativeInspectResult>
   uploadChunkWifiOnly(
     requestId: string,
@@ -112,4 +120,31 @@ export async function uploadChunkWifiOnlyNative(params: {
     params.headers,
     params.wifiOnly,
   )
+}
+
+export async function writeCrashReportNative(report: string): Promise<boolean> {
+  if (!nativeMod || typeof nativeMod.writeCrashReport !== 'function') return false
+  try {
+    return await nativeMod.writeCrashReport(report)
+  } catch {
+    return false
+  }
+}
+
+export async function getPendingCrashReportNative(): Promise<NativeCrashReportResult | null> {
+  if (!nativeMod || typeof nativeMod.getPendingCrashReport !== 'function') return null
+  try {
+    return await nativeMod.getPendingCrashReport()
+  } catch {
+    return null
+  }
+}
+
+export async function clearPendingCrashReportNative(exitTimestamp: number): Promise<boolean> {
+  if (!nativeMod || typeof nativeMod.clearPendingCrashReport !== 'function') return false
+  try {
+    return await nativeMod.clearPendingCrashReport(exitTimestamp)
+  } catch {
+    return false
+  }
 }

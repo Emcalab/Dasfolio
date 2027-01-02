@@ -1713,7 +1713,9 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
             for c in cat_rows
             if visible_counts.get(int(c["id"]), 0) > 0
         ]
-        return {"albums": album_list, "categories": categories_out}
+        # Use "album_categories" (not "categories") to avoid colliding with smart-category payloads
+        # in deployed mobile clients (library.tsx discriminated smart categories via `'categories' in data`).
+        return {"albums": album_list, "album_categories": categories_out}
 
     def save(req, device):
         with state.db.write() as conn:
@@ -2274,6 +2276,14 @@ def create_mobile_app(owner_state: AppState, *, include_openapi: bool = False) -
                 "role_id": device.role_id,
                 "role_name": device.role_name,
             }
+            # Populate effective backup_base_dir for pinned personal vaults so mobile clients
+            # (including already-deployed builds) recognize the server-pinned vault as configured.
+            pinned_sub = (device.pinned_backup_subdir or "").strip("/")
+            pinned_base = pinned_sub.rsplit("/", 1)[0] if "/" in pinned_sub else pinned_sub
+            if pinned_base:
+                for st in payload.get("storages") or []:
+                    if not st.get("backup_base_dir"):
+                        st["backup_base_dir"] = pinned_base
         return payload
 
     @app.get(BASE + "/backup/folders")

@@ -3,7 +3,7 @@
     "name": "Dasfolio",
     "slug": "dasfolio",
     "scheme": "dasfolio",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -50,7 +50,7 @@
     },
     "android": {
       "package": "com.emcalab.dasfolio",
-      "versionCode": 6,
+      "versionCode": 9,
       "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#0A0A0C",

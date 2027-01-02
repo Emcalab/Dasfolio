@@ -369,6 +369,13 @@ export interface MobileBackupTargetsPayload {
     percent: number
   }
   storages: MobileBackupStorageTarget[]
+  pinned_target?: {
+    storage_id: number | null
+    personal_storage_id: number
+    target_subdir: string | null
+    role_id: string | null
+    role_name: string | null
+  } | null
 }
 
 export interface MobileBackupFolderEntry {
@@ -601,7 +608,8 @@ export function formatMediaTypes(value: string | undefined | null): string {
     .join(' · ')
 }
 
-export function describeFilterChips(filter: MobileFilter): FilterChipDescriptor[] {
+export function describeFilterChips(filter: MobileFilter | null | undefined): FilterChipDescriptor[] {
+  if (!filter || typeof filter !== 'object') return []
   const chips: FilterChipDescriptor[] = []
   if (filter.year) {
     chips.push({

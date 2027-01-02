@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { describeFilterChips } from '../../../packages/mobile-contracts/src/types.ts'
+import { deriveBackupUiSummary } from '../backup/backupPolicy.ts'
 import {
   buildScopedMediaCacheKey,
   buildWorkspaceCachePrefix,
@@ -95,4 +97,90 @@ test('workspace query + rotation cache-busting ?v= / &v= never produces double q
     '/api/mobile/v1/media/42/preview?workspace=personal&v=2026-12-31T01%3A00%3A00Z',
   )
   assert.equal((appendVer(personalPath, '2026-12-31T01:00:00Z').match(/\?/g) || []).length, 1)
+})
+
+test('describeFilterChips handles null/undefined safely without crashing Library screen', () => {
+  assert.deepEqual(describeFilterChips(undefined), [])
+  assert.deepEqual(describeFilterChips(null), [])
+})
+
+test('deriveBackupUiSummary accepts pinned_target personal vault with empty backup_base_dir', () => {
+  const summary = deriveBackupUiSummary({
+    prefs: {
+      enabled: true,
+      storageId: 1,
+      storageName: '개인 보관함',
+      targetSubdir: 'MobileBackup/Family',
+      wifiOnly: false,
+      includeVideos: true,
+      showBackedUpBadge: true,
+    },
+    permission: 'granted',
+    isWifi: true,
+    targets: {
+      readonly_blocked: false,
+      can_upload: true,
+      chunk_size: 8 * 1024 * 1024,
+      max_file_bytes: 1024 * 1024 * 1024,
+      sha_backfill: {
+        hashed_files: 10,
+        total_files: 10,
+        hashed_bytes: 1000,
+        total_bytes: 1000,
+        pending_count: 0,
+        failed_count: 0,
+        paused: false,
+        percent: 100,
+      },
+      storages: [
+        {
+          id: 1,
+          name: '개인 보관함',
+          status: 'online',
+          publish_mode: 'atomic_rename',
+          backup_base_dir: '',
+          writable: true,
+          inventory_complete: true,
+          inventory_generation: 1,
+          total_files: 10,
+          hashed_files: 10,
+          sha_backfill_pct: 100,
+        },
+      ],
+      pinned_target: {
+        storage_id: 2,
+        personal_storage_id: 1,
+        target_subdir: 'MobileBackup/Family',
+        role_id: 'role-1',
+        role_name: '가족',
+      },
+    } as any,
+    counts: {
+      totalLocal: 5,
+      backedUp: 5,
+      uploaded: 5,
+      verifiedExisting: 0,
+      pendingUpload: 0,
+      verificationPending: 0,
+      icloudOnly: 0,
+      failed: 0,
+    },
+    progress: {
+      running: false,
+      mode: null,
+      phaseLabel: '',
+      scannedAssets: 0,
+      totalAssets: null,
+      uploadedThisRun: 0,
+      skippedThisRun: 0,
+      currentFilename: null,
+      currentBytesSent: 0,
+      currentBytesTotal: 0,
+      lastError: null,
+      lastCompletedAt: null,
+    },
+  })
+  assert.notEqual(summary.code, 'folder_unassigned')
+  assert.notEqual(summary.code, 'readonly_blocked')
+  assert.equal(summary.code, 'up_to_date')
 })

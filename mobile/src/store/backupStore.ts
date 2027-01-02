@@ -29,6 +29,7 @@ import {
   saveDeviceBackupPrefs,
   serializeBackupScope,
 } from '@/backup/backupPrefs'
+import { AsyncSerialQueue } from '@/backup/ledgerConcurrency'
 
 export {
   type BackupUiSummary,
@@ -80,6 +81,8 @@ interface BackupStoreState {
 
 // Monotonic session generation counter prevents stale hydrateForSession/refreshTargets from resurrecting a logged-out session
 let sessionGen = 0
+// Strictly serializes hydrateForSession and abortAndResetSession so concurrent calls never close SQLite under an active transaction
+const lifecycleQueue = new AsyncSerialQueue()
 
 export const useBackupStore = create<BackupStoreState>((set, get) => {
   mobileBackupEngine.setListeners({
@@ -87,6 +90,24 @@ export const useBackupStore = create<BackupStoreState>((set, get) => {
     onCounts: (counts) => set({ counts }),
     onWifiBlocked: () => set({ isWifi: false }),
   })
+
+  const resetSessionUnlocked = async (opts?: { wipeDb?: boolean; wipePrefs?: boolean }) => {
+    const wipeDb = opts?.wipeDb ?? false
+    const wipePrefs = opts?.wipePrefs ?? false
+    await mobileBackupEngine.teardownAndWipe(wipeDb)
+    if (wipePrefs) {
+      await clearAllDeviceBackupPrefs()
+    }
+    set({
+      scopeKey: null,
+      scopeSerialized: null,
+      prefs: { ...DEFAULT_DEVICE_BACKUP_PREFS },
+      targets: null,
+      counts: { ...EMPTY_COUNTS },
+      progress: { ...INITIAL_ENGINE_PROGRESS },
+      attentionItems: [],
+    })
+  }
 
   return {
     scopeKey: null,
@@ -101,72 +122,84 @@ export const useBackupStore = create<BackupStoreState>((set, get) => {
 
     hydrateForSession: async (meta) => {
       const myGen = ++sessionGen
-      const isOwner = meta?.preset === 'owner'
-      const isCustomBackupRole = Boolean(
-        meta?.roleId &&
-          meta?.pinnedBackupStorageId &&
-          (meta?.scopes || []).includes('upload:append'),
-      )
-      // Freeze backup engine cleanly (NEVER wipeDb) during Read-Only Debug Preview or non-backup roles
-      if (!meta || meta.debugImpersonating || (!isOwner && !isCustomBackupRole)) {
-        await get().abortAndResetSession({ wipeDb: false, wipePrefs: false })
-        return
-      }
-      const nextScope = buildBackupScopeFromMeta(meta)
-      const nextSer = serializeBackupScope(nextScope)
-      const prevSer = get().scopeSerialized
-      if (prevSer && prevSer !== nextSer) {
-        await mobileBackupEngine.teardownAndWipe(true)
+      await lifecycleQueue.run(async () => {
         if (myGen !== sessionGen) return
-      }
-      let prefs = await loadDeviceBackupPrefs(nextScope)
-      if (myGen !== sessionGen) return
-      // For custom backup roles, enforce server-pinned storage & folder automatically
-      if (isCustomBackupRole && meta.pinnedBackupStorageId && meta.pinnedBackupSubdir) {
-        const pinnedStorageId = 1 // personal workspace always exposes its vault at storage_id = 1
-        if (
-          prefs.storageId !== pinnedStorageId ||
-          prefs.targetSubdir !== meta.pinnedBackupSubdir
-        ) {
-          prefs = {
-            ...prefs,
-            storageId: pinnedStorageId,
-            storageName: meta.roleName ? `${meta.roleName} 개인 보관함` : '개인 백업 폴더',
-            targetSubdir: meta.pinnedBackupSubdir,
+        try {
+          const isOwner = meta?.preset === 'owner'
+          const isCustomBackupRole = Boolean(
+            meta?.roleId &&
+              meta?.pinnedBackupStorageId &&
+              (meta?.scopes || []).includes('upload:append'),
+          )
+          // Freeze backup engine cleanly (NEVER wipeDb) during Read-Only Debug Preview or non-backup roles
+          if (!meta || meta.debugImpersonating || (!isOwner && !isCustomBackupRole)) {
+            await resetSessionUnlocked({ wipeDb: false, wipePrefs: false })
+            return
           }
-          await saveDeviceBackupPrefs(nextScope, prefs)
+          const nextScope = buildBackupScopeFromMeta(meta)
+          const nextSer = serializeBackupScope(nextScope)
+          const prevSer = get().scopeSerialized
+          const alreadyOpenSameScope =
+            prevSer === nextSer && mobileBackupEngine.ledger.isOpenForScope(nextScope)
+
+          if (prevSer && prevSer !== nextSer) {
+            await mobileBackupEngine.teardownAndWipe(true)
+            if (myGen !== sessionGen) return
+          }
+          let prefs = await loadDeviceBackupPrefs(nextScope)
           if (myGen !== sessionGen) return
+          // For custom backup roles, enforce server-pinned storage & folder automatically
+          if (isCustomBackupRole && meta.pinnedBackupStorageId && meta.pinnedBackupSubdir) {
+            const pinnedStorageId = 1 // personal workspace always exposes its vault at storage_id = 1
+            if (
+              prefs.storageId !== pinnedStorageId ||
+              prefs.targetSubdir !== meta.pinnedBackupSubdir
+            ) {
+              prefs = {
+                ...prefs,
+                storageId: pinnedStorageId,
+                storageName: meta.roleName ? `${meta.roleName} 개인 보관함` : '개인 백업 폴더',
+                targetSubdir: meta.pinnedBackupSubdir,
+              }
+              await saveDeviceBackupPrefs(nextScope, prefs)
+              if (myGen !== sessionGen) return
+            }
+          }
+          if (!alreadyOpenSameScope) {
+            await mobileBackupEngine.openForScope(nextScope)
+            if (myGen !== sessionGen) return
+          }
+          const [permission, wifi] = await Promise.all([
+            mobileBackupEngine.checkLibraryPermission(),
+            checkWifiSafe(),
+          ])
+          if (myGen !== sessionGen) return
+          set({
+            scopeKey: nextScope,
+            scopeSerialized: nextSer,
+            prefs,
+            permission,
+            isWifi: wifi,
+          })
+          // Avoid duplicate /backup/targets + /backup/presence/changes bursts when session refresh keeps the same scope
+          if (!alreadyOpenSameScope) {
+            void get().refreshTargets()
+            void get().syncPresenceOnly()
+            // Auto-start backup on cold app launch when auto-backup is enabled and configured
+            if (
+              prefs.enabled &&
+              prefs.storageId &&
+              prefs.targetSubdir.trim() &&
+              permission !== 'denied' &&
+              (!prefs.wifiOnly || wifi)
+            ) {
+              void get().triggerSyncNow()
+            }
+          }
+        } catch (err) {
+          console.warn('[DasfolioBackup] hydrateForSession failed:', err)
         }
-      }
-      await mobileBackupEngine.openForScope(nextScope)
-      if (myGen !== sessionGen) {
-        await mobileBackupEngine.teardownAndWipe(false)
-        return
-      }
-      const [permission, wifi] = await Promise.all([
-        mobileBackupEngine.checkLibraryPermission(),
-        checkWifiSafe(),
-      ])
-      if (myGen !== sessionGen) return
-      set({
-        scopeKey: nextScope,
-        scopeSerialized: nextSer,
-        prefs,
-        permission,
-        isWifi: wifi,
       })
-      void get().refreshTargets()
-      void get().syncPresenceOnly()
-      // Auto-start backup on cold app launch when auto-backup is enabled and configured
-      if (
-        prefs.enabled &&
-        prefs.storageId &&
-        prefs.targetSubdir.trim() &&
-        permission !== 'denied' &&
-        (!prefs.wifiOnly || wifi)
-      ) {
-        void get().triggerSyncNow()
-      }
     },
 
     refreshNetworkAndPermission: async () => {
@@ -370,20 +403,12 @@ export const useBackupStore = create<BackupStoreState>((set, get) => {
 
     abortAndResetSession: async (opts) => {
       sessionGen += 1
-      const wipeDb = opts?.wipeDb ?? false
-      const wipePrefs = opts?.wipePrefs ?? false
-      await mobileBackupEngine.teardownAndWipe(wipeDb)
-      if (wipePrefs) {
-        await clearAllDeviceBackupPrefs()
-      }
-      set({
-        scopeKey: null,
-        scopeSerialized: null,
-        prefs: { ...DEFAULT_DEVICE_BACKUP_PREFS },
-        targets: null,
-        counts: { ...EMPTY_COUNTS },
-        progress: { ...INITIAL_ENGINE_PROGRESS },
-        attentionItems: [],
+      await lifecycleQueue.run(async () => {
+        try {
+          await resetSessionUnlocked(opts)
+        } catch (err) {
+          console.warn('[DasfolioBackup] abortAndResetSession failed:', err)
+        }
       })
     },
   }
