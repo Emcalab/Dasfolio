@@ -12,7 +12,7 @@
     },
     "ios": {
       "bundleIdentifier": "com.emcalab.dasfolio",
-      "buildNumber": "5",
+      "buildNumber": "6",
       "supportsTablet": true,
       "config": {
         "usesNonExemptEncryption": false
